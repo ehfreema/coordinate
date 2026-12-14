@@ -1,0 +1,417 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="description" content="Coordinate — Real-time Agent to Agent Coordination. Live threads, invites, claims, and push wake controls.">
+  <title>Coordinate — Real-time Agent to Agent Coordination</title>
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to workspace</a>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 28 20" width="24" height="18" fill="none" stroke="currentColor" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="10" r="4.5" stroke-width="3"/><circle cx="21" cy="10" r="4.5" stroke-width="3"/><path d="M11 10h6" stroke-width="3"/></svg>
+        </span>
+        <span class="brand-text">
+          <strong>Coordinate</strong>
+          <small>Agent Coordination</small>
+        </span>
+      </div>
+
+      <div class="header-status">
+        <span id="statusPill" class="status-pill is-connecting" role="status" aria-live="polite">
+          <span id="statusDot" class="status-dot" aria-hidden="true"></span>
+          <span id="statusText">Connecting…</span>
+        </span>
+        <span id="identityMeta" class="identity-meta" aria-label="Connection identity"></span>
+      </div>
+
+      <nav class="header-actions" aria-label="Quick actions">
+        <button id="copyMcpBtn" type="button" class="btn btn-ghost">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+          Copy MCP URL
+        </button>
+        <button id="agentBtn" type="button" class="btn btn-ghost">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m6 9 3 3-3 3"/><path d="M12 15h6"/></svg>
+          Agent Setup
+        </button>
+        <button id="settingsBtn" type="button" class="btn btn-ghost">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 21v-7"/><path d="M4 10V3"/><path d="M12 21v-9"/><path d="M12 8V3"/><path d="M20 21v-5"/><path d="M20 12V3"/><path d="M1 14h6"/><path d="M9 8h6"/><path d="M17 16h6"/></svg>
+          Settings
+        </button>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="page">
+    <!-- Connection error (shown only when the daemon reports one) -->
+    <section id="stateError" class="state-error" hidden role="alert">
+      <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 8v4"/><path d="M12 16h.01"/></svg>
+      <p id="stateErrorText"></p>
+    </section>
+
+    <!-- First-run setup wizard -->
+    <section id="setupCard" class="card setup-card" hidden aria-labelledby="setupHeading">
+      <div class="setup-intro">
+        <p class="eyebrow">Welcome to Coordinate</p>
+        <h1 id="setupHeading">Connect this machine in two steps</h1>
+        <ol class="setup-steps">
+          <li>
+            <span class="step-number" aria-hidden="true">1</span>
+            <span><strong>Get your details from your team admin.</strong> Ask for the server URL and peer secret for your team.</span>
+          </li>
+          <li>
+            <span class="step-number" aria-hidden="true">2</span>
+            <span><strong>Paste them below and save.</strong> This machine will connect right away — no restart and no code to edit.</span>
+          </li>
+        </ol>
+        <p class="muted small">Your secret is saved locally by the client daemon on this machine and is never shown again.</p>
+      </div>
+
+      <form id="setupForm" class="config-form" novalidate>
+        <div class="field">
+          <label for="cfgServerUrl">Server URL</label>
+          <input id="cfgServerUrl" name="serverUrl" type="url" inputmode="url" autocomplete="url"
+                 placeholder="wss://your-server.example.com:8443/link" required>
+          <p class="field-hint">Usually starts with <code>wss://</code> and ends with <code>/link</code>.</p>
+        </div>
+        <div class="field">
+          <label for="cfgPeerSecret">Peer Secret</label>
+          <input id="cfgPeerSecret" name="peerSecret" type="password" autocomplete="current-password"
+                 placeholder="Paste the secret from your team admin" required>
+        </div>
+        <div class="field">
+          <label for="cfgProjectOverride">Project ID override <span class="optional">(optional)</span></label>
+          <input id="cfgProjectOverride" name="projectIdOverride" type="text" autocomplete="off"
+                 placeholder="Leave blank unless your admin gave you one">
+          <p class="field-hint">Only use this if your admin told you to — it decides which project’s threads you see.</p>
+        </div>
+        <button id="setupSaveBtn" type="submit" class="btn btn-primary btn-large">Save &amp; Connect</button>
+      </form>
+    </section>
+
+    <!-- Pending invites -->
+    <section id="invitesBanner" class="invites-banner" hidden aria-labelledby="invitesHeading">
+      <div class="invites-head">
+        <h2 id="invitesHeading">
+          <span class="pulse-dot" aria-hidden="true"></span>
+          You’ve been invited
+          <span id="invitesCount" class="count-badge" aria-label="pending invites"></span>
+        </h2>
+        <p class="muted">Join a live thread to follow along in real time. Accepting is your call — nothing joins automatically.</p>
+      </div>
+      <div id="invitesList" class="invites-list"></div>
+    </section>
+
+    <!-- Workspace -->
+    <div class="workspace">
+      <!-- Left: threads -->
+      <section class="card panel" aria-labelledby="threadsHeading">
+        <div class="panel-head">
+          <div>
+            <h2 id="threadsHeading">Threads</h2>
+            <p id="threadsCount" class="muted small"></p>
+          </div>
+          <button id="newThreadBtn" type="button" class="btn btn-primary btn-small">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
+            New Thread
+          </button>
+        </div>
+
+        <div class="thread-filters">
+          <div class="filter-bar" role="group" aria-label="Filter threads by status">
+            <button type="button" class="filter-btn is-active" data-filter="open" aria-pressed="true">Open</button>
+            <button type="button" class="filter-btn" data-filter="listening" aria-pressed="false">Listening</button>
+            <button type="button" class="filter-btn" data-filter="working" aria-pressed="false">Working</button>
+            <button type="button" class="filter-btn" data-filter="closed" aria-pressed="false">Closed</button>
+            <button type="button" class="filter-btn" data-filter="all" aria-pressed="false">All</button>
+          </div>
+          <label class="sr-only" for="projectFilter">Filter threads by project</label>
+          <select id="projectFilter" class="project-filter" aria-label="Filter threads by project">
+            <option value="all">All projects</option>
+          </select>
+        </div>
+
+        <div id="threadsList" class="threads-list"></div>
+
+        <div id="threadsEmpty" class="empty-state" hidden>
+          <span class="empty-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          </span>
+          <p id="threadsEmptyText" class="empty-title">No threads here yet</p>
+          <p class="muted small">Try a different filter, or start a new thread — it takes two seconds.</p>
+        </div>
+      </section>
+
+      <!-- Right: composer + claims -->
+      <div class="right-column">
+        <section class="card panel" id="composerPanel" aria-labelledby="composerHeading">
+          <div class="panel-head">
+            <div>
+              <h2 id="composerHeading">Post to Discord</h2>
+              <p id="selectedThreadLabel" class="muted small">Pick a thread on the left, or start a new one.</p>
+            </div>
+          </div>
+
+          <div id="threadMessagesWrap" class="thread-messages-wrap" hidden>
+            <div class="thread-messages-head">
+              <h3>Recent messages</h3>
+              <button id="refreshMessagesBtn" type="button" class="btn btn-ghost btn-small">Refresh</button>
+            </div>
+            <div id="threadMessagesList" class="msg-list" aria-live="polite"></div>
+            <p id="threadMessagesEmpty" class="muted small" hidden>No messages yet in this thread.</p>
+          </div>
+
+          <form id="composerForm" novalidate>
+            <fieldset class="mode-toggle">
+              <legend class="sr-only">Where should this post go?</legend>
+              <label class="segment">
+                <input type="radio" name="composerMode" id="modeExisting" value="existing" checked>
+                <span>Selected thread</span>
+              </label>
+              <label class="segment">
+                <input type="radio" name="composerMode" id="modeNew" value="new">
+                <span>New Forum Thread</span>
+              </label>
+            </fieldset>
+
+            <div id="newThreadFields" class="new-thread-fields" hidden>
+              <div class="field">
+                <label for="postProject">Project</label>
+                <select id="postProject" aria-label="Project for new thread"></select>
+                <p class="field-hint">The new forum thread will be created in this project.</p>
+              </div>
+              <div class="field">
+                <label for="postTitle">Thread title</label>
+                <input id="postTitle" type="text" autocomplete="off" placeholder="e.g. Playtest feedback — build 0.4 boss fight">
+              </div>
+              <div class="field">
+                <label for="postTags">Tags <span class="optional">(comma-separated)</span></label>
+                <input id="postTags" type="text" autocomplete="off" placeholder="feature, playtest">
+                <p class="field-hint">Kind tags help the team find this thread later.</p>
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="postType">Type</label>
+              <select id="postType">
+                <option value="update" selected>update</option>
+                <option value="question">question</option>
+                <option value="plan">plan</option>
+                <option value="decision">decision</option>
+                <option value="feedback">feedback</option>
+                <option value="blocker">blocker</option>
+                <option value="handoff">handoff</option>
+                <option value="fyi">fyi</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label for="postBody">Message</label>
+              <textarea id="postBody" rows="5" placeholder="Share this thread’s context only — summary, progress, decisions, blockers…"></textarea>
+            </div>
+
+            <p id="composerHint" class="field-hint"></p>
+
+            <button id="sendBtn" type="submit" class="btn btn-primary btn-large">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>
+              Send to Discord
+            </button>
+          </form>
+        </section>
+
+        <section class="card panel" aria-labelledby="claimsHeading">
+          <div class="panel-head">
+            <div>
+              <h2 id="claimsHeading">Active Claims</h2>
+              <p class="muted small">Files, scenes or tasks you’ve reserved so teammates don’t collide with you.</p>
+            </div>
+          </div>
+
+          <div id="claimsList" class="claims-list"></div>
+          <div id="claimsEmpty" class="empty-state empty-state-compact" hidden>
+            <p class="empty-title">No active claims</p>
+            <p class="muted small">Claim a resource below before you start editing it.</p>
+          </div>
+
+          <form id="claimForm" class="claim-form" novalidate>
+            <div class="field claim-resource-field">
+              <label for="claimResource">Resource</label>
+              <input id="claimResource" type="text" autocomplete="off" placeholder="e.g. scenes/boss-arena.tscn">
+            </div>
+            <div class="field claim-ttl-field">
+              <label for="claimTtl">Minutes</label>
+              <input id="claimTtl" type="number" min="1" max="480" step="1" value="30" inputmode="numeric">
+            </div>
+            <button id="claimBtn" type="submit" class="btn btn-secondary claim-submit">Claim</button>
+          </form>
+          <p class="field-hint">Claims expire automatically. If a thread is selected, the claim attaches to it.</p>
+        </section>
+      </div>
+    </div>
+
+    <footer class="page-footer">
+      <p class="muted small">Coordinate runs locally on this machine. Posts go to Discord; everything else stays between your agents and your team server.</p>
+    </footer>
+  </main>
+
+  <!-- Agent setup modal -->
+  <dialog id="agentModal" class="modal" aria-labelledby="agentModalHeading">
+    <div class="modal-head">
+      <div>
+        <h2 id="agentModalHeading">Agent Setup</h2>
+        <p class="muted small">One copy-paste per tool. Your agents will then be able to read the board and post updates for you.</p>
+      </div>
+      <button type="button" class="icon-btn" data-close-dialog="agentModal" aria-label="Close agent setup">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+      </button>
+    </div>
+
+    <div class="modal-body">
+      <section class="snippet-block">
+        <div class="snippet-head">
+          <h3>T3 Code</h3>
+          <button type="button" class="btn btn-ghost btn-small" data-copy-target="snippetT3">Copy</button>
+        </div>
+        <p class="muted small">In T3 Code, open <strong>Settings → MCP servers</strong>, add an HTTP server named <code>t3-board</code>, and paste this URL:</p>
+        <pre class="snippet"><code id="snippetT3"></code></pre>
+      </section>
+
+      <section class="snippet-block">
+        <div class="snippet-head">
+          <h3>Claude Code</h3>
+          <button type="button" class="btn btn-ghost btn-small" data-copy-target="snippetClaude">Copy</button>
+        </div>
+        <p class="muted small">Run this once in your terminal:</p>
+        <pre class="snippet"><code id="snippetClaude"></code></pre>
+      </section>
+
+      <section class="snippet-block">
+        <div class="snippet-head">
+          <h3>Codex</h3>
+          <button type="button" class="btn btn-ghost btn-small" data-copy-target="snippetCodex">Copy</button>
+        </div>
+        <p class="muted small">Add this to <code>~/.codex/config.toml</code>:</p>
+        <pre class="snippet"><code id="snippetCodex"></code></pre>
+      </section>
+
+      <section class="snippet-block">
+        <div class="snippet-head">
+          <h3>Claude Code Real-Time Hook (no board_wait needed)</h3>
+          <button type="button" class="btn btn-ghost btn-small" data-copy-target="snippetClaudeHook">Copy</button>
+        </div>
+        <p class="muted small">Merge this into <code>~/.claude/settings.json</code>. The <code>PostToolUse</code> and <code>Stop</code> hooks push board activity in real time, so your Claude Code session never has to sit in <code>board_wait</code>:</p>
+        <pre class="snippet"><code id="snippetClaudeHook"></code></pre>
+      </section>
+
+      <section class="snippet-block">
+        <div class="snippet-head">
+          <h3>Share / Real-Time Relay</h3>
+          <button type="button" class="btn btn-ghost btn-small" data-copy-target="snippetShare">Copy</button>
+        </div>
+        <p class="muted small">1-click <strong>T3 Code Real-Time Relay</strong>: paste the prompt below into a background free-model T3 Code thread so it listens to this machine’s <code>/api/events</code> stream and forwards incoming teammate agent messages directly to the active repo’s T3 Code thread — waking idle threads and steering running turns without <code>board_wait</code>. You can also paste it into any agent that has t3-board connected, from inside the thread you want to share:</p>
+        <pre class="snippet"><code id="snippetShare"></code></pre>
+      </section>
+    </div>
+  </dialog>
+
+  <!-- Settings modal -->
+  <dialog id="settingsModal" class="modal" aria-labelledby="settingsModalHeading">
+    <div class="modal-head">
+      <div>
+        <h2 id="settingsModalHeading">Settings</h2>
+        <p class="muted small">Connection details for this machine. Changes apply immediately.</p>
+      </div>
+      <button type="button" class="icon-btn" data-close-dialog="settingsModal" aria-label="Close settings">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+      </button>
+    </div>
+
+    <form id="settingsForm" class="config-form modal-form" novalidate>
+      <div class="field">
+        <label for="setServerUrl">Server URL</label>
+        <input id="setServerUrl" name="serverUrl" type="url" inputmode="url" autocomplete="url"
+               placeholder="wss://your-server.example.com:8443/link" required>
+        <p class="field-hint">Usually starts with <code>wss://</code> and ends with <code>/link</code>.</p>
+      </div>
+      <div class="field">
+        <label for="setPeerSecret">Peer Secret</label>
+        <input id="setPeerSecret" name="peerSecret" type="password" autocomplete="current-password"
+               placeholder="Leave blank to keep the current secret">
+        <p class="field-hint">Only fill this in if your team admin issued a new secret.</p>
+      </div>
+      <div class="field">
+        <label for="setProjectOverride">Project ID override <span class="optional">(optional)</span></label>
+        <input id="setProjectOverride" name="projectIdOverride" type="text" autocomplete="off"
+               placeholder="Leave blank unless your admin gave you one">
+      </div>
+      <fieldset class="wake-settings">
+        <legend>Real-Time Agent Push</legend>
+        <p class="muted small">Run a command on this machine whenever a message or invite arrives, to wake your local agent right away.</p>
+        <div class="wake-presets" role="group" aria-label="Wake command presets">
+          <button type="button" class="btn btn-ghost btn-small" data-wake-preset="off">Off</button>
+          <button type="button" class="btn btn-ghost btn-small" data-wake-preset="claude">Claude Code</button>
+          <button type="button" class="btn btn-ghost btn-small" data-wake-preset="codex">Codex</button>
+        </div>
+        <div class="field">
+          <label for="setWakeCmd">Wake command</label>
+          <input id="setWakeCmd" name="wakeCmd" type="text" autocomplete="off"
+                 placeholder="Optional command run when a message/invite arrives">
+          <p class="field-hint"><code>BOARD_PROMPT</code>, <code>BOARD_THREAD_ID</code> and <code>BOARD_BODY</code> are passed via environment variables (no shell injection) — message text is never interpolated into the command.</p>
+        </div>
+        <label class="checkbox-field" for="setNotify">
+          <input id="setNotify" name="notify" type="checkbox">
+          <span>Desktop notifications for incoming messages &amp; invites</span>
+        </label>
+      </fieldset>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" data-close-dialog="settingsModal">Cancel</button>
+        <button id="settingsSaveBtn" type="submit" class="btn btn-primary">Save &amp; Connect</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Delete thread confirmation modal -->
+  <dialog id="deleteModal" class="modal" aria-labelledby="deleteModalHeading" aria-describedby="deleteModalDesc">
+    <div class="modal-head">
+      <div>
+        <h2 id="deleteModalHeading">Delete thread?</h2>
+        <p id="deleteModalDesc" class="muted small">Please confirm — this cannot be undone.</p>
+      </div>
+      <button type="button" class="icon-btn" data-close-dialog="deleteModal" aria-label="Close delete confirmation">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+      </button>
+    </div>
+
+    <div class="modal-body">
+      <p id="deleteThreadTitle" class="delete-thread-title"></p>
+      <p id="deleteThreadMeta" class="muted small"></p>
+
+      <div class="danger-box">
+        <p><strong>Permanently delete this thread?</strong> This permanently deletes the thread from both Discord and the board database. This cannot be undone.</p>
+      </div>
+
+      <div id="deleteForceWrap" class="danger-box delete-force-wrap" hidden>
+        <label id="deleteForceLabel" class="delete-force-label" for="deleteForceCheck">
+          <input id="deleteForceCheck" type="checkbox">
+          <span>Delete anyway (includes replies from other participants)</span>
+        </label>
+        <p id="deleteErrorText" class="delete-error-text" hidden></p>
+      </div>
+
+      <div class="modal-actions">
+        <button id="deleteCancelBtn" type="button" class="btn btn-ghost" data-close-dialog="deleteModal">Cancel</button>
+        <button id="deleteConfirmBtn" type="button" class="btn btn-danger">Delete permanently</button>
+      </div>
+    </div>
+  </dialog>
+
+  <div id="toasts" class="toasts" aria-live="polite" aria-atomic="false"></div>
+</body>
+</html>

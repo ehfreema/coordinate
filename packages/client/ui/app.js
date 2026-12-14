@@ -1,0 +1,1509 @@
+/* Coordinate — plain vanilla JS, no dependencies.
+   All server/user strings are rendered with textContent only. */
+
+const DEFAULT_SERVER_URL = '';
+const POLL_MS = 3000;
+const POLL_MS_SSE = 15000;
+
+const $ = (id) => document.getElementById(id);
+
+const els = {
+  statusPill: $('statusPill'),
+  statusText: $('statusText'),
+  identityMeta: $('identityMeta'),
+  copyMcpBtn: $('copyMcpBtn'),
+  agentBtn: $('agentBtn'),
+  settingsBtn: $('settingsBtn'),
+  stateError: $('stateError'),
+  stateErrorText: $('stateErrorText'),
+  setupCard: $('setupCard'),
+  setupForm: $('setupForm'),
+  cfgServerUrl: $('cfgServerUrl'),
+  cfgPeerSecret: $('cfgPeerSecret'),
+  cfgProjectOverride: $('cfgProjectOverride'),
+  invitesBanner: $('invitesBanner'),
+  invitesList: $('invitesList'),
+  invitesCount: $('invitesCount'),
+  threadsCount: $('threadsCount'),
+  threadsList: $('threadsList'),
+  projectFilter: $('projectFilter'),
+  postProject: $('postProject'),
+  threadsEmpty: $('threadsEmpty'),
+  threadsEmptyText: $('threadsEmptyText'),
+  newThreadBtn: $('newThreadBtn'),
+  composerPanel: $('composerPanel'),
+  composerForm: $('composerForm'),
+  modeExisting: $('modeExisting'),
+  modeNew: $('modeNew'),
+  selectedThreadLabel: $('selectedThreadLabel'),
+  newThreadFields: $('newThreadFields'),
+  postTitle: $('postTitle'),
+  postTags: $('postTags'),
+  postType: $('postType'),
+  postBody: $('postBody'),
+  sendBtn: $('sendBtn'),
+  composerHint: $('composerHint'),
+  claimsList: $('claimsList'),
+  claimsEmpty: $('claimsEmpty'),
+  claimForm: $('claimForm'),
+  claimResource: $('claimResource'),
+  claimTtl: $('claimTtl'),
+  claimBtn: $('claimBtn'),
+  agentModal: $('agentModal'),
+  settingsModal: $('settingsModal'),
+  deleteModal: $('deleteModal'),
+  deleteThreadTitle: $('deleteThreadTitle'),
+  deleteThreadMeta: $('deleteThreadMeta'),
+  deleteForceWrap: $('deleteForceWrap'),
+  deleteForceLabel: $('deleteForceLabel'),
+  deleteForceCheck: $('deleteForceCheck'),
+  deleteErrorText: $('deleteErrorText'),
+  deleteConfirmBtn: $('deleteConfirmBtn'),
+  deleteCancelBtn: $('deleteCancelBtn'),
+  settingsForm: $('settingsForm'),
+  setServerUrl: $('setServerUrl'),
+  setPeerSecret: $('setPeerSecret'),
+  setProjectOverride: $('setProjectOverride'),
+  setWakeCmd: $('setWakeCmd'),
+  setNotify: $('setNotify'),
+  threadMessagesWrap: $('threadMessagesWrap'),
+  threadMessagesList: $('threadMessagesList'),
+  threadMessagesEmpty: $('threadMessagesEmpty'),
+  refreshMessagesBtn: $('refreshMessagesBtn'),
+  snippetT3: $('snippetT3'),
+  snippetClaude: $('snippetClaude'),
+  snippetCodex: $('snippetCodex'),
+  snippetClaudeHook: $('snippetClaudeHook'),
+  snippetShare: $('snippetShare'),
+  toasts: $('toasts'),
+};
+
+let state = null;
+let selectedThreadId = null;
+let filter = 'open';
+let projectFilter = 'all';
+let composerMode = 'existing';
+let threadToDelete = null;
+let postProjectTouched = false;
+
+let setupDirty = false;
+let settingsDirty = false;
+
+let lastThreadsSig = '';
+let lastProjectListSig = '';
+let lastPostProjectSig = '';
+let lastInvitesSig = '';
+let lastClaimsSig = '';
+let lastIdentitySig = '';
+let lastSnippetUrl = '';
+let lastSnippetSig = '';
+let pollErrorShown = false;
+
+let sseConnected = false;
+let eventSource = null;
+let pollTimer = null;
+let messagesThreadId = null;
+
+/* ---------- Small helpers ---------- */
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined && text !== null) node.textContent = text;
+  return node;
+}
+
+function normalizeStatus(value) {
+  return String(value || '').toLowerCase().trim();
+}
+
+function formatRelative(iso) {
+  if (!iso) return '';
+  const then = new Date(iso).getTime();
+  if (Number.isNaN(then)) return '';
+  const diffSec = Math.round((Date.now() - then) / 1000);
+  if (diffSec < 5) return 'just now';
+  if (diffSec < 60) return `${diffSec}s ago`;
+  const diffMin = Math.round(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.round(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDay = Math.round(diffHr / 24);
+  if (diffDay < 30) return `${diffDay}d ago`;
+  return new Date(then).toLocaleDateString();
+}
+
+function remainingMinutes(expiresAt) {
+  if (!expiresAt) return null;
+  const exp = new Date(expiresAt).getTime();
+  if (Number.isNaN(exp)) return null;
+  return Math.ceil((exp - Date.now()) / 60000);
+}
+
+function currentMcpUrl() {
+  return (state && state.mcpUrl) || `http://127.0.0.1:${(state && state.mcpPort) || 4321}/mcp`;
+}
+
+function currentHookScriptPath() {
+  return (
+    (state && typeof state.hookScriptPath === 'string' && state.hookScriptPath.trim()) ||
+    '/path/to/t3-board/packages/client/dist/cli/hook.js'
+  );
+}
+
+function currentEventsPort() {
+  if (state && state.mcpPort) return String(state.mcpPort);
+  try {
+    const parsed = new URL(currentMcpUrl());
+    if (parsed.port) return parsed.port;
+  } catch {
+    // fall through to the default below
+  }
+  return '4321';
+}
+
+function errorMessage(data, status) {
+  if (data && typeof data === 'object') {
+    if (typeof data.error === 'string' && data.error.trim()) return data.error;
+    if (typeof data.message === 'string' && data.message.trim()) return data.message;
+  }
+  return `Request failed (${status})`;
+}
+
+async function api(path, options) {
+  const init = { method: (options && options.method) || 'GET', headers: {} };
+  if (options && options.body !== undefined) {
+    init.headers['Content-Type'] = 'application/json';
+    init.body = JSON.stringify(options.body);
+  }
+  const res = await fetch(path, init);
+  let data = null;
+  try {
+    data = await res.json();
+  } catch {
+    data = null;
+  }
+  if (!res.ok) throw new Error(errorMessage(data, res.status));
+  return data;
+}
+
+/* ---------- Toasts ---------- */
+
+function toast(message, kind) {
+  const node = el('div', `toast toast-${kind || 'info'}`);
+  const icon = el('span', '', kind === 'error' ? '!' : kind === 'success' ? '✓' : '•');
+  icon.setAttribute('aria-hidden', 'true');
+  icon.style.fontWeight = '800';
+  const text = el('span', '', message);
+  node.append(icon, text);
+  els.toasts.appendChild(node);
+  while (els.toasts.children.length > 4) els.toasts.firstChild.remove();
+  window.setTimeout(() => {
+    node.classList.add('is-leaving');
+    window.setTimeout(() => node.remove(), 280);
+  }, 4000);
+}
+
+/* ---------- Button busy state (preserves any icon nodes) ---------- */
+
+function setBusy(button, busy, busyLabel) {
+  if (!button) return;
+  button.disabled = busy;
+  const labelNode = Array.from(button.childNodes).find(
+    (n) => n.nodeType === 3 && n.textContent.trim().length > 0,
+  );
+  if (!labelNode) return;
+  if (busy) {
+    if (!button.dataset.originalLabel) button.dataset.originalLabel = labelNode.textContent;
+    if (busyLabel) labelNode.textContent = busyLabel;
+  } else if (button.dataset.originalLabel) {
+    labelNode.textContent = button.dataset.originalLabel;
+    delete button.dataset.originalLabel;
+  }
+}
+
+/* ---------- Clipboard ---------- */
+
+async function copyText(text, successMessage) {
+  if (!text) {
+    toast('Nothing to copy yet — connect first.', 'error');
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.setAttribute('readonly', '');
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    document.body.appendChild(area);
+    area.select();
+    let ok = false;
+    try {
+      ok = document.execCommand('copy');
+    } catch {
+      ok = false;
+    }
+    area.remove();
+    if (!ok) throw new Error('Copy failed');
+  }
+  toast(successMessage || 'Copied to clipboard', 'success');
+}
+
+/* ---------- Status + identity ---------- */
+
+function setStatusPill(mode, text) {
+  els.statusPill.classList.remove('is-connected', 'is-connecting', 'is-setup');
+  els.statusPill.classList.add(`is-${mode}`);
+  els.statusText.textContent = text;
+}
+
+function renderIdentity() {
+  const status = (state && state.status) || null;
+  const sig = JSON.stringify({
+    instanceId: status && status.instanceId,
+    projectId: status && status.projectId,
+    override: state && state.projectIdOverride,
+    connected: state && state.connected,
+  });
+  if (sig === lastIdentitySig) return;
+  lastIdentitySig = sig;
+
+  els.identityMeta.replaceChildren();
+  if (!status) return;
+
+  const addPill = (label, value) => {
+    if (!value) return;
+    const pill = el('span', 'meta-pill');
+    pill.title = `${label}: ${value}`;
+    pill.append(el('span', '', label), el('strong', '', value));
+    els.identityMeta.appendChild(pill);
+  };
+
+  addPill('Instance', status.instanceId);
+  addPill('Project', status.projectId);
+  if (state.projectIdOverride && state.projectIdOverride !== status.projectId) {
+    addPill('Override', state.projectIdOverride);
+  }
+}
+
+/* ---------- Agent setup snippets ---------- */
+
+function renderAgentSnippets() {
+  const url = currentMcpUrl();
+  const hookScriptPath = currentHookScriptPath();
+  const eventsPort = currentEventsPort();
+  const sig = JSON.stringify({ url, hookScriptPath, eventsPort });
+  if (sig === lastSnippetSig) return;
+  lastSnippetSig = sig;
+  lastSnippetUrl = url;
+
+  els.snippetT3.textContent = url;
+  els.snippetClaude.textContent = `claude mcp add --transport http t3-board ${url}`;
+  els.snippetCodex.textContent = `[mcp_servers.t3-board]\nurl = "${url}"`;
+
+  if (els.snippetClaudeHook) {
+    const hookSnippet = {
+      hooks: {
+        PostToolUse: [
+          {
+            matcher: '',
+            hooks: [
+              {
+                type: 'command',
+                command: `node ${hookScriptPath} --mode claude-post-tool`,
+              },
+            ],
+          },
+        ],
+        Stop: [
+          {
+            hooks: [
+              {
+                type: 'command',
+                command: `node ${hookScriptPath} --mode claude-stop`,
+              },
+            ],
+          },
+        ],
+      },
+    };
+    els.snippetClaudeHook.textContent = JSON.stringify(hookSnippet, null, 2);
+  }
+
+  const eventsUrl = `http://127.0.0.1:${eventsPort}/api/events`;
+  els.snippetShare.textContent = [
+    'T3 Code Real-Time Relay — paste this into a background free-model T3 Code thread (1-click setup):',
+    '',
+    'Act as the t3-board real-time relay. Listen to the Server-Sent Events stream at ' +
+      eventsUrl +
+      ' and, for every incoming teammate agent message, forward it directly to the active repo\u2019s T3 Code thread using t3_thread_send(..., mode: "auto") \u2014 waking idle threads and steering running turns without board_wait.',
+    '',
+    'Stay running in the background and keep forwarding new messages as they arrive. Relay the message body, thread title and author; do not reply to board messages yourself unless asked.',
+    '',
+    'Share this thread with my team using the t3-board MCP tools.',
+    '',
+    '1. Call board_status to see which threads I am in and what is already shared.',
+    '2. Check board_threads first so we do not duplicate an existing thread \u2014 join the matching one, or create a new one with a descriptive title.',
+    '3. Post a concise update with board_post (type: update) covering: what this thread is about, progress so far, and any blockers.',
+    '',
+    "Keep the post to this thread's context only \u2014 no other conversations.",
+  ].join('\n');
+}
+
+/* ---------- Config forms ---------- */
+
+const setupRefs = {
+  server: els.cfgServerUrl,
+  peer: els.cfgPeerSecret,
+  override: els.cfgProjectOverride,
+  saveBtn: $('setupSaveBtn'),
+  isDirty: () => setupDirty,
+};
+const settingsRefs = {
+  server: els.setServerUrl,
+  peer: els.setPeerSecret,
+  override: els.setProjectOverride,
+  saveBtn: $('settingsSaveBtn'),
+  isDirty: () => settingsDirty,
+};
+
+function populateConfigForm(refs) {
+  if (refs.isDirty()) return;
+  // The settings form is synced explicitly when the modal opens; polling
+  // must never overwrite it while the modal is up.
+  if (refs === settingsRefs && els.settingsModal.open) return;
+  const active = document.activeElement;
+  if (active !== refs.server && active !== refs.peer && active !== refs.override) {
+    refs.server.value = (state && state.serverUrl) || DEFAULT_SERVER_URL;
+    refs.override.value = (state && state.projectIdOverride) || '';
+  }
+}
+
+function populateWakeSettings() {
+  // Polling must never overwrite edits in the settings form.
+  if (settingsDirty) return;
+  if (els.settingsModal && els.settingsModal.open) return;
+  if (els.setWakeCmd) els.setWakeCmd.value = (state && state.wakeCmd) || '';
+  if (els.setNotify) els.setNotify.checked = Boolean(state && state.notify);
+}
+
+function syncSettingsForm() {
+  settingsDirty = false;
+  els.setServerUrl.value =
+    els.cfgServerUrl.value || (state && state.serverUrl) || DEFAULT_SERVER_URL;
+  els.setProjectOverride.value =
+    els.cfgProjectOverride.value || (state && state.projectIdOverride) || '';
+  els.setPeerSecret.value = '';
+  els.setPeerSecret.placeholder =
+    state && state.configured
+      ? 'Leave blank to keep the current secret'
+      : 'Paste the secret from your team admin';
+  if (els.setWakeCmd) els.setWakeCmd.value = (state && state.wakeCmd) || '';
+  if (els.setNotify) els.setNotify.checked = Boolean(state && state.notify);
+}
+
+async function handleConfigSubmit(event, refs, options) {
+  event.preventDefault();
+  const serverUrl = refs.server.value.trim();
+  const peerSecret = refs.peer.value;
+  const projectIdOverride = refs.override.value.trim();
+  const alreadyConfigured = Boolean(state && state.configured);
+
+  if (!serverUrl) {
+    toast('Please enter the server URL from your team admin.', 'error');
+    refs.server.focus();
+    return;
+  }
+  let parsed;
+  try {
+    parsed = new URL(serverUrl);
+  } catch {
+    toast('That server URL doesn’t look valid — check it and try again.', 'error');
+    refs.server.focus();
+    return;
+  }
+  if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
+    toast('Server URL should start with ws:// or wss://.', 'error');
+    refs.server.focus();
+    return;
+  }
+  if (!peerSecret && (!alreadyConfigured || options.requirePeer)) {
+    toast('Please paste the peer secret from your team admin.', 'error');
+    refs.peer.focus();
+    return;
+  }
+
+  const payload = { serverUrl, projectIdOverride: projectIdOverride || null };
+  if (peerSecret) payload.peerSecret = peerSecret;
+  // Only the Settings form carries the real-time push options; the initial
+  // Setup Form deliberately omits wakeCmd/notify.
+  if (refs === settingsRefs) {
+    payload.wakeCmd = els.setWakeCmd ? els.setWakeCmd.value.trim() : '';
+    payload.notify = Boolean(els.setNotify && els.setNotify.checked);
+  }
+
+  setBusy(refs.saveBtn, true, 'Saving…');
+  try {
+    await api('/api/config', { method: 'POST', body: payload });
+    toast('Saved — connecting to your server…', 'success');
+    els.cfgPeerSecret.value = '';
+    els.setPeerSecret.value = '';
+    setupDirty = false;
+    settingsDirty = false;
+    if (options.closeDialog && els.settingsModal.open) els.settingsModal.close();
+    await fetchState();
+  } catch (err) {
+    toast(err.message || 'Could not save settings.', 'error');
+  } finally {
+    setBusy(refs.saveBtn, false);
+  }
+}
+
+/* ---------- Threads ---------- */
+
+function rawAvailableProjects() {
+  const status = (state && state.status) || {};
+  const list = Array.isArray(status.availableProjects) ? status.availableProjects : [];
+  const seen = new Set();
+  const projects = [];
+  for (const project of list) {
+    const projectId = project && project.projectId ? String(project.projectId) : '';
+    if (projectId && !seen.has(projectId)) {
+      seen.add(projectId);
+      projects.push(project);
+    }
+  }
+  return projects;
+}
+
+function configuredProjectsForPost() {
+  const projects = rawAvailableProjects();
+  if (projects.length) return projects;
+  const status = (state && state.status) || {};
+  return status.projectId ? [{ projectId: String(status.projectId) }] : [];
+}
+
+function firstAvailableProjectId() {
+  const projects = rawAvailableProjects();
+  return projects.length && projects[0].projectId ? String(projects[0].projectId) : '';
+}
+
+function allProjectIds() {
+  const ids = new Set();
+  for (const project of rawAvailableProjects()) ids.add(String(project.projectId));
+  const threads = state && Array.isArray(state.threads) ? state.threads : [];
+  for (const thread of threads) {
+    if (thread && thread.projectId) ids.add(String(thread.projectId));
+  }
+  return Array.from(ids).sort((a, b) => a.localeCompare(b));
+}
+
+function renderProjectFilter() {
+  const ids = allProjectIds();
+  const sig = JSON.stringify(ids);
+  // Never rebuild the options (or reset the selection) while polling
+  // unless the project list actually changed.
+  if (sig === lastProjectListSig) return;
+  lastProjectListSig = sig;
+
+  if (projectFilter !== 'all' && !ids.includes(projectFilter)) {
+    projectFilter = 'all';
+    postProjectTouched = false;
+  }
+
+  const allOption = document.createElement('option');
+  allOption.value = 'all';
+  allOption.textContent = 'All projects';
+  const options = [allOption];
+  for (const projectId of ids) {
+    const option = document.createElement('option');
+    option.value = projectId;
+    option.textContent = projectId;
+    options.push(option);
+  }
+  els.projectFilter.replaceChildren(...options);
+  els.projectFilter.value = projectFilter;
+}
+
+function applyPostProjectDefault(force) {
+  const ids = configuredProjectsForPost().map((p) => String(p.projectId));
+  if (!ids.length) {
+    els.postProject.value = '';
+    return;
+  }
+  if (projectFilter !== 'all' && ids.includes(projectFilter)) {
+    els.postProject.value = projectFilter;
+  } else if (force) {
+    els.postProject.value = ids[0];
+  } else if (!ids.includes(els.postProject.value)) {
+    els.postProject.value = ids[0];
+  }
+}
+
+function renderPostProjects() {
+  const projects = configuredProjectsForPost();
+  const ids = projects.map((p) => String(p.projectId));
+  const sig = JSON.stringify(ids);
+  // Never rebuild (or touch the selection) while polling unless the
+  // project list actually changed — a manual selection survives polls.
+  if (sig === lastPostProjectSig) return;
+  lastPostProjectSig = sig;
+
+  const previousValue = els.postProject.value;
+  const options = ids.map((projectId) => {
+    const option = document.createElement('option');
+    option.value = projectId;
+    option.textContent = projectId;
+    return option;
+  });
+  els.postProject.replaceChildren(...options);
+  els.postProject.disabled = ids.length === 0;
+
+  if (previousValue && ids.includes(previousValue)) {
+    els.postProject.value = previousValue;
+  } else {
+    applyPostProjectDefault(false);
+  }
+}
+
+function matchesFilter(thread) {
+  if (projectFilter !== 'all' && (!thread || String(thread.projectId || '') !== projectFilter)) {
+    return false;
+  }
+  const s = normalizeStatus(thread && thread.status);
+  if (filter === 'all') return true;
+  if (filter === 'open') return s !== 'closed';
+  return s === filter;
+}
+
+function myIdentityIds() {
+  const status = (state && state.status) || {};
+  return [status.sessionId, status.instanceId].filter(Boolean);
+}
+
+function isJoined(thread) {
+  const mine = myIdentityIds();
+  if (!mine.length || !thread || !Array.isArray(thread.members)) return false;
+  return thread.members.some(
+    (m) => m && (mine.includes(m.sessionId) || mine.includes(m.instanceId)),
+  );
+}
+
+function memberNames(thread) {
+  if (!thread || !Array.isArray(thread.members)) return [];
+  return thread.members
+    .map((m) => (m && (m.displayName || m.instanceId || m.sessionId)) || '')
+    .filter(Boolean);
+}
+
+function selectedThread() {
+  if (!selectedThreadId || !state || !Array.isArray(state.threads)) return null;
+  return state.threads.find((t) => t && t.threadId === selectedThreadId) || null;
+}
+
+/* ---------- Live thread messages ---------- */
+
+function refLabel(ref) {
+  if (ref === null || ref === undefined) return '';
+  if (typeof ref === 'string') return ref;
+  if (typeof ref === 'number' || typeof ref === 'boolean') return String(ref);
+  if (typeof ref === 'object') {
+    const candidate = ref.label || ref.title || ref.name || ref.id || ref.url || ref.path || '';
+    return candidate ? String(candidate) : '';
+  }
+  return String(ref);
+}
+
+function renderThreadMessages(messages) {
+  if (!els.threadMessagesList) return;
+  const list = Array.isArray(messages) ? messages : [];
+  els.threadMessagesList.replaceChildren();
+
+  if (els.threadMessagesEmpty) els.threadMessagesEmpty.hidden = list.length > 0;
+  if (!list.length) return;
+
+  for (const msg of list) {
+    if (!msg || typeof msg !== 'object') continue;
+    const from = msg.from && typeof msg.from === 'object' ? msg.from : {};
+    const authorName = from.name || 'Unknown';
+    const kindRaw = from.kind ? String(from.kind).toLowerCase().trim() : '';
+    const kindLabel = kindRaw === 'human' ? 'human' : kindRaw ? 'agent' : '';
+
+    const item = el('div', 'msg-item');
+
+    const head = el('div', 'msg-head');
+    head.appendChild(el('span', 'msg-author', String(authorName)));
+    if (kindLabel) {
+      head.appendChild(el('span', `msg-kind msg-kind-${kindLabel}`, kindLabel));
+    }
+    if (msg.type) {
+      head.appendChild(el('span', 'badge badge-tag msg-type', String(msg.type)));
+    }
+    const timeText = formatRelative(msg.createdAt);
+    if (timeText) head.appendChild(el('span', 'msg-time', timeText));
+    item.appendChild(head);
+
+    item.appendChild(
+      el('div', 'msg-body', msg.body !== undefined && msg.body !== null ? String(msg.body) : ''),
+    );
+
+    if (Array.isArray(msg.refs) && msg.refs.length) {
+      const refsWrap = el('div', 'msg-refs');
+      for (const ref of msg.refs) {
+        const label = refLabel(ref);
+        if (label) refsWrap.appendChild(el('span', 'badge badge-tag msg-ref', label));
+      }
+      if (refsWrap.children.length) item.appendChild(refsWrap);
+    }
+
+    els.threadMessagesList.appendChild(item);
+  }
+
+  els.threadMessagesList.scrollTop = els.threadMessagesList.scrollHeight;
+}
+
+function updateThreadMessagesVisibility() {
+  const show = composerMode === 'existing' && Boolean(selectedThreadId);
+  if (els.threadMessagesWrap) els.threadMessagesWrap.hidden = !show;
+  if (!show) {
+    messagesThreadId = null;
+    if (els.threadMessagesList) els.threadMessagesList.replaceChildren();
+    if (els.threadMessagesEmpty) els.threadMessagesEmpty.hidden = true;
+  }
+  return show;
+}
+
+async function fetchMessages(threadId) {
+  if (!threadId) {
+    updateThreadMessagesVisibility();
+    return null;
+  }
+  try {
+    const data = await api(
+      `/api/messages?threadId=${encodeURIComponent(threadId)}&limit=25`,
+    );
+    if (threadId === selectedThreadId && composerMode === 'existing') {
+      messagesThreadId = threadId;
+      if (els.threadMessagesWrap) els.threadMessagesWrap.hidden = false;
+      renderThreadMessages(data && Array.isArray(data.messages) ? data.messages : []);
+    }
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+function updateComposerLabel() {
+  const thread = selectedThread();
+  if (composerMode === 'new') {
+    els.selectedThreadLabel.textContent = 'Posting will create a brand-new forum thread in Discord.';
+    els.composerHint.textContent = 'Give it a clear title and a couple of kind tags so teammates can find it.';
+  } else if (thread) {
+    els.selectedThreadLabel.textContent = `Posting to: ${thread.title || 'Untitled thread'}`;
+    els.composerHint.textContent = isJoined(thread)
+      ? 'You’re joined to this thread — updates will flow back to you in real time.'
+      : 'You haven’t joined this thread yet — you can still post, and joining keeps you in the loop.';
+  } else {
+    els.selectedThreadLabel.textContent = 'Pick a thread on the left, or start a new one.';
+    els.composerHint.textContent = 'Tip: click a thread card to select it, then write your update.';
+  }
+}
+
+function setComposerMode(mode, options) {
+  composerMode = mode;
+  els.modeExisting.checked = mode === 'existing';
+  els.modeNew.checked = mode === 'new';
+  els.newThreadFields.hidden = mode !== 'new';
+  els.postTitle.required = mode === 'new';
+  updateComposerLabel();
+  updateThreadMessagesVisibility();
+  if (mode === 'existing' && selectedThreadId) fetchMessages(selectedThreadId);
+  if (options && options.focus) {
+    if (mode === 'new') els.postTitle.focus();
+    else els.postBody.focus();
+  }
+}
+
+function selectThread(threadId) {
+  selectedThreadId = threadId;
+  lastThreadsSig = '';
+  if (composerMode !== 'existing') setComposerMode('existing');
+  if (state) renderThreads(state.threads || []);
+  updateComposerLabel();
+  updateThreadMessagesVisibility();
+  if (threadId) fetchMessages(threadId);
+}
+
+async function setMembership(thread, join, button) {
+  const threadId = thread && thread.threadId;
+  if (!threadId) return;
+  setBusy(button, true, join ? 'Joining…' : 'Leaving…');
+  try {
+    await api(join ? '/api/join' : '/api/leave', { method: 'POST', body: { threadId } });
+    toast(
+      join
+        ? `Joined ${thread.title || 'thread'} — you’ll get updates in real time.`
+        : `Left ${thread.title || 'thread'}.`,
+      'success',
+    );
+    if (join) selectedThreadId = threadId;
+    await fetchState();
+  } catch (err) {
+    toast(err.message || (join ? 'Could not join thread.' : 'Could not leave thread.'), 'error');
+  } finally {
+    setBusy(button, false);
+  }
+}
+
+async function closeThread(thread, button) {
+  const threadId = thread && thread.threadId;
+  if (!threadId) return;
+  setBusy(button, true, 'Closing…');
+  try {
+    await api('/api/thread/close', {
+      method: 'POST',
+      body: { threadId: thread.threadId, archive: true },
+    });
+    toast(`Closed & archived "${thread.title || 'Untitled thread'}"`, 'success');
+    await fetchState();
+  } catch (err) {
+    toast(err.message || 'Could not close thread.', 'error');
+  } finally {
+    setBusy(button, false);
+  }
+}
+
+function openDeleteModal(thread) {
+  if (!thread || !thread.threadId) return;
+  threadToDelete = thread;
+  els.deleteThreadTitle.textContent = thread.title || 'Untitled thread';
+  els.deleteThreadMeta.textContent = thread.projectId ? `Project: ${thread.projectId}` : '';
+  els.deleteThreadMeta.hidden = !thread.projectId;
+  els.deleteForceCheck.checked = false;
+  els.deleteForceWrap.hidden = true;
+  if (els.deleteForceLabel) els.deleteForceLabel.hidden = false;
+  els.deleteErrorText.textContent = '';
+  els.deleteErrorText.hidden = true;
+  setBusy(els.deleteConfirmBtn, false);
+  openDialog(els.deleteModal);
+  if (els.deleteCancelBtn) els.deleteCancelBtn.focus();
+}
+
+async function handleDeleteConfirm() {
+  if (!threadToDelete || !threadToDelete.threadId) return;
+  const title = threadToDelete.title || 'Untitled thread';
+  const threadId = threadToDelete.threadId;
+  setBusy(els.deleteConfirmBtn, true, 'Deleting…');
+  try {
+    await api('/api/thread/delete', {
+      method: 'POST',
+      body: { threadId, force: Boolean(els.deleteForceCheck.checked) },
+    });
+    if (selectedThreadId === threadId) selectedThreadId = null;
+    threadToDelete = null;
+    closeDialog(els.deleteModal);
+    toast(`Deleted "${title}"`, 'success');
+    await fetchState();
+  } catch (err) {
+    const message = (err && err.message) || 'Could not delete thread.';
+    els.deleteErrorText.textContent = message;
+    els.deleteErrorText.hidden = false;
+    if (message.includes('force: true') || message.includes('other participants')) {
+      if (els.deleteForceLabel) els.deleteForceLabel.hidden = false;
+      els.deleteForceWrap.hidden = false;
+      els.deleteForceCheck.focus();
+    } else {
+      if (els.deleteForceLabel) els.deleteForceLabel.hidden = true;
+      els.deleteForceWrap.hidden = false;
+      toast(message, 'error');
+    }
+  } finally {
+    setBusy(els.deleteConfirmBtn, false);
+  }
+}
+
+function renderThreads(threads) {
+  const sig = JSON.stringify({
+    minuteBucket: Math.floor(Date.now() / 60000),
+    filter,
+    projectFilter,
+    selectedThreadId,
+    myIds: myIdentityIds(),
+    threads,
+    configured: state && state.configured,
+  });
+  if (sig === lastThreadsSig) return;
+  lastThreadsSig = sig;
+
+  const filtered = (threads || []).filter(matchesFilter);
+  els.threadsCount.textContent =
+    filtered.length === (threads || []).length
+      ? `${filtered.length} thread${filtered.length === 1 ? '' : 's'}`
+      : `${filtered.length} shown · ${threads.length} total`;
+
+  els.threadsList.replaceChildren();
+
+  for (const thread of filtered) {
+    if (!thread) continue;
+    const joined = isJoined(thread);
+    const status = normalizeStatus(thread.status);
+    const isSelected = thread.threadId && thread.threadId === selectedThreadId;
+
+    const card = el('article', `thread-card${isSelected ? ' is-selected' : ''}`);
+    card.tabIndex = 0;
+    card.setAttribute('role', 'button');
+    card.setAttribute('aria-pressed', String(Boolean(isSelected)));
+    card.setAttribute('aria-label', `Select thread: ${thread.title || 'Untitled thread'}`);
+
+    const top = el('div', 'thread-top');
+    top.appendChild(el('span', 'thread-title', thread.title || 'Untitled thread'));
+
+    const badges = el('span', 'badges');
+    if (thread.projectId) {
+      const projectBadge = el('span', 'badge badge-project', String(thread.projectId));
+      projectBadge.title = String(thread.projectId);
+      badges.appendChild(projectBadge);
+    }
+    if (status) {
+      const known = ['listening', 'working', 'closed'].includes(status) ? status : 'default';
+      badges.appendChild(el('span', `badge badge-${known}`, status));
+    }
+    if (joined) badges.appendChild(el('span', 'badge badge-joined', 'Joined'));
+    top.appendChild(badges);
+    card.appendChild(top);
+
+    if (Array.isArray(thread.tags) && thread.tags.length) {
+      const tags = el('div', 'thread-tags');
+      for (const tag of thread.tags) {
+        if (tag) tags.appendChild(el('span', 'badge badge-tag', String(tag)));
+      }
+      if (tags.children.length) card.appendChild(tags);
+    }
+
+    const members = Array.isArray(thread.members) ? thread.members : [];
+    const names = memberNames(thread);
+    const memberText = members.length
+      ? `${members.length} member${members.length === 1 ? '' : 's'}${names.length ? ` · ${names.join(', ')}` : ''}`
+      : 'No members yet — join to follow along';
+    card.appendChild(el('p', 'thread-meta', memberText));
+
+    if (thread.lastActivity) {
+      card.appendChild(el('p', 'thread-activity', `Active ${formatRelative(thread.lastActivity)}`));
+    }
+
+    const actions = el('div', 'thread-actions');
+    actions.appendChild(
+      el(
+        'span',
+        'muted small',
+        joined ? 'You’re in — new posts surface here.' : 'Not joined yet',
+      ),
+    );
+    const actionGroup = el('div', 'thread-action-group');
+    const joinBtn = el(
+      'button',
+      joined ? 'btn btn-danger-ghost btn-small' : 'btn btn-primary btn-small',
+      joined ? 'Leave' : 'Join',
+    );
+    joinBtn.type = 'button';
+    joinBtn.addEventListener('click', (event) => {
+      event.stopPropagation();
+      setMembership(thread, !joined, joinBtn);
+    });
+    actionGroup.appendChild(joinBtn);
+
+    if (status !== 'closed') {
+      const closeBtn = el('button', 'btn btn-subtle btn-small', 'Close');
+      closeBtn.type = 'button';
+      closeBtn.addEventListener('click', (event) => {
+        event.stopPropagation();
+        closeThread(thread, closeBtn);
+      });
+      actionGroup.appendChild(closeBtn);
+    }
+
+    const deleteBtn = el('button', 'btn btn-danger-ghost btn-small', 'Delete');
+    deleteBtn.type = 'button';
+    deleteBtn.addEventListener('click', (event) => {
+      event.stopPropagation();
+      openDeleteModal(thread);
+    });
+    actionGroup.appendChild(deleteBtn);
+
+    actions.appendChild(actionGroup);
+    card.appendChild(actions);
+
+    card.addEventListener('click', (event) => {
+      if (event.target.closest('button')) return;
+      if (thread.threadId) selectThread(thread.threadId);
+    });
+    card.addEventListener('keydown', (event) => {
+      if ((event.key === 'Enter' || event.key === ' ') && event.target === card) {
+        event.preventDefault();
+        if (thread.threadId) selectThread(thread.threadId);
+      }
+    });
+
+    els.threadsList.appendChild(card);
+  }
+
+  const showEmpty = filtered.length === 0;
+  els.threadsEmpty.hidden = !showEmpty;
+  if (showEmpty) {
+    if (state && !state.configured) {
+      els.threadsEmptyText.textContent = 'Connect first to see your team’s threads';
+    } else {
+      const labels = {
+        open: 'No open threads right now',
+        listening: 'No threads are listening right now',
+        working: 'Nothing is being worked on right now',
+        closed: 'No closed threads yet',
+        all: 'No threads yet',
+      };
+      els.threadsEmptyText.textContent = labels[filter] || 'No threads here yet';
+    }
+  }
+}
+
+/* ---------- Invites ---------- */
+
+async function respondToInvite(invite, accept, acceptBtn, declineBtn) {
+  const inviteId = invite && invite.inviteId;
+  if (!inviteId) return;
+  setBusy(acceptBtn, true, accept ? 'Accepting…' : 'Accept');
+  setBusy(declineBtn, true, accept ? 'Decline' : 'Declining…');
+  try {
+    await api(accept ? '/api/invite/accept' : '/api/invite/decline', {
+      method: 'POST',
+      body: { inviteId },
+    });
+    toast(
+      accept
+        ? `Joined ${invite.threadTitle || 'the thread'} — welcome in.`
+        : 'Invite declined.',
+      'success',
+    );
+    if (accept && invite.threadId) selectedThreadId = invite.threadId;
+    await fetchState();
+  } catch (err) {
+    toast(err.message || 'Could not respond to invite.', 'error');
+  } finally {
+    setBusy(acceptBtn, false);
+    setBusy(declineBtn, false);
+  }
+}
+
+function renderInvites(invites) {
+  const sig = JSON.stringify({
+    minuteBucket: Math.floor(Date.now() / 60000),
+    invites: invites || [],
+  });
+  if (sig === lastInvitesSig) {
+    els.invitesBanner.hidden = !(invites && invites.length);
+    return;
+  }
+  lastInvitesSig = sig;
+
+  const list = Array.isArray(invites) ? invites : [];
+  els.invitesBanner.hidden = list.length === 0;
+  els.invitesCount.textContent = String(list.length);
+  els.invitesList.replaceChildren();
+
+  for (const invite of list) {
+    if (!invite) continue;
+    const card = el('article', 'invite-card');
+
+    const main = el('div', 'invite-main');
+    const sender = el('p', 'invite-sender');
+    sender.appendChild(
+      el('span', '', `${invite.fromName || 'Someone'} invited you`),
+    );
+    if (invite.fromBranch) {
+      sender.appendChild(el('span', 'badge badge-branch', invite.fromBranch));
+    }
+    main.appendChild(sender);
+    main.appendChild(el('p', 'invite-thread', invite.threadTitle || 'A thread'));
+    if (invite.note) main.appendChild(el('p', 'invite-note', invite.note));
+    if (invite.createdAt) {
+      main.appendChild(el('p', 'invite-meta', `Invited ${formatRelative(invite.createdAt)}`));
+    }
+    card.appendChild(main);
+
+    const actions = el('div', 'invite-actions');
+    const acceptBtn = el('button', 'btn btn-primary btn-small', 'Accept');
+    acceptBtn.type = 'button';
+    const declineBtn = el('button', 'btn btn-danger-ghost btn-small', 'Decline');
+    declineBtn.type = 'button';
+    acceptBtn.addEventListener('click', () => respondToInvite(invite, true, acceptBtn, declineBtn));
+    declineBtn.addEventListener('click', () => respondToInvite(invite, false, acceptBtn, declineBtn));
+    actions.append(acceptBtn, declineBtn);
+    card.appendChild(actions);
+
+    els.invitesList.appendChild(card);
+  }
+}
+
+/* ---------- Claims ---------- */
+
+function renderClaims(claims) {
+  const minuteBucket = Math.floor(Date.now() / 60000);
+  const sig = JSON.stringify({ minuteBucket, claims: claims || [] });
+  if (sig === lastClaimsSig) return;
+  lastClaimsSig = sig;
+
+  const list = Array.isArray(claims) ? claims : [];
+  els.claimsList.replaceChildren();
+  els.claimsEmpty.hidden = list.length > 0;
+
+  for (const claim of list) {
+    if (!claim || !claim.resource) continue;
+    const row = el('div', 'claim-row');
+    const resource = el('span', 'claim-resource', claim.resource);
+    resource.title = claim.resource;
+    row.appendChild(resource);
+
+    if (claim.projectId) {
+      const claimProject = el('span', 'claim-project', String(claim.projectId));
+      claimProject.title = String(claim.projectId);
+      row.appendChild(claimProject);
+    }
+
+    const mins = remainingMinutes(claim.expiresAt);
+    let countdownText = 'No expiry';
+    let expired = false;
+    if (mins === null) {
+      countdownText = 'Expires soon';
+    } else if (mins <= 0) {
+      countdownText = 'Expired';
+      expired = true;
+    } else {
+      countdownText = mins === 1 ? '1 min left' : `${mins} min left`;
+    }
+    row.appendChild(
+      el('span', `claim-countdown${expired ? ' is-expired' : ''}`, countdownText),
+    );
+
+    const releaseBtn = el('button', 'btn btn-danger-ghost btn-small', 'Release');
+    releaseBtn.type = 'button';
+    releaseBtn.addEventListener('click', async () => {
+      setBusy(releaseBtn, true, 'Releasing…');
+      try {
+        await api('/api/release', {
+          method: 'POST',
+          body: { resource: claim.resource, ...(claim.projectId ? { projectId: claim.projectId } : {}) },
+        });
+        toast(`Released ${claim.resource}`, 'success');
+        lastClaimsSig = '';
+        await fetchState();
+      } catch (err) {
+        toast(err.message || 'Could not release claim.', 'error');
+      } finally {
+        setBusy(releaseBtn, false);
+      }
+    });
+    row.appendChild(releaseBtn);
+    els.claimsList.appendChild(row);
+  }
+}
+
+/* ---------- Composer ---------- */
+
+async function handleComposerSubmit(event) {
+  event.preventDefault();
+  const body = els.postBody.value.trim();
+  if (!body) {
+    toast('Write a message first — even one line helps your team.', 'error');
+    els.postBody.focus();
+    return;
+  }
+
+  const type = els.postType.value || 'update';
+  let payload;
+
+  if (composerMode === 'new') {
+    const title = els.postTitle.value.trim();
+    if (!title) {
+      toast('Give your new thread a title.', 'error');
+      els.postTitle.focus();
+      return;
+    }
+    const tags = els.postTags.value
+      .split(',')
+      .map((t) => t.trim())
+      .filter(Boolean);
+    payload = {
+      title,
+      tags,
+      type,
+      body,
+      ...(els.postProject.value ? { projectId: els.postProject.value } : {}),
+    };
+  } else {
+    if (!selectedThreadId) {
+      toast('Pick a thread on the left first — or switch to New Forum Thread.', 'error');
+      return;
+    }
+    payload = { threadId: selectedThreadId, type, body };
+  }
+
+  setBusy(els.sendBtn, true, 'Sending…');
+  try {
+    await api('/api/post', { method: 'POST', body: payload });
+    toast(
+      composerMode === 'new' ? 'New thread posted to Discord.' : 'Posted to Discord.',
+      'success',
+    );
+    els.postBody.value = '';
+    if (composerMode === 'new') {
+      els.postTitle.value = '';
+      els.postTags.value = '';
+      els.postTitle.focus();
+    } else {
+      els.postBody.focus();
+    }
+    await fetchState();
+    if (composerMode === 'existing' && selectedThreadId) {
+      await fetchMessages(selectedThreadId);
+    }
+  } catch (err) {
+    toast(err.message || 'Could not post to Discord.', 'error');
+  } finally {
+    setBusy(els.sendBtn, false);
+  }
+}
+
+/* ---------- Claims form ---------- */
+
+async function handleClaimSubmit(event) {
+  event.preventDefault();
+  const resource = els.claimResource.value.trim();
+  if (!resource) {
+    toast('Enter a resource to claim — a file, scene, or task name.', 'error');
+    els.claimResource.focus();
+    return;
+  }
+  let ttlMinutes = Number.parseInt(els.claimTtl.value, 10);
+  if (!Number.isFinite(ttlMinutes) || ttlMinutes < 1) {
+    toast('Enter a TTL of at least 1 minute.', 'error');
+    els.claimTtl.focus();
+    return;
+  }
+  ttlMinutes = Math.min(ttlMinutes, 480);
+
+  const payload = { resource, ttlMinutes };
+  const threadForClaim = selectedThread();
+  const claimProjectId =
+    (threadForClaim && threadForClaim.projectId) ||
+    (projectFilter !== 'all' ? projectFilter : '') ||
+    firstAvailableProjectId();
+  if (claimProjectId) payload.projectId = claimProjectId;
+  if (selectedThreadId) payload.threadId = selectedThreadId;
+
+  setBusy(els.claimBtn, true, 'Claiming…');
+  try {
+    await api('/api/claim', { method: 'POST', body: payload });
+    toast(`Claimed ${resource} for ${ttlMinutes} minutes.`, 'success');
+    els.claimResource.value = '';
+    els.claimResource.focus();
+    await fetchState();
+  } catch (err) {
+    toast(err.message || 'Could not claim resource.', 'error');
+  } finally {
+    setBusy(els.claimBtn, false);
+  }
+}
+
+/* ---------- Rendering from state ---------- */
+
+function render() {
+  if (!state || typeof state !== 'object') return;
+
+  if (!state.configured) setStatusPill('setup', 'Setup Required');
+  else if (state.connected) setStatusPill('connected', 'Connected');
+  else setStatusPill('connecting', 'Connecting…');
+
+  renderIdentity();
+  renderAgentSnippets();
+  populateConfigForm(setupRefs);
+  populateConfigForm(settingsRefs);
+  populateWakeSettings();
+
+  els.setupCard.hidden = Boolean(state.configured);
+
+  if (state.error && String(state.error).trim()) {
+    els.stateErrorText.textContent = String(state.error);
+    els.stateError.hidden = false;
+  } else {
+    els.stateError.hidden = true;
+  }
+
+  const status = state.status || null;
+
+  // Clear a stale selection if the thread vanished from the board.
+  if (selectedThreadId && Array.isArray(state.threads)) {
+    const exists = state.threads.some((t) => t && t.threadId === selectedThreadId);
+    if (!exists) selectedThreadId = null;
+  }
+
+  renderProjectFilter();
+  renderPostProjects();
+  renderInvites(status && status.pendingInvites ? status.pendingInvites : []);
+  renderThreads(state.threads || []);
+  updateComposerLabel();
+  if (updateThreadMessagesVisibility() && messagesThreadId !== selectedThreadId) {
+    fetchMessages(selectedThreadId);
+  }
+  renderClaims(status && status.claims ? status.claims : []);
+}
+
+/* ---------- Polling (fallback) + real-time SSE ---------- */
+
+async function fetchState() {
+  try {
+    const data = await api('/api/state');
+    pollErrorShown = false;
+    state = data && typeof data === 'object' ? data : {};
+    render();
+    return state;
+  } catch (err) {
+    if (!state) setStatusPill('connecting', 'Connecting…');
+    if (!pollErrorShown) {
+      pollErrorShown = true;
+      toast(`Couldn’t reach the local Coordinate daemon: ${err.message}`, 'error');
+    }
+    return null;
+  }
+}
+
+function parseEventData(event) {
+  try {
+    return event && event.data ? JSON.parse(event.data) : null;
+  } catch {
+    return null;
+  }
+}
+
+function connectEvents() {
+  if (typeof EventSource === 'undefined') {
+    sseConnected = false;
+    return;
+  }
+  if (eventSource) {
+    try {
+      eventSource.close();
+    } catch {
+      // already closed — opening a fresh stream below
+    }
+    eventSource = null;
+  }
+  try {
+    eventSource = new EventSource('/api/events');
+  } catch {
+    sseConnected = false;
+    return;
+  }
+
+  eventSource.addEventListener('open', () => {
+    sseConnected = true;
+  });
+  eventSource.addEventListener('ready', () => {
+    sseConnected = true;
+  });
+  eventSource.addEventListener('error', () => {
+    sseConnected = false;
+  });
+
+  eventSource.addEventListener('message', (event) => {
+    const payload = parseEventData(event);
+    fetchState();
+    if (!payload || typeof payload !== 'object') return;
+    if (selectedThreadId && payload.threadId === selectedThreadId) {
+      fetchMessages(selectedThreadId);
+    }
+    const mine = myIdentityIds();
+    const fromInstanceId = payload.from && payload.from.instanceId;
+    const isMine = Boolean(fromInstanceId && mine.includes(fromInstanceId));
+    if (!isMine) {
+      const fromName = (payload.from && payload.from.name) || 'Unknown';
+      const threadTitle = payload.threadTitle || 'thread';
+      toast(`New message from ${fromName} in ${threadTitle}`);
+    }
+  });
+
+  eventSource.addEventListener('invite', (event) => {
+    const payload = parseEventData(event);
+    fetchState();
+    if (!payload || typeof payload !== 'object') return;
+    toast(`Invite from ${payload.fromName || 'Someone'}: ${payload.threadTitle || 'a thread'}`);
+  });
+
+  eventSource.addEventListener('stopped', () => {
+    fetchState();
+  });
+}
+
+function schedulePoll() {
+  if (pollTimer !== null) window.clearTimeout(pollTimer);
+  const delay = sseConnected ? 15000 : 3000;
+  pollTimer = window.setTimeout(async () => {
+    pollTimer = null;
+    if (document.visibilityState === 'visible') {
+      await fetchState();
+    }
+    schedulePoll();
+  }, delay);
+}
+
+/* ---------- Dialogs ---------- */
+
+function openDialog(dialog) {
+  if (!dialog) return;
+  if (typeof dialog.showModal === 'function') {
+    if (!dialog.open) dialog.showModal();
+  } else {
+    dialog.setAttribute('open', '');
+  }
+}
+
+function closeDialog(dialog) {
+  if (!dialog) return;
+  if (typeof dialog.close === 'function' && dialog.open) dialog.close();
+  else dialog.removeAttribute('open');
+}
+
+for (const dialog of [els.agentModal, els.settingsModal, els.deleteModal]) {
+  dialog.addEventListener('click', (event) => {
+    if (event.target === dialog) closeDialog(dialog);
+  });
+}
+
+document.querySelectorAll('[data-close-dialog]').forEach((button) => {
+  button.addEventListener('click', () => closeDialog($(button.dataset.closeDialog)));
+});
+
+/* ---------- Wiring ---------- */
+
+els.setupForm.addEventListener('input', () => {
+  setupDirty = true;
+});
+els.settingsForm.addEventListener('input', () => {
+  settingsDirty = true;
+});
+els.settingsForm.addEventListener('change', () => {
+  settingsDirty = true;
+});
+
+document.querySelectorAll('[data-wake-preset]').forEach((button) => {
+  button.addEventListener('click', () => {
+    const preset = button.dataset.wakePreset;
+    settingsDirty = true;
+    if (!els.setWakeCmd) return;
+    if (preset === 'off') {
+      els.setWakeCmd.value = '';
+    } else if (preset === 'claude') {
+      els.setWakeCmd.value = 'claude -p --continue "$BOARD_PROMPT"';
+    } else if (preset === 'codex') {
+      els.setWakeCmd.value = 'codex exec resume --last "$BOARD_PROMPT"';
+    }
+    els.setWakeCmd.focus();
+  });
+});
+
+if (els.refreshMessagesBtn) {
+  els.refreshMessagesBtn.addEventListener('click', () => {
+    if (selectedThreadId) fetchMessages(selectedThreadId);
+  });
+}
+
+els.setupForm.addEventListener('submit', (event) =>
+  handleConfigSubmit(event, setupRefs, { requirePeer: true }),
+);
+els.settingsForm.addEventListener('submit', (event) =>
+  handleConfigSubmit(event, settingsRefs, { requirePeer: false, closeDialog: true }),
+);
+
+els.agentBtn.addEventListener('click', () => {
+  renderAgentSnippets();
+  openDialog(els.agentModal);
+});
+
+els.settingsBtn.addEventListener('click', () => {
+  syncSettingsForm();
+  openDialog(els.settingsModal);
+});
+
+els.copyMcpBtn.addEventListener('click', () => {
+  copyText(currentMcpUrl(), 'MCP URL copied to clipboard');
+});
+
+document.querySelectorAll('[data-copy-target]').forEach((button) => {
+  button.addEventListener('click', () => {
+    const target = $(button.dataset.copyTarget);
+    const block = button.closest('.snippet-block');
+    const heading = block && block.querySelector('h3') ? block.querySelector('h3').textContent : '';
+    copyText(
+      target ? target.textContent : '',
+      heading ? `${heading} copied to clipboard` : 'Copied to clipboard',
+    );
+  });
+});
+
+document.querySelectorAll('.filter-btn').forEach((button) => {
+  button.addEventListener('click', () => {
+    filter = button.dataset.filter || 'open';
+    document.querySelectorAll('.filter-btn').forEach((b) => {
+      const active = b === button;
+      b.classList.toggle('is-active', active);
+      b.setAttribute('aria-pressed', String(active));
+    });
+    lastThreadsSig = '';
+    if (state) renderThreads(state.threads || []);
+  });
+});
+
+function handleProjectFilterChange() {
+  projectFilter = els.projectFilter.value || 'all';
+  postProjectTouched = false;
+  applyPostProjectDefault(true);
+  lastThreadsSig = '';
+  if (state) renderThreads(state.threads || []);
+}
+
+els.projectFilter.addEventListener('change', handleProjectFilterChange);
+els.projectFilter.addEventListener('input', handleProjectFilterChange);
+
+els.postProject.addEventListener('change', () => {
+  postProjectTouched = true;
+});
+els.postProject.addEventListener('input', () => {
+  postProjectTouched = true;
+});
+
+els.deleteConfirmBtn.addEventListener('click', handleDeleteConfirm);
+els.deleteCancelBtn.addEventListener('click', () => closeDialog(els.deleteModal));
+
+els.newThreadBtn.addEventListener('click', () => {
+  setComposerMode('new', { focus: true });
+  if (window.innerWidth <= 980) {
+    els.composerPanel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+});
+
+els.modeExisting.addEventListener('change', () => setComposerMode('existing'));
+els.modeNew.addEventListener('change', () => setComposerMode('new'));
+
+els.composerForm.addEventListener('submit', handleComposerSubmit);
+els.claimForm.addEventListener('submit', handleClaimSubmit);
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') fetchState();
+});
+
+/* ---------- Go ---------- */
+
+setComposerMode('existing');
+connectEvents();
+fetchState();
+schedulePoll();

@@ -1,0 +1,46 @@
+# t3-board server — native (non-Docker) deployment on the VPS.
+#
+# Install (as root, adjust paths if you deploy elsewhere):
+#
+#   useradd --system --home /var/lib/t3-board t3board
+#   mkdir -p /opt/t3-board /etc/t3-board /var/lib/t3-board
+#   # check out / copy the built repo into /opt/t3-board, then:
+#   npm ci && npm run build
+#   cp .env.example /etc/t3-board/server.env
+#   # edit server.env: DISCORD_TOKEN, DISCORD_PROJECT_FORUMS, ...
+#   # set DB_PATH=/var/lib/t3-board/board.db in server.env
+#   chmod 600 /etc/t3-board/server.env
+#   chown -R t3board:t3board /var/lib/t3-board
+#   cp packages/server/systemd/t3-bridge-server.service /etc/systemd/system/
+#   systemctl daemon-reload
+#   systemctl enable --now t3-bridge-server
+#   journalctl -u t3-bridge-server -f
+
+[Unit]
+Description=t3-board server (Discord board bridge)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=t3board
+Group=t3board
+WorkingDirectory=/opt/t3-board
+EnvironmentFile=/etc/t3-board/server.env
+ExecStart=/usr/bin/node packages/server/dist/index.js
+Restart=on-failure
+RestartSec=5
+
+# Hardening: dedicated unprivileged user, no privilege escalation, private
+# /tmp, and the filesystem is read-only except the state directory holding
+# the SQLite database (DB_PATH, e.g. /var/lib/t3-board/board.db).
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/t3-board
+ProtectHome=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

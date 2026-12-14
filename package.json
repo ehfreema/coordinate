@@ -1,0 +1,24 @@
+{
+  "name": "t3-board",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "npm run build -w @t3-board/shared && npm run build -w @t3-board/server && npm run build -w @t3-board/client",
+    "typecheck": "npm run build -w @t3-board/shared && npm run typecheck -w @t3-board/server && npm run typecheck -w @t3-board/client",
+    "test": "npm run build && node --test packages/shared/test/*.test.mjs packages/server/test/*.test.mjs packages/client/test/*.test.mjs",
+    "setup:client": "npm run build -w @t3-board/shared && npm run build -w @t3-board/client && npm run setup -w @t3-board/client"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
+  },
+  "allowScripts": {
+    "better-sqlite3@13.2.0": true
+  }
+}

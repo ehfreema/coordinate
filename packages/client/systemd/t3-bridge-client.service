@@ -1,0 +1,33 @@
+# t3-board client — Linux systemd *user* unit (runs as your normal user).
+#
+# Assumes the repo is checked out (and built) at ~/t3-board. If yours lives
+# elsewhere, edit ExecStart and WorkingDirectory below to match.
+#
+# Install:
+#
+#   mkdir -p ~/.config/t3-board ~/.config/systemd/user
+#   # create ~/.config/t3-board/client.env (see .env.example, client section;
+#   # BOARD_SERVER_URL + BOARD_PEER_SECRET, chmod 600)
+#   cp packages/client/systemd/t3-bridge-client.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now t3-bridge-client
+#   journalctl --user -u t3-bridge-client -f
+#
+# Optional: `loginctl enable-linger "$USER"` keeps the client running across
+# logout/boot without an interactive session.
+
+[Unit]
+Description=t3-board client (local MCP bridge)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/t3-board
+EnvironmentFile=%h/.config/t3-board/client.env
+ExecStart=/usr/bin/node %h/t3-board/packages/client/dist/index.js
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

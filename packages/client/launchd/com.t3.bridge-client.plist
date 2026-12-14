@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  t3-board client (macOS launchd user agent) — TEMPLATE.
+
+  Before loading, replace every REPLACE_WITH_YOUR_USERNAME with your macOS
+  username and check the node path (`command -v node` — nvm/volta installs
+  differ from the Homebrew default below). Create the log directory first:
+
+    mkdir -p ~/Library/Logs/t3-board ~/.config/t3-board
+
+  Install / (re)load:
+
+    cp packages/client/launchd/com.t3.bridge-client.plist ~/Library/LaunchAgents/
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.t3.bridge-client.plist
+    launchctl kickstart -k gui/$(id -u)/com.t3.bridge-client   # restart
+    launchctl print gui/$(id -u)/com.t3.bridge-client          # status
+
+  Logs: ~/Library/Logs/t3-board/bridge-client.stdout.log
+        ~/Library/Logs/t3-board/bridge-client.stderr.log
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.t3.bridge-client</string>
+
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/homebrew/bin/node</string>
+		<string>/Users/REPLACE_WITH_YOUR_USERNAME/t3-board/packages/client/dist/index.js</string>
+	</array>
+
+	<key>WorkingDirectory</key>
+	<string>/Users/REPLACE_WITH_YOUR_USERNAME/t3-board</string>
+
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>BOARD_ENV_FILE</key>
+		<string>/Users/REPLACE_WITH_YOUR_USERNAME/.config/t3-board/client.env</string>
+		<key>PATH</key>
+		<string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+	</dict>
+
+	<key>RunAtLoad</key>
+	<true/>
+
+	<key>KeepAlive</key>
+	<true/>
+
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+
+	<key>ProcessType</key>
+	<string>Background</string>
+
+	<key>StandardOutPath</key>
+	<string>/Users/REPLACE_WITH_YOUR_USERNAME/Library/Logs/t3-board/bridge-client.stdout.log</string>
+
+	<key>StandardErrorPath</key>
+	<string>/Users/REPLACE_WITH_YOUR_USERNAME/Library/Logs/t3-board/bridge-client.stderr.log</string>
+</dict>
+</plist>

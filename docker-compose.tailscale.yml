@@ -1,0 +1,42 @@
+# Tailscale sidecar deployment for the t3-board server.
+#
+# The sidecar owns the network namespace; the server has no published ports
+# and binds 127.0.0.1 inside that namespace. Tailscale serves it on the
+# tailnet (and via Funnel if you enable it):
+#
+#   cp .env.example .env        # fill DISCORD_TOKEN, TAILSCALE_AUTHKEY, ...
+#   docker compose -f docker-compose.tailscale.yml up -d --build
+#   docker compose -f docker-compose.tailscale.yml exec tailscale \
+#     tailscale serve --bg 4320                 # tailnet only
+#   docker compose -f docker-compose.tailscale.yml exec tailscale \
+#     tailscale funnel --bg 4320                # public HTTPS on 443
+#
+# The auth key is a secret: the real value lives in .env (gitignored), never
+# in .env.example or this file.
+
+services:
+  tailscale:
+    image: tailscale/tailscale:latest
+    hostname: ${TAILSCALE_HOSTNAME:-t3-board}
+    environment:
+      TS_AUTHKEY: ${TAILSCALE_AUTHKEY:?set TAILSCALE_AUTHKEY in .env}
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_USERSPACE: "false"
+    volumes:
+      - tailscale-state:/var/lib/tailscale
+      - /dev/net/tun:/dev/net/tun
+    cap_add:
+      - NET_ADMIN
+    restart: unless-stopped
+
+  board-server:
+    build: .
+    network_mode: service:tailscale
+    depends_on:
+      - tailscale
+    env_file:
+      - .env
+    restart: unless-stopped
+
+volumes:
+  tailscale-state:

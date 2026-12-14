@@ -1,0 +1,487 @@
+import { execFile, spawn } from 'node:child_process';
+import type { PushFrame } from '@t3-board/shared';
+import type { Link } from '../net/link.js';
+import type { InboundAdapter } from './index.js';
+
+const PREVIEW_LENGTH = 120;
+const DEFAULT_WAKE_TIMEOUT_MS = 60_000;
+
+export interface PushWakeAdapterOptions {
+  wakeCmd?: string;
+  notify?: boolean;
+  onEvent?: (frame: PushFrame) => void;
+  wakeTimeoutMs?: number; // default 60_000
+  runWake?: (cmd: string, env: Record<string, string>, stdinJson: string) => Promise<void>;
+  sendNotify?: (title: string, body: string) => void;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function stringField(record: Record<string, unknown> | undefined, key: string): string | undefined {
+  const value = record?.[key];
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+function preview(text: string): string {
+  const collapsed = text.replace(/\s+/g, ' ').trim();
+  return collapsed.length > PREVIEW_LENGTH
+    ? `${collapsed.slice(0, PREVIEW_LENGTH)}…`
+    : collapsed;
+}
+
+function summarizeValue(value: unknown): string {
+  if (value === undefined) return '(no payload)';
+  if (typeof value === 'string') return preview(value);
+  try {
+    return preview(JSON.stringify(value) ?? String(value));
+  } catch {
+    return String(value);
+  }
+}
+
+interface MessageParts {
+  id?: string;
+  threadId?: string;
+  projectId?: string;
+  threadTitle?: string;
+  fromName?: string;
+  fromKind?: string;
+  type?: string;
+  body?: string;
+  refs: string[];
+}
+
+function messageParts(payload: Record<string, unknown> | undefined): MessageParts {
+  const from = isRecord(payload?.from) ? payload.from : undefined;
+  const refs = Array.isArray(payload?.refs)
+    ? payload.refs.filter((r): r is string => typeof r === 'string')
+    : [];
+  return {
+    id: stringField(payload, 'id') ?? stringField(payload, 'messageId'),
+    threadId: stringField(payload, 'threadId'),
+    projectId: stringField(payload, 'projectId'),
+    threadTitle: stringField(payload, 'threadTitle') ?? stringField(payload, 'title'),
+    fromName:
+      stringField(from, 'name') ??
+      stringField(payload, 'fromName') ??
+      stringField(from, 'instanceId') ??
+      stringField(payload, 'fromInstanceId') ??
+      (typeof payload?.from === 'string' ? payload.from : undefined),
+    fromKind: stringField(from, 'kind') ?? stringField(payload, 'fromKind'),
+    type: stringField(payload, 'type'),
+    body: typeof payload?.body === 'string' ? payload.body : undefined,
+    refs,
+  };
+}
+
+interface InviteParts {
+  inviteId?: string;
+  threadId?: string;
+  threadTitle?: string;
+  fromName?: string;
+  note?: string;
+}
+
+function inviteParts(payload: Record<string, unknown> | undefined): InviteParts {
+  const from = isRecord(payload?.from) ? payload.from : undefined;
+  return {
+    inviteId: stringField(payload, 'inviteId') ?? stringField(payload, 'id'),
+    threadId: stringField(payload, 'threadId'),
+    threadTitle: stringField(payload, 'threadTitle') ?? stringField(payload, 'title'),
+    fromName:
+      stringField(from, 'name') ??
+      stringField(payload, 'fromName') ??
+      stringField(payload, 'inviterName') ??
+      stringField(payload, 'fromInstanceId') ??
+      stringField(from, 'instanceId'),
+    note: stringField(payload, 'note') ?? stringField(payload, 'body'),
+  };
+}
+
+/**
+ * Render a crisp, self-contained prompt for an agent woken by a push frame
+ * (also used for the hook-drain `formatted` text). Every field is looked up
+ * defensively so malformed payloads degrade to `(unknown)` instead of
+ * throwing — untrusted bodies are only ever interpolated as plain text.
+ */
+export function formatPushPrompt(frame: PushFrame): string {
+  const payload = isRecord(frame?.payload) ? frame.payload : undefined;
+  switch (frame?.event) {
+    case 'message': {
+      const m = messageParts(payload);
+      const lines = [
+        'New board message arrived.',
+        `- From: ${m.fromName ?? '(unknown)'}${m.fromKind ? ` (${m.fromKind})` : ''}`,
+        `- Project: ${m.projectId ?? '(unknown)'}`,
+        `- Thread: ${m.threadTitle ? `"${m.threadTitle}" ` : ''}(${m.threadId ?? 'unknown'})`,
+        `- Message: ${m.id ?? '(unknown)'}`,
+        `- Type: ${m.type ?? '(unknown)'}`,
+        ...(m.refs.length > 0 ? [`- Refs: ${m.refs.join(', ')}`] : []),
+        '',
+        m.body ?? '',
+        '',
+        `Handle this message and reply via board_reply (messageId: ${m.id ?? 'unknown'}) — or board_post (threadId: ${m.threadId ?? 'unknown'}) if a plain reply is not appropriate — then call board_ack (messageId: ${m.id ?? 'unknown'}) when handled.`,
+      ];
+      return lines.join('\n');
+    }
+    case 'invite': {
+      const inv = inviteParts(payload);
+      const lines = [
+        'New board invite arrived.',
+        `- Inviter: ${inv.fromName ?? '(unknown)'}`,
+        `- Thread: ${inv.threadTitle ? `"${inv.threadTitle}" ` : ''}(${inv.threadId ?? 'unknown'})`,
+        `- Invite: ${inv.inviteId ?? '(unknown)'}`,
+        ...(inv.note ? [`- Note: ${inv.note}`] : []),
+        '',
+        `Review this invite and, if appropriate, accept it via board_accept (inviteId: ${inv.inviteId ?? 'unknown'}) to join the thread; otherwise decline it.`,
+      ];
+      return lines.join('\n');
+    }
+    default: {
+      const reason = payload ? stringField(payload, 'reason') : undefined;
+      return [
+        `Board event "${String(frame?.event)}" received.`,
+        ...(reason ? [`- Reason: ${reason}`] : []),
+        `- Payload: ${summarizeValue(frame?.payload)}`,
+      ].join('\n');
+    }
+  }
+}
+
+function summarizeMessage(payload: Record<string, unknown> | undefined): string {
+  if (!payload) return '(unstructured payload)';
+  const m = messageParts(payload);
+  const attachments = Array.isArray(payload.attachments) ? payload.attachments.length : 0;
+  const parts = [
+    m.id ? `id=${m.id}` : undefined,
+    m.threadId ? `thread=${m.threadId}` : undefined,
+    m.type ? `type=${m.type}` : undefined,
+    m.fromName ? `from=${m.fromName}` : undefined,
+    typeof payload.replyNeeded === 'boolean'
+      ? `replyNeeded=${payload.replyNeeded}`
+      : undefined,
+    attachments > 0 ? `attachments=${attachments}` : undefined,
+    m.body ? `"${preview(m.body)}"` : undefined,
+  ].filter((part): part is string => part !== undefined);
+  return parts.length > 0 ? parts.join(' ') : summarizeValue(payload);
+}
+
+function summarizeInvite(payload: Record<string, unknown> | undefined): string {
+  if (!payload) return '(unstructured payload)';
+  const inv = inviteParts(payload);
+  const parts = [
+    inv.inviteId ? `invite=${inv.inviteId}` : undefined,
+    inv.threadId ? `thread=${inv.threadId}` : undefined,
+    inv.threadTitle ? `title="${preview(inv.threadTitle)}"` : undefined,
+    inv.fromName ? `from=${inv.fromName}` : undefined,
+    inv.note ? `note="${preview(inv.note)}"` : undefined,
+  ].filter((part): part is string => part !== undefined);
+  return parts.length > 0 ? parts.join(' ') : summarizeValue(payload);
+}
+
+/**
+ * Default desktop notification. Values are passed as argv, never interpolated
+ * into the AppleScript source, so untrusted titles/bodies cannot inject
+ * AppleScript. All errors are swallowed.
+ */
+function defaultSendNotify(title: string, body: string): void {
+  try {
+    if (process.platform === 'darwin') {
+      execFile(
+        'osascript',
+        [
+          '-e',
+          'on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run',
+          title,
+          body,
+        ],
+        () => {
+          // Best-effort: notification failures are ignored.
+        },
+      );
+    } else if (process.platform === 'linux') {
+      execFile('notify-send', [title, body], () => {
+        // Best-effort: notification failures are ignored.
+      });
+    }
+  } catch {
+    // Best-effort: notification failures are ignored.
+  }
+}
+
+/**
+ * Real-time push adapter: forwards every push frame to SSE subscribers
+ * immediately, optionally fires a desktop notification, and optionally wakes
+ * an idle agent by running a configured shell command. Untrusted message
+ * content reaches the wake command only via `BOARD_*` env vars and a JSON
+ * payload on stdin — never by shell interpolation. Push handling must never
+ * crash the client, so every path is guarded.
+ */
+export class PushWakeAdapter implements InboundAdapter {
+  readonly name = 'push-wake';
+
+  private link: Link | undefined;
+  private readonly options: PushWakeAdapterOptions;
+  private readonly wakeChains = new Map<string, Promise<void>>();
+  private readonly counts = { messages: 0, invites: 0, stopped: 0, other: 0 };
+
+  constructor(options: PushWakeAdapterOptions = {}) {
+    this.options = options;
+  }
+
+  start(link: Link): void {
+    this.link = link;
+    console.error('[push-wake] started (push frames will wake agents and fan out to SSE)');
+  }
+
+  onPush(frame: PushFrame): void {
+    try {
+      const payload = isRecord(frame?.payload) ? frame.payload : undefined;
+      switch (frame?.event) {
+        case 'message': {
+          this.counts.messages += 1;
+          console.error(`[push-wake] message ${summarizeMessage(payload)}`);
+          break;
+        }
+        case 'invite': {
+          this.counts.invites += 1;
+          console.error(`[push-wake] invite ${summarizeInvite(payload)}`);
+          break;
+        }
+        case 'stopped': {
+          this.counts.stopped += 1;
+          console.error(`[push-wake] stopped ${summarizeValue(frame?.payload)}`);
+          break;
+        }
+        default: {
+          this.counts.other += 1;
+          console.error(
+            `[push-wake] unknown push event ${String(frame?.event)} ${summarizeValue(frame?.payload)}`,
+          );
+          break;
+        }
+      }
+
+      // Instant fan-out first, so SSE subscribers see the frame even while a
+      // (serialised) wake command for the same thread is still running.
+      try {
+        this.options.onEvent?.(frame);
+      } catch (err) {
+        console.error(
+          `[push-wake] onEvent failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+
+      if (frame?.event !== 'message' && frame?.event !== 'invite') return;
+
+      const prompt = formatPushPrompt(frame);
+
+      if (this.options.notify === true) {
+        const { title, body } = notifyText(frame, payload);
+        try {
+          (this.options.sendNotify ?? defaultSendNotify)(title, body);
+        } catch (err) {
+          console.error(
+            `[push-wake] sendNotify failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+
+      const wakeCmd = this.options.wakeCmd;
+      if (typeof wakeCmd !== 'string' || wakeCmd.trim().length === 0) return;
+
+      const threadId =
+        stringField(payload, 'threadId') ??
+        (frame.event === 'invite' ? inviteParts(payload).threadId : undefined);
+      const env = buildWakeEnv(frame, payload, prompt);
+      const stdinJson = JSON.stringify({ event: frame.event, payload: frame.payload, prompt });
+      this.enqueueWake(threadId ?? 'global', wakeCmd, env, stdinJson);
+    } catch (err) {
+      console.error(
+        `[push-wake] failed to handle push frame: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  stop(): void {
+    this.link = undefined;
+    this.wakeChains.clear();
+    const { messages, invites, stopped, other } = this.counts;
+    console.error(
+      `[push-wake] stopped (saw ${messages} message(s), ${invites} invite(s), ${stopped} stopped, ${other} other)`,
+    );
+  }
+
+  /**
+   * Serialise wake commands per thread (or globally when no threadId is
+   * known) so a burst of messages for one thread never spawns overlapping
+   * agents, while different threads may wake in parallel.
+   */
+  private enqueueWake(
+    key: string,
+    cmd: string,
+    env: Record<string, string>,
+    stdinJson: string,
+  ): void {
+    const runWake = this.options.runWake ?? ((c, e, s) => this.defaultRunWake(c, e, s));
+    const previous = this.wakeChains.get(key) ?? Promise.resolve();
+    const next: Promise<void> = previous
+      .catch(() => undefined)
+      .then(async () => {
+        try {
+          await runWake(cmd, env, stdinJson);
+        } catch (err) {
+          console.error(
+            `[push-wake] wake command failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      })
+      .catch(() => undefined);
+    this.wakeChains.set(key, next);
+    void next.finally(() => {
+      if (this.wakeChains.get(key) === next) this.wakeChains.delete(key);
+    });
+  }
+
+  private defaultRunWake(
+    cmd: string,
+    extraEnv: Record<string, string>,
+    stdinJson: string,
+  ): Promise<void> {
+    const timeoutMs = this.options.wakeTimeoutMs ?? DEFAULT_WAKE_TIMEOUT_MS;
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      let timer: NodeJS.Timeout | undefined;
+      const finish = (): void => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        resolve();
+      };
+      let child: ReturnType<typeof spawn>;
+      try {
+        child = spawn('/bin/sh', ['-c', cmd], {
+          env: { ...process.env, ...extraEnv },
+          stdio: ['pipe', 'ignore', 'pipe'],
+        });
+      } catch (err) {
+        console.error(
+          `[push-wake] failed to spawn wake command: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        finish();
+        return;
+      }
+      const stderrChunks: string[] = [];
+      let stderrBytes = 0;
+      child.stderr?.on('data', (chunk: Buffer) => {
+        // Keep only a bounded tail for logging; wake stderr is not relayed.
+        if (stderrBytes < 8192) {
+          stderrChunks.push(chunk.toString('utf8'));
+          stderrBytes += chunk.length;
+        }
+      });
+      child.on('error', (err) => {
+        console.error(`[push-wake] wake command error: ${err.message}`);
+        finish();
+      });
+      timer = setTimeout(() => {
+        console.error(`[push-wake] wake command timed out after ${timeoutMs}ms; killing it`);
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // Already gone.
+        }
+        // Escalate shortly after if SIGTERM did not end it.
+        const killTimer = setTimeout(() => {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // Already gone.
+          }
+        }, 1000);
+        killTimer.unref();
+      }, Math.max(0, timeoutMs));
+      child.on('close', (code, signal) => {
+        if (timer) clearTimeout(timer);
+        if (code !== 0) {
+          const stderr = stderrChunks.join('').trim();
+          console.error(
+            `[push-wake] wake command exited non-zero (code=${String(code)} signal=${String(signal)})${stderr ? `: ${stderr.slice(0, 1000)}` : ''}`,
+          );
+        }
+        finish();
+      });
+      child.stdin?.on('error', () => {
+        // EPIPE etc. are logged via the close/error path.
+      });
+      try {
+        child.stdin?.write(stdinJson);
+        child.stdin?.end();
+      } catch (err) {
+        console.error(
+          `[push-wake] failed to write wake stdin: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // Already gone.
+        }
+      }
+    });
+  }
+}
+
+function notifyText(
+  frame: PushFrame,
+  payload: Record<string, unknown> | undefined,
+): { title: string; body: string } {
+  if (frame.event === 'invite') {
+    const inv = inviteParts(payload);
+    return {
+      title: inv.threadTitle ? `Board invite: ${inv.threadTitle}` : 'Board invite',
+      body: preview(
+        `${inv.fromName ?? 'Someone'} invited you${inv.note ? `: ${inv.note}` : ''}`,
+      ),
+    };
+  }
+  const m = messageParts(payload);
+  return {
+    title: m.threadTitle ? `New board message: ${m.threadTitle}` : 'New board message',
+    body: preview(`${m.fromName ?? 'Someone'}: ${m.body ?? ''}`),
+  };
+}
+
+function buildWakeEnv(
+  frame: PushFrame,
+  payload: Record<string, unknown> | undefined,
+  prompt: string,
+): Record<string, string> {
+  if (frame.event === 'invite') {
+    const inv = inviteParts(payload);
+    return {
+      BOARD_EVENT: frame.event,
+      BOARD_THREAD_ID: inv.threadId ?? '',
+      BOARD_PROJECT_ID: stringField(payload, 'projectId') ?? '',
+      BOARD_FROM: inv.fromName ?? '',
+      BOARD_TYPE: '',
+      BOARD_BODY: inv.note ?? '',
+      BOARD_MESSAGE_ID: '',
+      BOARD_INVITE_ID: inv.inviteId ?? '',
+      BOARD_PROMPT: prompt,
+    };
+  }
+  const m = messageParts(payload);
+  return {
+    BOARD_EVENT: frame.event,
+    BOARD_THREAD_ID: m.threadId ?? '',
+    BOARD_PROJECT_ID: m.projectId ?? '',
+    BOARD_FROM: m.fromName ?? '',
+    BOARD_TYPE: m.type ?? '',
+    BOARD_BODY: m.body ?? '',
+    BOARD_MESSAGE_ID: m.id ?? '',
+    BOARD_INVITE_ID: '',
+    BOARD_PROMPT: prompt,
+  };
+}
