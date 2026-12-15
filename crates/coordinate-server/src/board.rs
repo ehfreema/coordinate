@@ -903,10 +903,303 @@ fn validate_envelope(
 
 // ------------------------------------------------------------------ claims
 
+/// A claim handed to the front of the wait queue inside a transaction.
+#[derive(Debug, Clone)]
+pub struct ClaimGrant {
+    pub session_id: String,
+    pub instance_id: String,
+    pub resource: String,
+    pub project_id: String,
+    pub workspace_id: String,
+    pub expires_at: i64,
+    pub thread_id: Option<String>,
+}
+
+impl ClaimGrant {
+    fn to_json(&self) -> Value {
+        json!({
+            "sessionId": self.session_id,
+            "instanceId": self.instance_id,
+            "resource": self.resource,
+            "projectId": self.project_id,
+            "expiresAt": self.expires_at,
+        })
+    }
+}
+
+pub struct ClaimRelease {
+    pub released: bool,
+    pub cancelled: bool,
+    pub granted: Option<ClaimGrant>,
+    pub grants: Vec<ClaimGrant>,
+}
+
+struct QueueRow {
+    id: i64,
+    session_id: String,
+    instance_id: String,
+    ttl_minutes: i64,
+    thread_id: Option<String>,
+    priority: i64,
+    expires_at: i64,
+    display_name: Option<String>,
+}
+
+fn clamp_ttl(ttl_minutes: Option<f64>) -> i64 {
+    match ttl_minutes {
+        Some(t) if t.is_finite() => t.floor().clamp(1.0, 240.0) as i64,
+        _ => 30,
+    }
+}
+
 fn prune_expired_claims(db: &Connection, now: i64) -> Res<usize> {
     Ok(db.execute("DELETE FROM claims WHERE expires_at <= ?1", [now])?)
 }
 
+fn prune_expired_queue(db: &Connection, now: i64) -> Res<usize> {
+    Ok(db.execute("DELETE FROM claim_queue WHERE expires_at <= ?1", [now])?)
+}
+
+/// The workspace owner is the peer whose `owner_discord_id` matches
+/// `workspaces.owner_discord_id`. Workspaces without an owner recorded
+/// give nobody priority.
+fn is_workspace_owner(db: &Connection, workspace_id: &str, instance_id: &str) -> bool {
+    db.query_row(
+        "SELECT 1 FROM workspaces w
+         JOIN peers p ON p.instance_id = ?1 AND p.workspace_id = w.workspace_id
+         WHERE w.workspace_id = ?2 AND w.owner_discord_id IS NOT NULL AND p.owner_discord_id = w.owner_discord_id",
+        params![instance_id, workspace_id],
+        |r| r.get::<_, i64>(0),
+    )
+    .optional()
+    .map(|o| o.is_some())
+    .unwrap_or(false)
+}
+
+fn queue_rows(db: &Connection, workspace_id: &str, resource: &str, project_id: &str) -> Res<Vec<QueueRow>> {
+    let mut stmt = db.prepare(
+        "SELECT q.id, q.session_id, q.instance_id, q.ttl_minutes, q.thread_id, q.priority, q.expires_at, p.display_name
+         FROM claim_queue q
+         LEFT JOIN peers p ON p.instance_id = q.instance_id
+         WHERE q.workspace_id = ?1 AND q.resource = ?2 AND q.project_id = ?3
+         ORDER BY q.priority DESC, q.id ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![workspace_id, resource, project_id], |r| {
+            Ok(QueueRow {
+                id: r.get(0)?,
+                session_id: r.get(1)?,
+                instance_id: r.get(2)?,
+                ttl_minutes: r.get(3)?,
+                thread_id: r.get(4)?,
+                priority: r.get(5)?,
+                expires_at: r.get(6)?,
+                display_name: r.get(7)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+fn queue_entry_json(row: &QueueRow) -> Value {
+    json!({
+        "sessionId": row.session_id,
+        "instanceId": row.instance_id,
+        "by": row.display_name.clone().unwrap_or_else(|| row.instance_id.clone()),
+        "isOwner": row.priority > 0,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enqueue(
+    db: &Connection,
+    workspace_id: &str,
+    project_id: &str,
+    session_id: &str,
+    instance_id: &str,
+    resource: &str,
+    ttl_minutes: i64,
+    thread_id: Option<&str>,
+    now: i64,
+) -> Res<()> {
+    let existing: Option<i64> = db
+        .query_row(
+            "SELECT 1 FROM claim_queue WHERE workspace_id = ?1 AND resource = ?2 AND project_id = ?3 AND session_id = ?4",
+            params![workspace_id, resource, project_id, session_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if existing.is_some() {
+        return Ok(()); // idempotent: re-claiming while queued keeps its place
+    }
+    let priority = if is_workspace_owner(db, workspace_id, instance_id) { 1 } else { 0 };
+    db.execute(
+        "INSERT INTO claim_queue (workspace_id, resource, project_id, session_id, instance_id, ttl_minutes, thread_id, priority, enqueued_at, expires_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            workspace_id,
+            resource,
+            project_id,
+            session_id,
+            instance_id,
+            ttl_minutes,
+            thread_id,
+            priority,
+            now,
+            now + ttl_minutes * 60 * 1000,
+        ],
+    )?;
+    audit(db, instance_id, "claim:queued", Some(resource));
+    Ok(())
+}
+
+/// Grant the freed resource to the front of its queue (owner-priority first,
+/// then FIFO). Caller must hold a transaction and guarantee no live claim
+/// row exists for the key.
+fn grant_front(
+    db: &Connection,
+    workspace_id: &str,
+    resource: &str,
+    project_id: &str,
+    now: i64,
+) -> Res<Option<ClaimGrant>> {
+    let rows: Vec<QueueRow> = queue_rows(db, workspace_id, resource, project_id)?
+        .into_iter()
+        .filter(|r| r.expires_at > now)
+        .collect();
+    let Some(front) = rows.into_iter().next() else {
+        return Ok(None);
+    };
+    db.execute("DELETE FROM claim_queue WHERE id = ?1", [front.id])?;
+    let ttl_minutes = front.ttl_minutes.clamp(1, 240);
+    let expires_at = now + ttl_minutes * 60 * 1000;
+    db.execute(
+        "INSERT INTO claims (workspace_id, resource, project_id, session_id, expires_at, granted_at, thread_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(workspace_id, resource, project_id) DO UPDATE SET
+           session_id = excluded.session_id,
+           expires_at = excluded.expires_at,
+           granted_at = excluded.granted_at,
+           thread_id = excluded.thread_id",
+        params![
+            workspace_id,
+            resource,
+            project_id,
+            front.session_id,
+            expires_at,
+            now,
+            front.thread_id,
+        ],
+    )?;
+    audit(db, &front.instance_id, "claim:granted", Some(resource));
+    if let Some(tid) = front.thread_id.as_deref().filter(|t| !t.is_empty()) {
+        if get_thread(db, tid, workspace_id)?.is_some() {
+            let actor_name = actor_for_session(db, &front.session_id)
+                .map(|(_, n)| n)
+                .unwrap_or_else(|| front.instance_id.clone());
+            let _ = record_thread_event(
+                db,
+                tid,
+                "claim",
+                "agent",
+                &front.instance_id,
+                &actor_name,
+                Some(&front.session_id),
+                Some(resource),
+                None,
+                json!({"expiresAt": expires_at, "projectId": project_id}),
+                now,
+            );
+        }
+    }
+    Ok(Some(ClaimGrant {
+        session_id: front.session_id,
+        instance_id: front.instance_id,
+        resource: resource.to_string(),
+        project_id: project_id.to_string(),
+        workspace_id: workspace_id.to_string(),
+        expires_at,
+        thread_id: front.thread_id,
+    }))
+}
+
+/// Advance every claim whose holder expired: delete the expired claim and
+/// grant the resource to the front waiter, in the caller's transaction.
+fn advance_claim_queues(db: &Connection, now: i64) -> Res<Vec<ClaimGrant>> {
+    prune_expired_queue(db, now)?;
+    let mut stmt = db.prepare("SELECT workspace_id, resource, project_id FROM claims WHERE expires_at <= ?1")?;
+    let expired = stmt
+        .query_map([now], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    if expired.is_empty() {
+        return Ok(Vec::new());
+    }
+    db.execute("DELETE FROM claims WHERE expires_at <= ?1", [now])?;
+    let mut grants = Vec::new();
+    for (ws, resource, project) in expired {
+        if let Some(grant) = grant_front(db, &ws, &resource, &project, now)? {
+            grants.push(grant);
+        }
+    }
+    Ok(grants)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn queued_result(
+    db: &Connection,
+    workspace_id: &str,
+    project_id: &str,
+    resource: &str,
+    session_id: &str,
+    holder_by: &str,
+    holder_instance: &str,
+    holder_session: &str,
+    holder_expires: i64,
+) -> Res<Value> {
+    let rows = queue_rows(db, workspace_id, resource, project_id)?;
+    let index = rows.iter().position(|r| r.session_id == session_id);
+    let (position, ahead): (i64, Vec<Value>) = match index {
+        Some(i) => (
+            (i + 1) as i64,
+            rows[..i].iter().map(queue_entry_json).collect(),
+        ),
+        None => (rows.len() as i64 + 1, rows.iter().map(queue_entry_json).collect()),
+    };
+    let queued_expires: Option<i64> = index.map(|i| rows[i].expires_at);
+    Ok(json!({
+        "status": "queued",
+        "resource": resource,
+        "projectId": project_id,
+        "position": position,
+        "aheadOfYou": ahead,
+        "by": holder_by,
+        "instanceId": holder_instance,
+        "sessionId": holder_session,
+        "expiresAt": holder_expires,
+        "queuedExpiresAt": queued_expires,
+    }))
+}
+
+fn display_name_for_instance(db: &Connection, instance_id: &str) -> String {
+    db.query_row(
+        "SELECT display_name FROM peers WHERE instance_id = ?1",
+        [instance_id],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| instance_id.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn acquire_claim(
     db: &Connection,
     workspace_id: &str,
@@ -916,20 +1209,34 @@ fn acquire_claim(
     resource: &str,
     ttl_minutes: Option<f64>,
     thread_id: Option<&str>,
-) -> Res<Value> {
+    cancel: bool,
+) -> Res<(Value, Vec<ClaimGrant>)> {
     let resource = resource.trim();
     if resource.is_empty() {
         return fail("resource is required");
     }
-    let ttl = match ttl_minutes {
-        Some(t) if t.is_finite() => t.floor().clamp(1.0, 240.0) as i64,
-        _ => 30,
-    };
+    let ttl = clamp_ttl(ttl_minutes);
     let now = now_ms();
     let expires_at = now + ttl * 60 * 1000;
 
     let tx = db.unchecked_transaction()?;
-    prune_expired_claims(&tx, now)?;
+    let mut grants = advance_claim_queues(&tx, now)?;
+
+    if cancel {
+        let cancelled = tx.execute(
+            "DELETE FROM claim_queue WHERE workspace_id = ?1 AND resource = ?2 AND project_id = ?3 AND session_id = ?4",
+            params![workspace_id, resource, project_id, session_id],
+        )?;
+        if cancelled > 0 {
+            audit(&tx, instance_id, "claim:queue-cancelled", Some(resource));
+        }
+        tx.commit()?;
+        return Ok((
+            json!({"status": "cancelled", "resource": resource, "projectId": project_id, "cancelled": cancelled > 0}),
+            grants,
+        ));
+    }
+
     let existing: Option<(String, i64, Option<String>, Option<String>)> = tx
         .query_row(
             "SELECT c.session_id, c.expires_at, s.instance_id, p.display_name
@@ -942,25 +1249,69 @@ fn acquire_claim(
         )
         .optional()?;
     let is_new_holder = existing.as_ref().map(|(holder, ..)| holder != session_id).unwrap_or(true);
-    if let Some((holder_session, held_until, holder_instance, holder_name)) = existing {
+    if let Some((holder_session, held_until, holder_instance, holder_name)) = existing.clone() {
         if holder_session != session_id {
+            enqueue(&tx, workspace_id, project_id, session_id, instance_id, resource, ttl, thread_id, now)?;
+            let by = holder_name
+                .clone()
+                .or_else(|| holder_instance.clone())
+                .unwrap_or_else(|| holder_session.clone());
+            let result = queued_result(
+                &tx,
+                workspace_id,
+                project_id,
+                resource,
+                session_id,
+                &by,
+                holder_instance.as_deref().unwrap_or_default(),
+                &holder_session,
+                held_until,
+            )?;
             tx.commit()?;
-            let by = holder_name.or_else(|| holder_instance.clone()).unwrap_or_else(|| holder_session.clone());
-            return Ok(json!({
-                "status": "held",
-                "resource": resource,
-                "by": by,
-                "instanceId": holder_instance.unwrap_or_default(),
-                "sessionId": holder_session,
-                "expiresAt": held_until,
-            }));
+            return Ok((result, grants));
+        }
+    }
+    if existing.is_none() {
+        // No live holder: the queue front wins before a new caller jumps in.
+        if let Some(grant) = grant_front(&tx, workspace_id, resource, project_id, now)? {
+            let granted_expires = grant.expires_at;
+            let granted_session = grant.session_id.clone();
+            let granted_instance = grant.instance_id.clone();
+            grants.push(grant);
+            if granted_session != session_id {
+                enqueue(&tx, workspace_id, project_id, session_id, instance_id, resource, ttl, thread_id, now)?;
+                let by = display_name_for_instance(&tx, &granted_instance);
+                let result = queued_result(
+                    &tx,
+                    workspace_id,
+                    project_id,
+                    resource,
+                    session_id,
+                    &by,
+                    &granted_instance,
+                    &granted_session,
+                    granted_expires,
+                )?;
+                tx.commit()?;
+                return Ok((result, grants));
+            }
+            tx.commit()?;
+            return Ok((
+                json!({"status": "claimed", "resource": resource, "projectId": project_id, "expiresAt": granted_expires}),
+                grants,
+            ));
         }
     }
     tx.execute(
-        "INSERT INTO claims (workspace_id, resource, project_id, session_id, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)
+        "INSERT INTO claims (workspace_id, resource, project_id, session_id, expires_at, granted_at, thread_id) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6)
          ON CONFLICT(workspace_id, resource, project_id) DO UPDATE SET
-           session_id = excluded.session_id, expires_at = excluded.expires_at",
-        params![workspace_id, resource, project_id, session_id, expires_at],
+           session_id = excluded.session_id, expires_at = excluded.expires_at, granted_at = NULL,
+           thread_id = COALESCE(excluded.thread_id, claims.thread_id)",
+        params![workspace_id, resource, project_id, session_id, expires_at, thread_id],
+    )?;
+    tx.execute(
+        "DELETE FROM claim_queue WHERE workspace_id = ?1 AND resource = ?2 AND project_id = ?3 AND session_id = ?4",
+        params![workspace_id, resource, project_id, session_id],
     )?;
     audit(&tx, instance_id, "claim:acquired", Some(resource));
     if is_new_holder {
@@ -986,7 +1337,54 @@ fn acquire_claim(
         }
     }
     tx.commit()?;
-    Ok(json!({"status": "claimed", "resource": resource, "expiresAt": expires_at}))
+    Ok((
+        json!({"status": "claimed", "resource": resource, "projectId": project_id, "expiresAt": expires_at}),
+        grants,
+    ))
+}
+
+fn release_claim(
+    db: &Connection,
+    workspace_id: &str,
+    project_id: &str,
+    session_id: &str,
+    instance_id: &str,
+    resource: &str,
+) -> Res<ClaimRelease> {
+    let resource = resource.trim();
+    let now = now_ms();
+    let tx = db.unchecked_transaction()?;
+    let mut grants = advance_claim_queues(&tx, now)?;
+    let released = tx.execute(
+        "DELETE FROM claims WHERE workspace_id = ?1 AND resource = ?2 AND project_id = ?3 AND session_id = ?4",
+        params![workspace_id, resource, project_id, session_id],
+    )?;
+    let mut granted: Option<ClaimGrant> = None;
+    let mut cancelled = false;
+    if released > 0 {
+        audit(&tx, instance_id, "claim:released", Some(resource));
+        granted = grant_front(&tx, workspace_id, resource, project_id, now)?;
+        if let Some(g) = &granted {
+            grants.push(g.clone());
+        }
+    } else {
+        // Not the holder: releasing cancels the caller's queue entry, if any.
+        let deleted = tx.execute(
+            "DELETE FROM claim_queue WHERE workspace_id = ?1 AND resource = ?2 AND project_id = ?3 AND session_id = ?4",
+            params![workspace_id, resource, project_id, session_id],
+        )?;
+        cancelled = deleted > 0;
+        if cancelled {
+            audit(&tx, instance_id, "claim:queue-cancelled", Some(resource));
+        }
+    }
+    tx.commit()?;
+    Ok(ClaimRelease {
+        released: released > 0,
+        cancelled,
+        granted,
+        grants,
+    })
 }
 
 fn list_session_claims(db: &Connection, session_id: &str) -> Res<Vec<Value>> {
@@ -1000,6 +1398,81 @@ fn list_session_claims(db: &Connection, session_id: &str) -> Res<Vec<Value>> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
+}
+
+/// Claims granted to this session from the queue and not yet acknowledged by re-claiming.
+fn list_pending_claim_grants(db: &Connection, session_id: &str, now: i64) -> Res<Vec<Value>> {
+    let mut stmt = db.prepare(
+        "SELECT resource, project_id, expires_at, granted_at, thread_id FROM claims
+         WHERE session_id = ?1 AND granted_at IS NOT NULL AND expires_at > ?2
+         ORDER BY granted_at ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![session_id, now], |r| {
+            Ok(json!({
+                "resource": r.get::<_, String>(0)?,
+                "projectId": r.get::<_, String>(1)?,
+                "expiresAt": r.get::<_, i64>(2)?,
+                "grantedAt": r.get::<_, i64>(3)?,
+                "threadId": r.get::<_, Option<String>>(4)?,
+            }))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// This session's queue entries (still waiting), with positions.
+fn list_session_waiting(
+    db: &Connection,
+    session_id: &str,
+    workspace_id: &str,
+    now: i64,
+) -> Res<Vec<Value>> {
+    let mine: Vec<(String, String, i64)> = {
+        let mut stmt = db.prepare(
+            "SELECT resource, project_id, expires_at FROM claim_queue
+             WHERE session_id = ?1 AND workspace_id = ?2 AND expires_at > ?3
+             ORDER BY enqueued_at ASC, id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![session_id, workspace_id, now], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    let mut out = Vec::new();
+    for (resource, project_id, expires_at) in mine {
+        let queue: Vec<QueueRow> = queue_rows(db, workspace_id, &resource, &project_id)?
+            .into_iter()
+            .filter(|r| r.expires_at > now)
+            .collect();
+        let index = queue.iter().position(|r| r.session_id == session_id);
+        let (position, ahead) = match index {
+            Some(i) => ((i + 1) as i64, queue[..i].iter().map(queue_entry_json).collect::<Vec<_>>()),
+            None => (queue.len() as i64 + 1, queue.iter().map(queue_entry_json).collect::<Vec<_>>()),
+        };
+        let holder: Option<String> = db
+            .query_row(
+                "SELECT session_id FROM claims WHERE workspace_id = ?1 AND resource = ?2 AND project_id = ?3",
+                params![workspace_id, resource, project_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        out.push(json!({
+            "resource": resource,
+            "projectId": project_id,
+            "position": position,
+            "aheadOfYou": ahead,
+            "expiresAt": expires_at,
+            "holderSessionId": holder,
+        }));
+    }
+    Ok(out)
 }
 
 // ----------------------------------------------------------------- invites
@@ -1222,6 +1695,26 @@ impl BoardService {
             "perHour": self.config.room_budget_per_hour,
             "perDay": self.config.room_budget_per_day,
         }))
+    }
+
+    /// Pushes `claim_granted` to each granted session and wakes its `wait`.
+    /// Best-effort: `pendingClaimGrants` on the next RPC still surfaces it.
+    fn notify_claim_grants(&self, grants: &[ClaimGrant]) {
+        for grant in grants {
+            if let Some(peer) = self.connection(&grant.session_id) {
+                peer.send(ServerFrame::push(
+                    "claim_granted",
+                    json!({
+                        "resource": grant.resource,
+                        "projectId": grant.project_id,
+                        "threadId": grant.thread_id,
+                        "expiresAt": grant.expires_at,
+                        "sessionId": grant.session_id,
+                    }),
+                ));
+            }
+            self.wake(&grant.session_id);
+        }
     }
 
     /// Pushes a `notice` frame to every live connection in a workspace.
@@ -1695,6 +2188,8 @@ impl BoardService {
                 let db = self.store.lock();
                 let invites = pending_invites(&db, &conn.session_id, &workspace_id_for(conn)).unwrap_or_default();
                 map.insert("pendingInvites".into(), Value::Array(invites));
+                let grants = list_pending_claim_grants(&db, &conn.session_id, now_ms()).unwrap_or_default();
+                map.insert("pendingClaimGrants".into(), Value::Array(grants));
                 Value::Object(map)
             }
             other => other,
@@ -2108,6 +2603,10 @@ impl BoardService {
             }));
         }
         let project_id = session.as_ref().map(|s| s.project_id.clone()).or_else(|| conn.project_id());
+        // Expired holders advance their queues here too, so a status poll can
+        // be the moment a waiting session is granted (and pushed) its claim.
+        let grants = advance_claim_queues(db, now_ms())?;
+        self.notify_claim_grants(&grants);
         Ok(json!({
             "sessionId": conn.session_id,
             "instanceId": conn.instance_id,
@@ -2117,6 +2616,8 @@ impl BoardService {
             "connected": true,
             "threads": threads,
             "claims": list_session_claims(db, &conn.session_id)?,
+            "waitingOn": list_session_waiting(db, &conn.session_id, &ws, now_ms())?,
+            "pendingClaimGrants": list_pending_claim_grants(db, &conn.session_id, now_ms())?,
             "workspaceId": ws,
             "roomBudget": self.room_budget_value(db, &ws)?,
             "availableProjects": available_projects(db, &ws)?,
@@ -2570,7 +3071,7 @@ impl BoardService {
     fn claim(&self, db: &Connection, conn: &Arc<PeerConn>, p: &Map<String, Value>) -> Res<Value> {
         upsert_session(db, conn, false)?;
         let project_id = resolve_project_id(db, conn, p)?;
-        acquire_claim(
+        let (result, grants) = acquire_claim(
             db,
             &workspace_id_for(conn),
             &project_id,
@@ -2579,19 +3080,28 @@ impl BoardService {
             str_param(p, "resource").unwrap_or(""),
             p.get("ttlMinutes").and_then(Value::as_f64),
             str_param(p, "threadId"),
-        )
+            p.get("cancel").and_then(Value::as_bool).unwrap_or(false),
+        )?;
+        self.notify_claim_grants(&grants);
+        Ok(result)
     }
 
     fn release(&self, db: &Connection, conn: &Arc<PeerConn>, p: &Map<String, Value>) -> Res<Value> {
         upsert_session(db, conn, false)?;
         let project_id = resolve_project_id(db, conn, p)?;
         let resource = str_param(p, "resource").unwrap_or("").trim();
-        let released = db.execute(
-            "DELETE FROM claims WHERE workspace_id = ?1 AND resource = ?2 AND project_id = ?3 AND session_id = ?4",
-            params![workspace_id_for(conn), resource, project_id, conn.session_id],
+        let outcome = release_claim(
+            db,
+            &workspace_id_for(conn),
+            &project_id,
+            &conn.session_id,
+            &conn.instance_id,
+            resource,
         )?;
-        if released > 0 {
-            audit(db, &conn.instance_id, "claim:released", Some(resource));
+        let released = outcome.released;
+        let cancelled = outcome.cancelled;
+        let granted_json = outcome.granted.as_ref().map(|g| g.to_json());
+        if released {
             let ws = workspace_id_for(conn);
             // Attach to the named thread, or to the thread of this session's
             // latest claim event for the resource (GUI releases carry none).
@@ -2627,7 +3137,13 @@ impl BoardService {
                 }
             }
         }
-        Ok(json!({"ok": true, "released": released > 0}))
+        self.notify_claim_grants(&outcome.grants);
+        Ok(json!({
+            "ok": true,
+            "released": released,
+            "cancelled": cancelled,
+            "granted": granted_json,
+        }))
     }
 
     // ------------------------------------------------------ human ingest
@@ -3874,7 +4390,9 @@ mod tests {
         assert_eq!(c1["status"], "claimed");
         assert_eq!(c1["resource"], "src/lib.rs");
         let held = h.ok(&b, "claim", json!({"resource": "src/lib.rs"})).await;
-        assert_eq!(held["status"], "held");
+        assert_eq!(held["status"], "queued");
+        assert_eq!(held["position"], 1);
+        assert_eq!(held["aheadOfYou"], json!([]));
         assert_eq!(held["by"], "A");
         assert_eq!(held["instanceId"], "inst_a");
         assert_eq!(held["sessionId"], json!(a.conn.session_id));
@@ -3888,8 +4406,11 @@ mod tests {
         assert!(exp <= now_ms() + 240 * 60_000 + 1_000);
         assert_eq!(h.err(&a, "claim", json!({"resource": "  "})).await, "resource is required");
 
-        // Non-holder release is a no-op; holder release works; then b can claim.
-        assert_eq!(h.ok(&b, "release", json!({"resource": "src/lib.rs"})).await["released"], false);
+        // Non-holder release does not free the claim; for a waiter it cancels
+        // its queue entry instead. Holder release works; then b can claim.
+        let b_rel = h.ok(&b, "release", json!({"resource": "src/lib.rs"})).await;
+        assert_eq!(b_rel["released"], false);
+        assert_eq!(b_rel["cancelled"], true);
         let rel = h.ok(&a, "release", json!({"resource": "src/lib.rs"})).await;
         assert_eq!((rel["ok"].clone(), rel["released"].clone()), (json!(true), json!(true)));
         assert_eq!(h.ok(&b, "claim", json!({"resource": "src/lib.rs"})).await["status"], "claimed");
@@ -3899,6 +4420,80 @@ mod tests {
         assert_eq!(h.ok(&a, "claim", json!({"resource": "src/lib.rs"})).await["status"], "claimed");
         // Claims are scoped per project.
         assert_eq!(h.ok(&b, "claim", json!({"resource": "src/lib.rs", "projectId": "other"})).await["status"], "claimed");
+    }
+
+    #[tokio::test]
+    async fn claim_queue_fifo_owner_grant_and_cancel() {
+        let h = Harness::new();
+        let a = h.peer("a", "ws1", "p", &[]);
+        let mut b = h.peer("b", "ws1", "p", &[]);
+        let mut c = h.peer("c", "ws1", "p", &[]); // owner = "owner-c"
+        let d = h.peer("d", "ws1", "p", &[]);
+        // C's peer owner is the workspace owner.
+        h.svc.store.lock().execute(
+            "INSERT INTO workspaces (workspace_id, name, invite_code_hash, owner_discord_id, created_at)
+             VALUES ('ws1', 'WS', 'hash-c', 'owner-c', 1)",
+            [],
+        ).unwrap();
+
+        assert_eq!(h.ok(&a, "claim", json!({"resource": "scene.ts"})).await["status"], "claimed");
+        let qb = h.ok(&b, "claim", json!({"resource": "scene.ts"})).await;
+        assert_eq!((qb["status"].clone(), qb["position"].clone()), (json!("queued"), json!(1)));
+        assert_eq!(qb["aheadOfYou"], json!([]));
+
+        // Owner waiter jumps ahead of the non-owner waiter.
+        let qc = h.ok(&c, "claim", json!({"resource": "scene.ts"})).await;
+        assert_eq!((qc["status"].clone(), qc["position"].clone()), (json!("queued"), json!(1)));
+        assert_eq!(qc["aheadOfYou"], json!([]));
+
+        // Idempotent re-claim: B keeps one slot, now second.
+        let qb2 = h.ok(&b, "claim", json!({"resource": "scene.ts"})).await;
+        assert_eq!(qb2["position"], 2);
+        assert_eq!(qb2["aheadOfYou"][0]["sessionId"], json!(c.conn.session_id));
+        assert_eq!(h.count("SELECT COUNT(*) FROM claim_queue WHERE resource = 'scene.ts'"), 2);
+
+        // Queue position is visible via status.
+        let stb = h.ok(&b, "status", json!({})).await;
+        assert_eq!(stb["waitingOn"].as_array().unwrap().len(), 1);
+        assert_eq!(stb["waitingOn"][0]["position"], 2);
+
+        // Release grants the owner waiter first, with a claim_granted push.
+        let rel = h.ok(&a, "release", json!({"resource": "scene.ts"})).await;
+        assert_eq!(rel["granted"]["sessionId"], json!(c.conn.session_id));
+        match c.rx.try_recv() {
+            Ok(ServerFrame::Push { event, payload }) => {
+                assert_eq!(event, "claim_granted");
+                assert_eq!(payload["resource"], "scene.ts");
+                assert_eq!(payload["projectId"], "p");
+            }
+            other => panic!("expected claim_granted push, got {other:?}"),
+        }
+        let stc = h.ok(&c, "status", json!({})).await;
+        assert_eq!(stc["claims"].as_array().unwrap().len(), 1);
+        assert_eq!(stc["pendingClaimGrants"].as_array().unwrap().len(), 1);
+        assert_eq!(stc["pendingClaimGrants"][0]["resource"], "scene.ts");
+
+        // D queues behind B; expiring C's granted claim advances B (FIFO front).
+        let qd = h.ok(&d, "claim", json!({"resource": "scene.ts"})).await;
+        assert_eq!(qd["position"], 2);
+        h.svc.store.lock().execute("UPDATE claims SET expires_at = 1 WHERE resource = 'scene.ts'", []).unwrap();
+        assert_eq!(h.ok(&b, "claim", json!({"resource": "scene.ts"})).await["status"], "claimed");
+        match b.rx.try_recv() {
+            Ok(ServerFrame::Push { event, .. }) => assert_eq!(event, "claim_granted"),
+            other => panic!("expected claim_granted push on expiry advance, got {other:?}"),
+        }
+        assert_eq!(h.ok(&c, "status", json!({})).await["claims"].as_array().unwrap().len(), 0);
+
+        // Cancel removes D from the queue.
+        let cancelled = h.ok(&d, "claim", json!({"resource": "scene.ts", "cancel": true})).await;
+        assert_eq!((cancelled["status"].clone(), cancelled["cancelled"].clone()), (json!("cancelled"), json!(true)));
+        assert_eq!(h.ok(&d, "status", json!({})).await["waitingOn"].as_array().unwrap().len(), 0);
+
+        // B releasing with an empty queue grants nobody; D can claim directly.
+        let rel2 = h.ok(&b, "release", json!({"resource": "scene.ts"})).await;
+        assert_eq!(rel2["released"], true);
+        assert_eq!(rel2["granted"], Value::Null);
+        assert_eq!(h.ok(&d, "claim", json!({"resource": "scene.ts"})).await["status"], "claimed");
     }
 
     // --------------------------------------------------- tenant isolation

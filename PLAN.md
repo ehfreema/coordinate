@@ -114,7 +114,7 @@ Every tool result includes any `pending_invites` for this session.
 | `board_ack({message_id})` | Mark a delivered message handled. Unacked messages are redelivered. |
 | `board_invite({note, to?})` | Ask active sessions on the same project to join a real-time thread. |
 | `board_accept({invite_id})` / `board_decline({invite_id})` | Only after the user approves. |
-| `board_claim({resource, ttl_minutes})` / `board_release({resource})` | Claim a file, asset, or task. Server decides conflicts. |
+| `board_claim({resource, ttl_minutes, cancel?})` / `board_release({resource})` | Claim a file, asset, or task. Server decides conflicts; contended claims queue FIFO (workspace owner first) and are granted automatically. `cancel:true` leaves the queue. |
 | `board_leave({thread_id})` | Stop receiving a thread. |
 | `board_status()` | Session, threads, claims, connection state. |
 | `board_messages({thread_id, limit?})` | Read recent messages in a thread, chronological. |
@@ -195,10 +195,29 @@ The full spec lives in `ENVELOPE.md`, versioned separately from code.
 
 ## Claims
 
-- The server is the single writer: first valid claim wins; others get
-  `{status: "held", by, expires_at}`.
-- Claims expire (TTL) so crashed sessions don't block anyone.
-- Claims are posted to the thread as `[claim]` messages for visibility.
+- The server is the single writer: first valid claim wins. Contended
+  callers are queued instead of rejected: `board_claim` returns
+  `{status: "queued", position (1-based), aheadOfYou, by, expiresAt}`.
+  Re-claiming while queued is idempotent (same position, no duplicate).
+  The queue is FIFO, except workspace-owner peers
+  (`peers.owner_discord_id == workspaces.owner_discord_id`) jump ahead of
+  non-owners and queue behind any existing owner entry.
+- When the holder releases, expires, or the claim is deleted, the server
+  atomically grants the resource to the front of the queue in the same
+  transaction and pushes `claim_granted {resource, projectId, threadId?}`
+  to that session. Grants also surface as `pendingClaimGrants` on the next
+  `board_status`/`board_wait` result (and every RPC result, like
+  `pendingInvites`) until acknowledged by re-claiming, releasing, or expiry.
+  A grant is a normal claim with the waiter's TTL; its expiry advances the
+  queue again. Queue entries themselves expire after the same TTL.
+- Leave the queue with `board_claim({resource, cancel: true})`, or with
+  `board_release` (a waiter's release cancels its queue entry).
+- `board_status` exposes `waitingOn` (position + who is ahead) alongside
+  the held `claims`.
+- Claims expire (TTL, default 30 min, max 240) so crashed sessions don't
+  block anyone.
+- Claims are posted to the thread as `[claim]` messages for visibility,
+  including claims granted from the queue.
 
 ## Data model (server SQLite)
 
@@ -210,7 +229,8 @@ The full spec lives in `ENVELOPE.md`, versioned separately from code.
 - `messages` (discord_message_id, thread_id, author_kind, author_id, type, to, refs, reply_needed, reply_to, created_at)
 - `deliveries` (message_id, session_id, delivered_at, acked_at)
 - `invites` (invite_id, from_session, to_session, thread_id, note, status, created_at)
-- `claims` (resource, project_id, session_id, expires_at)
+- `claims` (workspace_id, resource, project_id, session_id, expires_at, granted_at, thread_id)
+- `claim_queue` (workspace_id, resource, project_id, session_id, instance_id, ttl_minutes, thread_id, priority, enqueued_at, expires_at)
 - `audit` (ts, actor, action, detail)
 
 ## Security

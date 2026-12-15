@@ -437,9 +437,13 @@ async fn full_board_flow_over_websocket() {
     let claim = a.ok("claim", json!({"resource": "src/lexer.rs"})).await;
     assert_eq!(claim["status"], "claimed");
     let held = b.ok("claim", json!({"resource": "src/lexer.rs"})).await;
-    assert_eq!(held["status"], "held");
+    assert_eq!(held["status"], "queued");
+    assert_eq!(held["position"], 1);
     assert_eq!(held["instanceId"], created["instanceId"]);
-    assert_eq!(a.ok("release", json!({"resource": "src/lexer.rs"})).await["released"], true);
+    // Release grants the queued waiter (B) automatically.
+    let rel = a.ok("release", json!({"resource": "src/lexer.rs"})).await;
+    assert_eq!(rel["released"], true);
+    assert!(rel["granted"].is_object());
     assert_eq!(b.ok("claim", json!({"resource": "src/lexer.rs"})).await["status"], "claimed");
 
     // Status, close, delete.

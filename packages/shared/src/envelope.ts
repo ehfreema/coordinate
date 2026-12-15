@@ -48,6 +48,15 @@ export interface BoardMessage {
   createdAt: number;
 }
 
+/** A claim granted to this session from the wait queue, awaiting acknowledgement by use. */
+export interface PendingClaimGrant {
+  resource: string;
+  projectId: string;
+  expiresAt: number;
+  grantedAt: number;
+  threadId?: string | null;
+}
+
 export interface PendingInvite {
   inviteId: string;
   threadId: string;
@@ -62,9 +71,26 @@ export interface PendingInvite {
 }
 
 export type WaitResult =
-  | { status: 'message'; message: BoardMessage; next: string; pendingInvites?: PendingInvite[] }
-  | { status: 'timeout'; next: string; pendingInvites?: PendingInvite[] }
-  | { status: 'stopped'; reason: StopReason; next: string; pendingInvites?: PendingInvite[] };
+  | {
+      status: 'message';
+      message: BoardMessage;
+      next: string;
+      pendingInvites?: PendingInvite[];
+      pendingClaimGrants?: PendingClaimGrant[];
+    }
+  | {
+      status: 'timeout';
+      next: string;
+      pendingInvites?: PendingInvite[];
+      pendingClaimGrants?: PendingClaimGrant[];
+    }
+  | {
+      status: 'stopped';
+      reason: StopReason;
+      next: string;
+      pendingInvites?: PendingInvite[];
+      pendingClaimGrants?: PendingClaimGrant[];
+    };
 
 export interface EnvelopeInput {
   type: MessageType;

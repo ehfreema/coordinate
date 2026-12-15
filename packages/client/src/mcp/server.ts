@@ -895,7 +895,8 @@ function registerTools(
   server.registerTool(
     'board_claim',
     {
-      description: 'Claim a resource (file, branch, port, …) so other sessions leave it alone.',
+      description:
+        'Claim a resource (file, branch, port, …) so other sessions leave it alone. If another session holds it, you are queued FIFO (workspace owner first) and granted automatically on release/expiry; pass cancel:true to leave the queue.',
       inputSchema: {
         workspacePath: z
           .string()
@@ -918,6 +919,10 @@ function registerTools(
           .optional()
           .describe('Claim lifetime in minutes, 1-240.'),
         threadId: z.string().optional().describe('Thread the claim is for.'),
+        cancel: z
+          .boolean()
+          .optional()
+          .describe('Cancel your place in the wait queue for this resource instead of claiming.'),
       },
     },
     async (args) => {
@@ -1508,6 +1513,7 @@ async function handleApiRequest(
         resource,
         ttlMinutes: body.ttlMinutes,
         threadId: body.threadId,
+        cancel: body.cancel === true ? true : undefined,
       };
       break;
     }

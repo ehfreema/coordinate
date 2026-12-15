@@ -35,8 +35,8 @@ async function main(): Promise<void> {
   const relayHandler = config.publicRelay
     ? createRelayHandler({
         store: {
-          createWorkspace(workspaceId, name, inviteCodeHash) {
-            const row = createWorkspace(store, workspaceId, name, inviteCodeHash);
+          createWorkspace(workspaceId, name, inviteCodeHash, ownerDiscordId) {
+            const row = createWorkspace(store, workspaceId, name, inviteCodeHash, ownerDiscordId);
             return { workspaceId: row.workspace_id, name: row.name };
           },
           findWorkspaceByInviteCodeHash(inviteCodeHash) {

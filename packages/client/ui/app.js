@@ -1191,15 +1191,16 @@ function renderInvites(invites) {
 
 /* ---------- Claims ---------- */
 
-function renderClaims(claims) {
+function renderClaims(claims, waitingOn) {
   const minuteBucket = Math.floor(Date.now() / 60000);
-  const sig = JSON.stringify({ minuteBucket, claims: claims || [] });
+  const sig = JSON.stringify({ minuteBucket, claims: claims || [], waitingOn: waitingOn || [] });
   if (sig === lastClaimsSig) return;
   lastClaimsSig = sig;
 
   const list = Array.isArray(claims) ? claims : [];
+  const waiting = Array.isArray(waitingOn) ? waitingOn : [];
   els.claimsList.replaceChildren();
-  els.claimsEmpty.hidden = list.length > 0;
+  els.claimsEmpty.hidden = list.length > 0 || waiting.length > 0;
 
   for (const claim of list) {
     if (!claim || !claim.resource) continue;
@@ -1248,6 +1249,44 @@ function renderClaims(claims) {
       }
     });
     row.appendChild(releaseBtn);
+    els.claimsList.appendChild(row);
+  }
+
+  for (const wait of waiting) {
+    if (!wait || !wait.resource) continue;
+    const row = el('div', 'claim-row');
+    const resource = el('span', 'claim-resource', wait.resource);
+    resource.title = wait.resource;
+    row.appendChild(resource);
+    if (wait.projectId) {
+      const claimProject = el('span', 'claim-project', String(wait.projectId));
+      claimProject.title = String(wait.projectId);
+      row.appendChild(claimProject);
+    }
+    row.appendChild(el('span', 'claim-countdown', `Queued #${wait.position || '?'}`));
+    const cancelBtn = el('button', 'btn btn-danger-ghost btn-small', 'Cancel');
+    cancelBtn.type = 'button';
+    cancelBtn.addEventListener('click', async () => {
+      setBusy(cancelBtn, true, 'Cancelling…');
+      try {
+        await api('/api/claim', {
+          method: 'POST',
+          body: {
+            resource: wait.resource,
+            cancel: true,
+            ...(wait.projectId ? { projectId: wait.projectId } : {}),
+          },
+        });
+        toast(`Left the queue for ${wait.resource}`, 'success');
+        lastClaimsSig = '';
+        await fetchState();
+      } catch (err) {
+        toast(err.message || 'Could not cancel queued claim.', 'error');
+      } finally {
+        setBusy(cancelBtn, false);
+      }
+    });
+    row.appendChild(cancelBtn);
     els.claimsList.appendChild(row);
   }
 }
@@ -1379,8 +1418,15 @@ async function handleClaimSubmit(event) {
 
   setBusy(els.claimBtn, true, 'Claiming…');
   try {
-    await api('/api/claim', { method: 'POST', body: payload });
-    toast(`Claimed ${resource} for ${ttlMinutes} minutes.`, 'success');
+    const result = await api('/api/claim', { method: 'POST', body: payload });
+    if (result && result.status === 'queued') {
+      toast(
+        `Queued for ${resource} (#${result.position || '?'} in line) — you'll be granted it automatically.`,
+        'success',
+      );
+    } else {
+      toast(`Claimed ${resource} for ${ttlMinutes} minutes.`, 'success');
+    }
     els.claimResource.value = '';
     els.claimResource.focus();
     await fetchState();
@@ -1464,7 +1510,10 @@ function render() {
   if (updateThreadMessagesVisibility()) {
     fetchTimeline(selectedThreadId);
   }
-  renderClaims(status && status.claims ? status.claims : []);
+  renderClaims(
+    status && status.claims ? status.claims : [],
+    status && status.waitingOn ? status.waitingOn : [],
+  );
 }
 
 /* ---------- Polling (fallback) + real-time SSE ---------- */

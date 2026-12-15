@@ -194,6 +194,25 @@ export function formatPushPrompt(frame: PushFrame): string {
       ];
       return lines.join('\n');
     }
+    case 'claim_granted': {
+      const resource = sanitizeLabel(stringField(payload, 'resource'), 256);
+      const projectId = sanitizeLabel(stringField(payload, 'projectId'), 256);
+      const threadId = sanitizeLabel(stringField(payload, 'threadId'), 128);
+      const expiresAt =
+        typeof payload?.expiresAt === 'number'
+          ? new Date(payload.expiresAt).toISOString()
+          : stringField(payload, 'expiresAt');
+      const lines = [
+        'A queued board claim was granted to you.',
+        `- Resource: ${resource || '(unknown)'}`,
+        ...(projectId ? [`- Project: ${projectId}`] : []),
+        ...(threadId ? [`- Thread: (${threadId})`] : []),
+        ...(expiresAt ? [`- Expires at: ${expiresAt}`] : []),
+        '',
+        'The claim is now held by this session. Call board_status to confirm it (see pendingClaimGrants), then proceed with the work.',
+      ];
+      return lines.join('\n');
+    }
     default: {
       const reason = payload ? stringField(payload, 'reason') : undefined;
       return [
@@ -280,7 +299,7 @@ export class PushWakeAdapter implements InboundAdapter {
   private link: Link | undefined;
   private readonly options: PushWakeAdapterOptions;
   private readonly wakeChains = new Map<string, Promise<void>>();
-  private readonly counts = { messages: 0, invites: 0, stopped: 0, other: 0 };
+  private readonly counts = { messages: 0, invites: 0, stopped: 0, claimGrants: 0, other: 0 };
   private mutedCount = 0;
   private readonly wakeTimesByThread = new Map<string, number[]>();
   private readonly skippedByThread = new Map<string, number>();
@@ -400,6 +419,11 @@ export class PushWakeAdapter implements InboundAdapter {
           console.error(`[push-wake] stopped ${summarizeValue(frame?.payload)}`);
           break;
         }
+        case 'claim_granted': {
+          this.counts.claimGrants += 1;
+          console.error(`[push-wake] claim granted ${summarizeClaimGrant(payload)}`);
+          break;
+        }
         default: {
           this.counts.other += 1;
           console.error(
@@ -419,7 +443,7 @@ export class PushWakeAdapter implements InboundAdapter {
         );
       }
 
-      if (frame?.event !== 'message' && frame?.event !== 'invite') return;
+      if (frame?.event !== 'message' && frame?.event !== 'invite' && frame?.event !== 'claim_granted') return;
 
       const prompt = formatPushPrompt(frame);
 
@@ -478,9 +502,9 @@ export class PushWakeAdapter implements InboundAdapter {
   stop(): void {
     this.link = undefined;
     this.wakeChains.clear();
-    const { messages, invites, stopped, other } = this.counts;
+    const { messages, invites, stopped, claimGrants, other } = this.counts;
     console.error(
-      `[push-wake] stopped (saw ${messages} message(s), ${invites} invite(s), ${stopped} stopped, ${other} other, ${this.mutedCount} muted dropped, ${this.skippedWakes} wakes skipped)`,
+      `[push-wake] stopped (saw ${messages} message(s), ${invites} invite(s), ${stopped} stopped, ${claimGrants} claim grant(s), ${other} other, ${this.mutedCount} muted dropped, ${this.skippedWakes} wakes skipped)`,
     );
   }
 
@@ -603,10 +627,27 @@ export class PushWakeAdapter implements InboundAdapter {
   }
 }
 
+function summarizeClaimGrant(payload: Record<string, unknown> | undefined): string {
+  if (!payload) return '(unstructured payload)';
+  const parts = [
+    stringField(payload, 'resource') ? `resource=${stringField(payload, 'resource')}` : undefined,
+    stringField(payload, 'projectId') ? `project=${stringField(payload, 'projectId')}` : undefined,
+    stringField(payload, 'threadId') ? `thread=${stringField(payload, 'threadId')}` : undefined,
+  ].filter((part): part is string => part !== undefined);
+  return parts.length > 0 ? parts.join(' ') : summarizeValue(payload);
+}
+
 function notifyText(
   frame: PushFrame,
   payload: Record<string, unknown> | undefined,
 ): { title: string; body: string } {
+  if (frame.event === 'claim_granted') {
+    const resource = stringField(payload, 'resource');
+    return {
+      title: 'Board claim granted',
+      body: preview(resource ? `You now hold ${resource}` : 'A queued claim was granted to you'),
+    };
+  }
   if (frame.event === 'invite') {
     const inv = inviteParts(payload);
     return {
@@ -628,6 +669,19 @@ function buildWakeEnv(
   payload: Record<string, unknown> | undefined,
   prompt: string,
 ): Record<string, string> {
+  if (frame.event === 'claim_granted') {
+    return {
+      BOARD_EVENT: frame.event,
+      BOARD_THREAD_ID: stringField(payload, 'threadId') ?? '',
+      BOARD_PROJECT_ID: stringField(payload, 'projectId') ?? '',
+      BOARD_FROM: '',
+      BOARD_TYPE: 'claim',
+      BOARD_BODY: sanitizePeerText(stringField(payload, 'resource') ?? ''),
+      BOARD_MESSAGE_ID: '',
+      BOARD_INVITE_ID: '',
+      BOARD_PROMPT: prompt,
+    };
+  }
   if (frame.event === 'invite') {
     const inv = inviteParts(payload);
     return {

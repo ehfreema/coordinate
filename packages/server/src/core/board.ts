@@ -35,7 +35,15 @@ import {
 import type { PeerConnection } from '../net/wss.js';
 import { LoopGuard } from './loopguard.js';
 import { acceptInvite, createInvites, declineInvite, getPendingInvites } from './invites.js';
-import { acquireClaim, listSessionClaims, releaseClaim } from './claims.js';
+import {
+  acquireClaim,
+  advanceClaimQueues,
+  listPendingClaimGrants,
+  listSessionClaims,
+  listSessionWaiting,
+  releaseClaim,
+  type ClaimGrant,
+} from './claims.js';
 
 export const deliveryEvents = new EventEmitter();
 deliveryEvents.setMaxListeners(100);
@@ -553,7 +561,7 @@ export class BoardService {
         result = await this.claim(conn, params);
         break;
       case 'release':
-        result = this.release(conn, params);
+        result = await this.release(conn, params);
         break;
       default:
         throw new Error(`method ${req.method} is not implemented yet`);
@@ -562,6 +570,7 @@ export class BoardService {
       return {
         ...(result as Record<string, unknown>),
         pendingInvites: getPendingInvites(this.store, conn.sessionId),
+        pendingClaimGrants: listPendingClaimGrants(this.store, conn.sessionId),
       };
     }
     return result;
@@ -960,7 +969,13 @@ export class BoardService {
         WHERE tm.session_id = ? AND tm.left_at IS NULL AND t.workspace_id = ?
       `)
       .all(conn.sessionId, wsId) as { thread_id: string; title: string; status: string; project_id: string }[];
+    // Expired holders advance their queues here too, so a status poll can be
+    // the moment a waiting session is granted (and pushed) its claim.
+    const grants = advanceClaimQueues(this.store);
+    void this.notifyClaimGrants(grants);
     const claims = listSessionClaims(this.store, conn.sessionId);
+    const waitingOn = listSessionWaiting(this.store, conn.sessionId, wsId);
+    const pendingClaimGrants = listPendingClaimGrants(this.store, conn.sessionId);
     return {
       sessionId: conn.sessionId,
       instanceId: conn.instanceId,
@@ -976,6 +991,8 @@ export class BoardService {
         projectId: t.project_id,
       })),
       claims,
+      waitingOn,
+      pendingClaimGrants,
       workspaceId: wsId,
       availableProjects: this.availableProjects(wsId),
     };
@@ -1410,54 +1427,121 @@ export class BoardService {
     const projectId = this.resolveProjectId(conn, params);
     const wsId = this.workspaceIdFor(conn);
     const resource = typeof params.resource === 'string' ? params.resource : '';
-    const res = acquireClaim(this.store, {
+    const threadId =
+      typeof params.threadId === 'string' && params.threadId
+        ? params.threadId
+        : this.latestActiveJoinedThreadId(conn.sessionId);
+    const outcome = acquireClaim(this.store, {
       workspaceId: wsId,
       projectId,
       sessionId: conn.sessionId,
       instanceId: conn.instanceId,
       resource,
       ttlMinutes: typeof params.ttlMinutes === 'number' ? params.ttlMinutes : undefined,
+      threadId: threadId ?? null,
+      cancel: params.cancel === true,
     });
-    if (res.status === 'claimed' && this.transport.isReady()) {
-      try {
-        const threadId =
-          typeof params.threadId === 'string' && params.threadId
-            ? params.threadId
-            : this.latestActiveJoinedThreadId(conn.sessionId);
-        if (threadId) {
-          const thread = this.thread(threadId, wsId);
-          if (thread) {
-            const project = this.project(thread.project_id);
-            if (project) {
-              const username = this.peer(conn.instanceId)?.display_name ?? conn.instanceId;
-              await this.transport.postToThread({
-                projectId: thread.project_id,
-                forumChannelId: project.forum_channel_id,
-                threadId,
-                body: `[claim] ${res.resource}`,
-                username,
-              });
-            }
-          }
-        }
-      } catch {
-        // Claim visibility post is best-effort; the claim itself already succeeded.
-      }
+    const res = outcome.result;
+    // Grants made while advancing expired claims (possibly to this caller
+    // or to other waiters) are pushed/posted before replying.
+    const grantedToCaller = outcome.grants.some((g) => g.sessionId === conn.sessionId);
+    await this.notifyClaimGrants(outcome.grants);
+    if (res.status === 'claimed' && !grantedToCaller) {
+      await this.postClaimVisibility({
+        resource: res.resource,
+        instanceId: conn.instanceId,
+        sessionId: conn.sessionId,
+        workspaceId: wsId,
+        threadId: threadId ?? null,
+      });
     }
     return res;
   }
 
-  release(conn: PeerConnection, params: Record<string, unknown>): unknown {
+  async release(conn: PeerConnection, params: Record<string, unknown>): Promise<unknown> {
     this.ensureSession(conn);
     const projectId = this.resolveProjectId(conn, params);
     const resource = typeof params.resource === 'string' ? params.resource : '';
-    return releaseClaim(this.store, {
+    const outcome = releaseClaim(this.store, {
       workspaceId: this.workspaceIdFor(conn),
       projectId,
       sessionId: conn.sessionId,
       instanceId: conn.instanceId,
       resource,
     });
+    await this.notifyClaimGrants(outcome.grants);
+    return {
+      ok: true,
+      released: outcome.released,
+      cancelled: outcome.cancelled,
+      granted: outcome.granted
+        ? {
+            sessionId: outcome.granted.sessionId,
+            instanceId: outcome.granted.instanceId,
+            resource: outcome.granted.resource,
+            projectId: outcome.granted.projectId,
+            expiresAt: outcome.granted.expiresAt,
+          }
+        : null,
+    };
+  }
+
+  /**
+   * Push `claim_granted` to each granted session (same best-effort pattern as
+   * message/invite/stopped pushes), wake any parked `wait`, and post the
+   * usual `[claim]` visibility message in the granted thread.
+   */
+  private async notifyClaimGrants(grants: ClaimGrant[]): Promise<void> {
+    for (const grant of grants) {
+      deliveryEvents.emit(`delivery:${grant.sessionId}`);
+      const peer = this.activeConnections.get(grant.sessionId);
+      if (peer) {
+        try {
+          peer.send({
+            type: 'push',
+            event: 'claim_granted',
+            payload: {
+              resource: grant.resource,
+              projectId: grant.projectId,
+              threadId: grant.threadId,
+              expiresAt: grant.expiresAt,
+              sessionId: grant.sessionId,
+            },
+          });
+        } catch {
+          // Best-effort push; pendingClaimGrants on the next RPC still surfaces it.
+        }
+      }
+      await this.postClaimVisibility(grant);
+    }
+  }
+
+  private async postClaimVisibility(target: {
+    resource: string;
+    instanceId: string;
+    sessionId: string;
+    workspaceId: string;
+    threadId: string | null;
+  }): Promise<void> {
+    if (!this.transport.isReady()) return;
+    try {
+      const threadId = target.threadId ?? this.latestActiveJoinedThreadId(target.sessionId);
+      if (!threadId) return;
+      const thread = this.thread(threadId, target.workspaceId);
+      if (!thread) return;
+      const project = this.project(thread.project_id);
+      if (!project) return;
+      const username = this.peer(target.instanceId)?.display_name ?? target.instanceId;
+      await this.transport.postToThread({
+        projectId: thread.project_id,
+        forumChannelId: project.forum_channel_id,
+        threadId,
+        body: `[claim] ${target.resource}`,
+        username,
+      });
+    } catch {
+      // Claim visibility post is best-effort; the claim itself already succeeded.
+    }
   }
 
   // --------------------------------------------------------------- inbound

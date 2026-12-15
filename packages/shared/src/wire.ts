@@ -112,6 +112,86 @@ export interface ClaimParams {
   resource: string;
   ttlMinutes?: number;
   threadId?: string;
+  /** Cancel this session's place in the wait queue for the resource (no-op for the holder). */
+  cancel?: boolean;
+}
+
+/** One session ahead of (or equal to) a queued caller, in queue order. */
+export interface ClaimQueueEntry {
+  sessionId: string;
+  instanceId: string;
+  /** Display name when known, else the instance id. */
+  by: string;
+  /** True when this waiter has workspace-owner priority. */
+  isOwner: boolean;
+}
+
+export interface ClaimedResult {
+  status: 'claimed';
+  resource: string;
+  projectId?: string;
+  expiresAt: number;
+}
+
+/**
+ * Legacy result kept for shape compatibility: `by`/`instanceId`/`sessionId`/
+ * `expiresAt` describe the current holder. New contention results use
+ * `QueuedResult` (same holder fields, plus queue position).
+ */
+export interface HeldResult {
+  status: 'held';
+  resource: string;
+  by: string;
+  instanceId: string;
+  sessionId: string;
+  expiresAt: number;
+}
+
+export interface QueuedResult {
+  status: 'queued';
+  resource: string;
+  projectId?: string;
+  /** 1-based position in the FIFO/priority queue for this resource. */
+  position: number;
+  /** Waiters ahead of the caller, in order (empty when first in line). */
+  aheadOfYou: ClaimQueueEntry[];
+  /** Current holder (same fields as the legacy `held` result). */
+  by: string;
+  instanceId: string;
+  sessionId: string;
+  /** Holder's claim expiry. */
+  expiresAt: number;
+  /** When this queue entry itself expires if still waiting. */
+  queuedExpiresAt?: number;
+}
+
+export interface CancelledResult {
+  status: 'cancelled';
+  resource: string;
+  projectId?: string;
+  cancelled: boolean;
+}
+
+export type ClaimResult = ClaimedResult | HeldResult | QueuedResult | CancelledResult;
+
+/** Payload of the `claim_granted` push frame sent to the granted session. */
+export interface ClaimGrantedPayload {
+  resource: string;
+  projectId: string;
+  threadId?: string | null;
+  expiresAt: number;
+  sessionId?: string;
+}
+
+/** This session's place in a claim wait queue, surfaced via `board_status`. */
+export interface WaitingOnClaim {
+  resource: string;
+  projectId: string;
+  position: number;
+  aheadOfYou: ClaimQueueEntry[];
+  /** Queue-entry expiry (epoch ms) if still waiting. */
+  expiresAt: number;
+  holderSessionId?: string;
 }
 
 export interface ReleaseParams {
@@ -163,7 +243,7 @@ export interface RpcResponse {
 
 export interface PushFrame {
   type: 'push';
-  event: 'message' | 'invite' | 'stopped' | 'notice';
+  event: 'message' | 'invite' | 'stopped' | 'notice' | 'claim_granted';
   payload: unknown;
 }
 

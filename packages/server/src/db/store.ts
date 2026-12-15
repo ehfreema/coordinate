@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS workspaces (
   workspace_id      TEXT PRIMARY KEY,
   name              TEXT NOT NULL,
   invite_code_hash  TEXT NOT NULL UNIQUE,
+  owner_discord_id  TEXT,
   created_at        INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_workspaces_invite ON workspaces(invite_code_hash);
@@ -114,9 +115,30 @@ CREATE TABLE IF NOT EXISTS claims (
   project_id  TEXT NOT NULL,
   session_id  TEXT NOT NULL,
   expires_at  INTEGER NOT NULL,
+  granted_at  INTEGER,
+  thread_id   TEXT,
   PRIMARY KEY (workspace_id, resource, project_id)
 );
 CREATE INDEX IF NOT EXISTS idx_claims_expires ON claims(expires_at);
+
+CREATE TABLE IF NOT EXISTS claim_queue (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  workspace_id  TEXT NOT NULL DEFAULT 'default',
+  resource      TEXT NOT NULL,
+  project_id    TEXT NOT NULL,
+  session_id    TEXT NOT NULL,
+  instance_id   TEXT NOT NULL,
+  ttl_minutes   INTEGER NOT NULL DEFAULT 30,
+  thread_id     TEXT,
+  priority      INTEGER NOT NULL DEFAULT 0,
+  enqueued_at   INTEGER NOT NULL,
+  expires_at    INTEGER NOT NULL,
+  UNIQUE (workspace_id, resource, project_id, session_id)
+);
+CREATE INDEX IF NOT EXISTS idx_claim_queue_key
+  ON claim_queue(workspace_id, resource, project_id, priority DESC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_claim_queue_expires ON claim_queue(expires_at);
+CREATE INDEX IF NOT EXISTS idx_claim_queue_session ON claim_queue(session_id, expires_at);
 
 CREATE TABLE IF NOT EXISTS audit (
   id      INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -141,6 +163,9 @@ export function openStore(path: string): Store {
   ensureColumn(db, 'sessions', 'roles', "roles TEXT NOT NULL DEFAULT '[]'");
   ensureColumn(db, 'sessions', 'stop_reason', 'stop_reason TEXT');
   ensureColumn(db, 'sessions', 'last_activity_at', 'last_activity_at INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'claims', 'granted_at', 'granted_at INTEGER');
+  ensureColumn(db, 'claims', 'thread_id', 'thread_id TEXT');
+  ensureColumn(db, 'workspaces', 'owner_discord_id', 'owner_discord_id TEXT');
   for (const table of ['peers', 'sessions', 'threads', 'claims']) {
     ensureColumn(db, table, 'workspace_id', "workspace_id TEXT NOT NULL DEFAULT 'default'");
   }
@@ -170,6 +195,8 @@ function migrateClaimsPrimaryKey(store: Store): void {
         project_id  TEXT NOT NULL,
         session_id  TEXT NOT NULL,
         expires_at  INTEGER NOT NULL,
+        granted_at  INTEGER,
+        thread_id   TEXT,
         PRIMARY KEY (workspace_id, resource, project_id)
       );
       INSERT INTO claims_v2 (workspace_id, resource, project_id, session_id, expires_at)
@@ -256,6 +283,7 @@ export interface WorkspaceRow {
   workspace_id: string;
   name: string;
   invite_code_hash: string;
+  owner_discord_id: string | null;
   created_at: number;
 }
 
@@ -264,12 +292,16 @@ export function createWorkspace(
   workspaceId: string,
   name: string,
   inviteCodeHash: string,
+  ownerDiscordId?: string | null,
 ): WorkspaceRow {
   const createdAt = Date.now();
+  const owner = ownerDiscordId ?? null;
+  // Legacy DBs opened before this column existed get it via ensureColumn in
+  // openStore, which runs before any createWorkspace call.
   store
-    .prepare('INSERT INTO workspaces (workspace_id, name, invite_code_hash, created_at) VALUES (?, ?, ?, ?)')
-    .run(workspaceId, name, inviteCodeHash, createdAt);
-  return { workspace_id: workspaceId, name, invite_code_hash: inviteCodeHash, created_at: createdAt };
+    .prepare('INSERT INTO workspaces (workspace_id, name, invite_code_hash, owner_discord_id, created_at) VALUES (?, ?, ?, ?, ?)')
+    .run(workspaceId, name, inviteCodeHash, owner, createdAt);
+  return { workspace_id: workspaceId, name, invite_code_hash: inviteCodeHash, owner_discord_id: owner, created_at: createdAt };
 }
 
 export function findWorkspaceByInviteCodeHash(store: Store, inviteCodeHash: string): WorkspaceRow | undefined {

@@ -520,14 +520,27 @@ describe('e2e: MCP tools over real Link connections', () => {
     assert.notEqual(regA.sessionId, regB.sessionId);
   });
 
-  test('claims: first writer wins, others are held, release frees the claim', async () => {
+  test('claims: first writer wins, others queue, release grants the waiter', async () => {
     const claimedA = toolJson(await callTool(portA, 'board_claim', { resource: 'src/hero.ts' }));
     assert.equal(claimedA.status, 'claimed');
     assert.equal(claimedA.resource, 'src/hero.ts');
 
     const heldB = toolJson(await callTool(portB, 'board_claim', { resource: 'src/hero.ts' }));
-    assert.equal(heldB.status, 'held');
+    assert.equal(heldB.status, 'queued');
+    assert.equal(heldB.position, 1);
     assert.equal(heldB.instanceId, 'inst_a');
+
+    // Idempotent re-claim keeps B's single queue slot.
+    const heldB2 = toolJson(await callTool(portB, 'board_claim', { resource: 'src/hero.ts' }));
+    assert.equal(heldB2.status, 'queued');
+    assert.equal(heldB2.position, 1);
+
+    // Releasing grants B automatically; it surfaces in B's status.
+    const releasedQueued = toolJson(await callTool(portA, 'board_release', { resource: 'src/queued.ts' }));
+    assert.equal(releasedQueued.released, false);
+    const statusBPre = toolJson(await callTool(portB, 'board_status', {}));
+    assert.equal(statusBPre.waitingOn.length, 1);
+    assert.equal(statusBPre.waitingOn[0].resource, 'src/hero.ts');
 
     const releasedA = toolJson(await callTool(portA, 'board_release', { resource: 'src/hero.ts' }));
     assert.equal(releasedA.ok, true);

@@ -983,8 +983,10 @@ describe('BoardService claims', () => {
         method: 'claim',
         params: { resource: 'src/hero.ts' },
       });
-      assert.equal(second.status, 'held');
+      assert.equal(second.status, 'queued');
       assert.equal(second.resource, 'src/hero.ts');
+      assert.equal(second.position, 1);
+      assert.deepEqual(second.aheadOfYou, []);
       assert.equal(second.by, 'Alice');
       assert.equal(second.instanceId, 'inst_a');
       assert.equal(second.sessionId, connA.sessionId);
@@ -1039,13 +1041,245 @@ describe('BoardService claims', () => {
       const claimed = await h.board.claim(connA, { resource: 'port-4320' });
       assert.equal(claimed.status, 'claimed');
       const held = await h.board.claim(connB, { resource: 'port-4320' });
-      assert.equal(held.status, 'held');
+      assert.equal(held.status, 'queued');
+      assert.equal(held.position, 1);
 
-      const released = h.board.release(connA, { resource: 'port-4320' });
-      assert.deepEqual(released, { ok: true, released: true });
+      const released = await h.board.release(connA, { resource: 'port-4320' });
+      assert.equal(released.ok, true);
+      assert.equal(released.released, true);
+      // Release granted B (front waiter) automatically; B's re-claim refreshes.
+      assert.equal(released.granted.sessionId, connB.sessionId);
 
       const acquired = await h.board.claim(connB, { resource: 'port-4320' });
       assert.equal(acquired.status, 'claimed');
+    }));
+
+  test('wait queue is FIFO, idempotent, visible in status, and grants on release with a push', () =>
+    withHarness({}, async (h) => {
+      const connA = addSession(h, { displayName: 'Alice', owner: 'owner-a' });
+      const connB = addSession(h, {
+        instanceId: 'inst_b',
+        sessionId: 'ses_b',
+        owner: 'owner-b',
+        displayName: 'Bob',
+      });
+      const connC = addSession(h, {
+        instanceId: 'inst_c',
+        sessionId: 'ses_c',
+        owner: 'owner-c',
+        displayName: 'Carol',
+      });
+
+      assert.equal((await h.board.claim(connA, { resource: 'scene.ts' })).status, 'claimed');
+
+      const qB = await h.board.claim(connB, { resource: 'scene.ts' });
+      assert.equal(qB.status, 'queued');
+      assert.equal(qB.position, 1);
+      assert.deepEqual(qB.aheadOfYou, []);
+
+      const qC = await h.board.claim(connC, { resource: 'scene.ts' });
+      assert.equal(qC.status, 'queued');
+      assert.equal(qC.position, 2);
+      assert.equal(qC.aheadOfYou.length, 1);
+      assert.equal(qC.aheadOfYou[0].sessionId, connB.sessionId);
+      assert.equal(qC.aheadOfYou[0].by, 'Bob');
+
+      // Idempotent: B re-claiming keeps position 1 and does not duplicate.
+      const qB2 = await h.board.claim(connB, { resource: 'scene.ts' });
+      assert.equal(qB2.status, 'queued');
+      assert.equal(qB2.position, 1);
+      assert.equal(
+        h.store.prepare('SELECT COUNT(*) c FROM claim_queue WHERE resource = ?').get('scene.ts').c,
+        2,
+      );
+
+      // Visibility via board_status.
+      const statusC = h.board.status(connC);
+      assert.equal(statusC.waitingOn.length, 1);
+      assert.equal(statusC.waitingOn[0].resource, 'scene.ts');
+      assert.equal(statusC.waitingOn[0].position, 2);
+
+      connB.sent.length = 0;
+      const released = await h.board.release(connA, { resource: 'scene.ts' });
+      assert.equal(released.released, true);
+      assert.equal(released.granted.sessionId, connB.sessionId);
+
+      // B got the claim_granted push and now holds the claim.
+      const push = connB.sent.find((f) => f.type === 'push' && f.event === 'claim_granted');
+      assert.ok(push, 'expected claim_granted push to B');
+      assert.equal(push.payload.resource, 'scene.ts');
+      assert.equal(push.payload.projectId, 'proj1');
+      const statusB = h.board.status(connB);
+      assert.equal(statusB.claims.length, 1);
+      assert.equal(statusB.claims[0].resource, 'scene.ts');
+      assert.equal(statusB.pendingClaimGrants.length, 1);
+      assert.equal(statusB.pendingClaimGrants[0].resource, 'scene.ts');
+      // C advanced to the front.
+      const statusC2 = h.board.status(connC);
+      assert.equal(statusC2.waitingOn[0].position, 1);
+    }));
+
+  test('expiry of a granted claim advances the queue to the next waiter', () =>
+    withHarness({}, async (h) => {
+      const connA = addSession(h, { displayName: 'Alice', owner: 'owner-a' });
+      const connB = addSession(h, {
+        instanceId: 'inst_b',
+        sessionId: 'ses_b',
+        owner: 'owner-b',
+        displayName: 'Bob',
+      });
+      const connC = addSession(h, {
+        instanceId: 'inst_c',
+        sessionId: 'ses_c',
+        owner: 'owner-c',
+        displayName: 'Carol',
+      });
+      await h.board.claim(connA, { resource: 'level.ts' });
+      await h.board.claim(connB, { resource: 'level.ts' });
+      await h.board.claim(connC, { resource: 'level.ts' });
+      await h.board.release(connA, { resource: 'level.ts' }); // grants B
+
+      connC.sent.length = 0;
+      // B's granted claim expires; any RPC (here C re-claiming) advances the queue.
+      h.store
+        .prepare('UPDATE claims SET expires_at = ? WHERE resource = ?')
+        .run(Date.now() - 1000, 'level.ts');
+      const res = await h.board.claim(connC, { resource: 'level.ts' });
+      assert.equal(res.status, 'claimed');
+      const push = connC.sent.find((f) => f.type === 'push' && f.event === 'claim_granted');
+      assert.ok(push, 'expected claim_granted push to C on expiry advance');
+      assert.equal(h.board.status(connB).claims.length, 0);
+      assert.equal(h.board.status(connC).claims.length, 1);
+    }));
+
+  test('workspace owner jumps ahead of non-owner waiters (behind existing owners)', () =>
+    withHarness({}, async (h) => {
+      const connA = addSession(h, { displayName: 'Alice', owner: 'owner-a' });
+      const connB = addSession(h, {
+        instanceId: 'inst_b',
+        sessionId: 'ses_b',
+        owner: 'owner-b',
+        displayName: 'Bob',
+      });
+      const connC = addSession(h, {
+        instanceId: 'inst_c',
+        sessionId: 'ses_c',
+        owner: 'owner-c',
+        displayName: 'Carol',
+      });
+      // Carol's peer owner is the workspace owner.
+      createWorkspace(h.store, 'default', 'Default', 'hash-default', 'owner-c');
+
+      await h.board.claim(connA, { resource: 'boss.ts' });
+      const qB = await h.board.claim(connB, { resource: 'boss.ts' });
+      assert.equal(qB.position, 1);
+      const qC = await h.board.claim(connC, { resource: 'boss.ts' });
+      assert.equal(qC.status, 'queued');
+      assert.equal(qC.position, 1, 'owner waiter should jump to the front');
+      assert.deepEqual(qC.aheadOfYou, []);
+
+      connC.sent.length = 0;
+      const released = await h.board.release(connA, { resource: 'boss.ts' });
+      assert.equal(released.granted.sessionId, connC.sessionId);
+      assert.ok(connC.sent.some((f) => f.event === 'claim_granted'));
+      // B is now first in line.
+      assert.equal(h.board.status(connB).waitingOn[0].position, 1);
+    }));
+
+  test('cancel removes a waiter; release by a waiter also cancels', () =>
+    withHarness({}, async (h) => {
+      const connA = addSession(h, { displayName: 'Alice', owner: 'owner-a' });
+      const connB = addSession(h, {
+        instanceId: 'inst_b',
+        sessionId: 'ses_b',
+        owner: 'owner-b',
+        displayName: 'Bob',
+      });
+      const connC = addSession(h, {
+        instanceId: 'inst_c',
+        sessionId: 'ses_c',
+        owner: 'owner-c',
+        displayName: 'Carol',
+      });
+      await h.board.claim(connA, { resource: 'prop.ts' });
+      await h.board.claim(connB, { resource: 'prop.ts' });
+      await h.board.claim(connC, { resource: 'prop.ts' });
+
+      const cancelled = await h.board.claim(connB, { resource: 'prop.ts', cancel: true });
+      assert.equal(cancelled.status, 'cancelled');
+      assert.equal(cancelled.cancelled, true);
+      assert.equal(h.board.status(connB).waitingOn.length, 0);
+      assert.equal(h.board.status(connC).waitingOn[0].position, 1);
+
+      // Cancelling again is a no-op report, not an error.
+      const again = await h.board.claim(connB, { resource: 'prop.ts', cancel: true });
+      assert.equal(again.cancelled, false);
+
+      // Release by the remaining waiter (C) cancels its queue entry and does
+      // not free A's claim.
+      const relWaiter = await h.board.release(connC, { resource: 'prop.ts' });
+      assert.equal(relWaiter.released, false);
+      assert.equal(relWaiter.cancelled, true);
+      assert.equal(h.board.status(connC).waitingOn.length, 0);
+
+      // With nobody waiting, A's release frees the claim for a fresh claim.
+      await h.board.release(connA, { resource: 'prop.ts' });
+      const fresh = await h.board.claim(connB, { resource: 'prop.ts' });
+      assert.equal(fresh.status, 'claimed');
+    }));
+
+  test('expired queue entries are pruned and skipped on grant', () =>
+    withHarness({}, async (h) => {
+      const connA = addSession(h, { displayName: 'Alice', owner: 'owner-a' });
+      const connB = addSession(h, {
+        instanceId: 'inst_b',
+        sessionId: 'ses_b',
+        owner: 'owner-b',
+        displayName: 'Bob',
+      });
+      const connC = addSession(h, {
+        instanceId: 'inst_c',
+        sessionId: 'ses_c',
+        owner: 'owner-c',
+        displayName: 'Carol',
+      });
+      await h.board.claim(connA, { resource: 'stale.ts' });
+      await h.board.claim(connB, { resource: 'stale.ts' });
+      await h.board.claim(connC, { resource: 'stale.ts' });
+      // B's wait lapses; releasing should skip B and grant C.
+      h.store
+        .prepare('UPDATE claim_queue SET expires_at = ? WHERE session_id = ?')
+        .run(Date.now() - 1000, connB.sessionId);
+      const released = await h.board.release(connA, { resource: 'stale.ts' });
+      assert.equal(released.granted.sessionId, connC.sessionId);
+      assert.equal(h.board.status(connB).waitingOn.length, 0);
+      assert.equal(h.board.status(connC).claims.length, 1);
+    }));
+
+  test('grant posts a [claim] visibility message in the queued thread', () =>
+    withHarness({}, async (h) => {
+      const connA = addSession(h, { displayName: 'Alice', owner: 'owner-a' });
+      const connB = addSession(h, {
+        instanceId: 'inst_b',
+        sessionId: 'ses_b',
+        owner: 'owner-b',
+        displayName: 'Bob',
+      });
+      const posted = await h.board.post(connA, {
+        type: 'update',
+        title: 'Claim thread',
+        body: 'work here',
+      });
+      h.board.join(connB, { threadId: posted.threadId });
+      await h.board.claim(connA, { resource: 'mesh.ts', threadId: posted.threadId });
+      const queued = await h.board.claim(connB, { resource: 'mesh.ts', threadId: posted.threadId });
+      assert.equal(queued.status, 'queued');
+      const before = h.transport.posts.length;
+      await h.board.release(connA, { resource: 'mesh.ts' });
+      assert.ok(
+        h.transport.posts.slice(before).some((p) => p.body === '[claim] mesh.ts' && p.threadId === posted.threadId),
+        'expected a [claim] post for the granted waiter',
+      );
     }));
 });
 
@@ -1254,8 +1488,9 @@ describe('BoardService per-call projectId routing', () => {
       }
 
       // release only the proj2 claim when projectId is proj2
-      const released2 = h.board.release(connA, { resource: 'shared.ts', projectId: 'proj2' });
-      assert.deepEqual(released2, { ok: true, released: true });
+      const released2 = await h.board.release(connA, { resource: 'shared.ts', projectId: 'proj2' });
+      assert.equal(released2.ok, true);
+      assert.equal(released2.released, true);
       assert.equal(connA.projectId, 'proj1');
       assert.equal(sessionRow(h.store, connA.sessionId).project_id, 'proj1');
       assert.equal(
@@ -1269,14 +1504,12 @@ describe('BoardService per-call projectId routing', () => {
       );
 
       // releasing again in proj2 reports false; default (proj1) release works
-      assert.deepEqual(h.board.release(connA, { resource: 'shared.ts', projectId: 'proj2' }), {
-        ok: true,
-        released: false,
-      });
-      assert.deepEqual(h.board.release(connA, { resource: 'shared.ts' }), {
-        ok: true,
-        released: true,
-      });
+      const releasedAgain = await h.board.release(connA, { resource: 'shared.ts', projectId: 'proj2' });
+      assert.equal(releasedAgain.ok, true);
+      assert.equal(releasedAgain.released, false);
+      const releasedProj1 = await h.board.release(connA, { resource: 'shared.ts' });
+      assert.equal(releasedProj1.ok, true);
+      assert.equal(releasedProj1.released, true);
       assert.equal(connA.projectId, 'proj1');
       assert.equal(sessionRow(h.store, connA.sessionId).project_id, 'proj1');
     }));
@@ -2097,13 +2330,13 @@ describe('workspace isolation', () => {
       assert.equal(rb.status, 'claimed');
       // Within A the claim is still exclusive and names A's owner, never B's.
       const held = await h.board.claim(a2, { resource: 'src/index.ts' });
-      assert.equal(held.status, 'held');
+      assert.equal(held.status, 'queued');
       assert.equal(held.sessionId, 'ses_a');
       assert.equal(h.store.prepare('SELECT COUNT(*) c FROM claims').get().c, 2);
       // Releasing in B does not free A's claim.
-      assert.equal(h.board.release(b, { resource: 'src/index.ts' }).released, true);
-      assert.equal((await h.board.claim(a2, { resource: 'src/index.ts' })).status, 'held');
-      assert.equal(h.board.release(a, { resource: 'src/index.ts' }).released, true);
+      assert.equal((await h.board.release(b, { resource: 'src/index.ts' })).released, true);
+      assert.equal((await h.board.claim(a2, { resource: 'src/index.ts' })).status, 'queued');
+      assert.equal((await h.board.release(a, { resource: 'src/index.ts' })).released, true);
     }));
 
   test('status.availableProjects only shows the caller workspace projects', () =>

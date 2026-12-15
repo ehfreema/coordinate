@@ -9,7 +9,12 @@ export interface RelayWorkspace {
 }
 
 export interface RelayStoreAdapter {
-  createWorkspace(workspaceId: string, name: string, inviteCodeHash: string): RelayWorkspace;
+  createWorkspace(
+    workspaceId: string,
+    name: string,
+    inviteCodeHash: string,
+    ownerDiscordId?: string | null,
+  ): RelayWorkspace;
   findWorkspaceByInviteCodeHash(inviteCodeHash: string): RelayWorkspace | undefined;
   issuePeer(
     instanceId: string,
@@ -146,9 +151,10 @@ export function createRelayHandler(
     req: IncomingMessage,
     displayName: string,
     workspaceId: string,
+    ownerIdOverride?: string,
   ): { instanceId: string; peerSecret: string; serverUrl: string } {
     const instanceId = `inst_${randomBytes(6).toString('hex')}`;
-    const ownerId = `owner_${randomBytes(8).toString('hex')}`;
+    const ownerId = ownerIdOverride ?? `owner_${randomBytes(8).toString('hex')}`;
     const peerSecret = generatePeerSecret();
     store.issuePeer(instanceId, ownerId, displayName, hashPeerSecret(peerSecret), workspaceId);
     return { instanceId, peerSecret, serverUrl: deriveServerUrl(req, publicUrl) };
@@ -161,8 +167,11 @@ export function createRelayHandler(
 
     const workspaceId = `ws_${randomBytes(8).toString('hex')}`;
     const inviteCode = `join_${randomBytes(18).toString('base64url')}`;
-    const workspace = store.createWorkspace(workspaceId, name, hashPeerSecret(inviteCode));
-    const peer = issue(req, displayName, workspace.workspaceId);
+    // The workspace creator's peer owner becomes the workspace owner, so the
+    // creator gets claim-queue priority in that workspace.
+    const ownerId = `owner_${randomBytes(8).toString('hex')}`;
+    const workspace = store.createWorkspace(workspaceId, name, hashPeerSecret(inviteCode), ownerId);
+    const peer = issue(req, displayName, workspace.workspaceId, ownerId);
     store.audit('relay', 'workspace:created', workspace.workspaceId);
     store.audit('relay', 'peer:issued', `${peer.instanceId} in ${workspace.workspaceId}`);
 

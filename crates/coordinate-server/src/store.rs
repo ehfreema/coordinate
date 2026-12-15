@@ -136,9 +136,30 @@ CREATE TABLE IF NOT EXISTS claims (
   project_id  TEXT NOT NULL,
   session_id  TEXT NOT NULL,
   expires_at  INTEGER NOT NULL,
+  granted_at  INTEGER,
+  thread_id   TEXT,
   PRIMARY KEY (workspace_id, resource, project_id)
 );
 CREATE INDEX IF NOT EXISTS idx_claims_expires ON claims(expires_at);
+
+CREATE TABLE IF NOT EXISTS claim_queue (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  workspace_id  TEXT NOT NULL DEFAULT 'default',
+  resource      TEXT NOT NULL,
+  project_id    TEXT NOT NULL,
+  session_id    TEXT NOT NULL,
+  instance_id   TEXT NOT NULL,
+  ttl_minutes   INTEGER NOT NULL DEFAULT 30,
+  thread_id     TEXT,
+  priority      INTEGER NOT NULL DEFAULT 0,
+  enqueued_at   INTEGER NOT NULL,
+  expires_at    INTEGER NOT NULL,
+  UNIQUE (workspace_id, resource, project_id, session_id)
+);
+CREATE INDEX IF NOT EXISTS idx_claim_queue_key
+  ON claim_queue(workspace_id, resource, project_id, priority DESC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_claim_queue_expires ON claim_queue(expires_at);
+CREATE INDEX IF NOT EXISTS idx_claim_queue_session ON claim_queue(session_id, expires_at);
 
 CREATE TABLE IF NOT EXISTS audit (
   id      INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -385,6 +406,8 @@ fn migrate_claims_primary_key(db: &Connection) -> rusqlite::Result<()> {
           project_id  TEXT NOT NULL,
           session_id  TEXT NOT NULL,
           expires_at  INTEGER NOT NULL,
+          granted_at  INTEGER,
+          thread_id   TEXT,
           PRIMARY KEY (workspace_id, resource, project_id)
         );
         INSERT INTO claims_v2 (workspace_id, resource, project_id, session_id, expires_at)
@@ -490,6 +513,8 @@ impl Store {
         ensure_column(&conn, "sessions", "roles", "roles TEXT NOT NULL DEFAULT '[]'")?;
         ensure_column(&conn, "sessions", "stop_reason", "stop_reason TEXT")?;
         ensure_column(&conn, "sessions", "last_activity_at", "last_activity_at INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(&conn, "claims", "granted_at", "granted_at INTEGER")?;
+        ensure_column(&conn, "claims", "thread_id", "thread_id TEXT")?;
         for table in ["peers", "sessions", "threads", "claims"] {
             ensure_column(&conn, table, "workspace_id", "workspace_id TEXT NOT NULL DEFAULT 'default'")?;
         }
@@ -1076,7 +1101,7 @@ mod tests {
         let names = tables(&store);
         for t in [
             "workspaces", "peers", "projects", "sessions", "threads", "thread_members", "messages",
-            "deliveries", "invites", "claims", "audit", "oauth_states", "oauth_sessions", "workspace_members",
+            "deliveries", "invites", "claims", "claim_queue", "audit", "oauth_states", "oauth_sessions", "workspace_members",
             "thread_events",
         ] {
             assert!(names.iter().any(|n| n == t), "missing table {t}");
@@ -1188,7 +1213,11 @@ mod tests {
             .query_row("SELECT workspace_id, expires_at FROM claims WHERE resource='file.rs'", [], |r| Ok((r.get(0)?, r.get(1)?)))
             .unwrap();
         assert_eq!((cws.as_str(), exp), ("default", 999));
-        db.execute("INSERT INTO claims VALUES ('other','file.rs','p','s2',1)", []).unwrap();
+        db.execute(
+            "INSERT INTO claims (workspace_id, resource, project_id, session_id, expires_at) VALUES ('other','file.rs','p','s2',1)",
+            [],
+        )
+        .unwrap();
         drop(db);
         // Re-opening is idempotent.
         drop(store);

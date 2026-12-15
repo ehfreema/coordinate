@@ -14,7 +14,7 @@ export class McpPollAdapter implements InboundAdapter {
   readonly name = 'mcp-poll';
 
   private link: Link | undefined;
-  private readonly counts = { messages: 0, invites: 0, stopped: 0, other: 0 };
+  private readonly counts = { messages: 0, invites: 0, stopped: 0, claimGrants: 0, other: 0 };
 
   start(link: Link): void {
     this.link = link;
@@ -40,6 +40,11 @@ export class McpPollAdapter implements InboundAdapter {
           console.error(`[mcp-poll] stopped ${summarizeValue(frame?.payload)}`);
           return;
         }
+        case 'claim_granted': {
+          this.counts.claimGrants += 1;
+          console.error(`[mcp-poll] claim granted ${summarizeClaimGrant(payload)}`);
+          return;
+        }
         default: {
           this.counts.other += 1;
           console.error(
@@ -57,9 +62,9 @@ export class McpPollAdapter implements InboundAdapter {
 
   stop(): void {
     this.link = undefined;
-    const { messages, invites, stopped, other } = this.counts;
+    const { messages, invites, stopped, claimGrants, other } = this.counts;
     console.error(
-      `[mcp-poll] stopped (saw ${messages} message(s), ${invites} invite(s), ${stopped} stopped, ${other} other)`,
+      `[mcp-poll] stopped (saw ${messages} message(s), ${invites} invite(s), ${stopped} stopped, ${claimGrants} claim grant(s), ${other} other)`,
     );
   }
 }
@@ -106,6 +111,16 @@ function summarizeMessage(payload: Record<string, unknown> | undefined): string 
       : undefined,
     attachments > 0 ? `attachments=${attachments}` : undefined,
     typeof payload.body === 'string' && payload.body ? `"${preview(payload.body)}"` : undefined,
+  ].filter((part): part is string => part !== undefined);
+  return parts.length > 0 ? parts.join(' ') : summarizeValue(payload);
+}
+
+function summarizeClaimGrant(payload: Record<string, unknown> | undefined): string {
+  if (!payload) return '(unstructured payload)';
+  const parts = [
+    stringField(payload, 'resource') ? `resource=${stringField(payload, 'resource')}` : undefined,
+    stringField(payload, 'projectId') ? `project=${stringField(payload, 'projectId')}` : undefined,
+    stringField(payload, 'threadId') ? `thread=${stringField(payload, 'threadId')}` : undefined,
   ].filter((part): part is string => part !== undefined);
   return parts.length > 0 ? parts.join(' ') : summarizeValue(payload);
 }
