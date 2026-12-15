@@ -3046,7 +3046,7 @@ mod github_app_mode {
     }
 
     #[tokio::test]
-    async fn me_rechecks_a_bounded_number_of_stale_rows_per_call() {
+    async fn me_rechecks_a_bounded_number_of_stale_rows_but_never_hides_them_inside_the_grace_window() {
         let app = start_app_with(|_| {}, |d| {
             d.repos = (1000..1012u64).map(|i| repo(i, &format!("big/r{i}"), 20, &[(1, "read")])).collect();
         })
@@ -3054,12 +3054,18 @@ mod github_app_mode {
         let (alice, me) = login_gh(&app, 1).await;
         assert_eq!(me["workspaces"].as_array().unwrap().len(), 12);
         app.srv.state.store.lock().execute("UPDATE workspace_members SET checked_at = ?1", [coordinate_server::store::now_ms() - 20 * MIN]).unwrap();
+        // Only 10 are re-checked per call, but all 12 stay listed: the relay still honours them.
         let me = alice.get_json(&app.srv, "/auth/me").await;
-        assert_eq!(me["workspaces"].as_array().unwrap().len(), 10);
+        assert_eq!(me["workspaces"].as_array().unwrap().len(), 12);
         assert_eq!(app.gh.permission_calls(), 10);
         let me = alice.get_json(&app.srv, "/auth/me").await;
         assert_eq!(me["workspaces"].as_array().unwrap().len(), 12);
-        assert_eq!(app.gh.permission_calls(), 12);
+        assert_eq!(app.gh.permission_calls(), 12, "the remaining two were the oldest left");
+
+        // Past the grace window nothing vouches for a row that was not re-checked, so it drops out.
+        app.srv.state.store.lock().execute("UPDATE workspace_members SET checked_at = ?1", [coordinate_server::store::now_ms() - 2 * 60 * MIN]).unwrap();
+        let me = alice.get_json(&app.srv, "/auth/me").await;
+        assert_eq!(me["workspaces"].as_array().unwrap().len(), 10);
     }
 
     #[tokio::test]

@@ -735,36 +735,34 @@ pub async fn check_access(state: &AppState, workspace: &WorkspaceRow, user_id: &
     recheck(state, workspace, user_id, FRESH_MS).await
 }
 
-/// The signed-in user's GitHub workspaces for `/auth/me`: fresh memberships as stored, stale ones
-/// re-checked (at most [`ME_RECHECK_LIMIT`] per call; the rest stay hidden until a later call), so
-/// a user who lost access stops seeing the repository.
+/// The signed-in user's GitHub workspaces for `/auth/me`, in repository-name order. Fresh memberships
+/// are shown as stored. Stale ones are re-checked oldest first (at most [`ME_RECHECK_LIMIT`] per call);
+/// the rest stay visible while still inside the [`GRACE_MS`] window in which the relay itself still
+/// honours them, and drop out only once that window has passed. A user who lost access therefore stops
+/// seeing the repository after a bounded time, and nobody's repositories vanish just because there
+/// are more than [`ME_RECHECK_LIMIT`] of them.
 pub async fn visible_workspaces(state: &AppState, user_id: &str) -> Vec<(WorkspaceRow, String)> {
     let rows = state.store.list_github_workspaces_for_user(user_id).unwrap_or_default();
     let now = now_ms();
-    let mut stale_seen = 0;
-    let mut checks = Vec::new();
-    for (workspace, permission, checked_at) in rows {
-        if now - checked_at < FRESH_MS {
-            checks.push((workspace, Some(permission)));
-        } else if stale_seen < ME_RECHECK_LIMIT {
-            stale_seen += 1;
-            checks.push((workspace, None));
+    let mut stale: Vec<usize> = (0..rows.len()).filter(|&i| now - rows[i].2 >= FRESH_MS).collect();
+    stale.sort_by_key(|&i| rows[i].2);
+    let recheck_ix: HashSet<usize> = stale.into_iter().take(ME_RECHECK_LIMIT).collect();
+
+    let outcomes = futures_util::future::join_all(rows.into_iter().enumerate().map(|(i, (workspace, permission, checked_at))| {
+        let recheck_this = recheck_ix.contains(&i);
+        async move {
+            if recheck_this {
+                return match check_access(state, &workspace, user_id).await {
+                    Access::Allowed(p) => Some((workspace, p)),
+                    Access::Denied => None,
+                };
+            }
+            // Fresh, or stale but still inside the grace window.
+            (now - checked_at < GRACE_MS).then_some((workspace, permission))
         }
-    }
-    futures_util::future::join_all(checks.into_iter().map(|(workspace, fresh_permission)| async move {
-        let permission = match fresh_permission {
-            Some(p) => Some(p),
-            None => match check_access(state, &workspace, user_id).await {
-                Access::Allowed(p) => Some(p),
-                Access::Denied => None,
-            },
-        };
-        permission.map(|p| (workspace, p))
     }))
-    .await
-    .into_iter()
-    .flatten()
-    .collect()
+    .await;
+    outcomes.into_iter().flatten().collect()
 }
 
 /// Whether a peer may connect. Peers of non-GitHub workspaces are not governed by GitHub.
