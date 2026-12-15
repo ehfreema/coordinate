@@ -267,6 +267,9 @@ async fn relay_page_has_install_command_and_invite_links_without_html_sinks() {
     let html = http().get(srv.url("/")).send().await.unwrap().text().await.unwrap();
     assert!(html.contains("#join="), "invite hash handling missing");
     assert!(html.contains("install.sh"), "install command missing");
+    assert!(html.contains("How Coordinate works"), "landing diagram heading missing");
+    assert!(html.contains("Coordinate relay"), "landing diagram relay label missing");
+    assert!(html.contains("Discord · optional"), "landing diagram Discord label missing");
     for sink in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"] {
         assert!(!html.contains(sink), "relay.html must not use {sink}");
     }
