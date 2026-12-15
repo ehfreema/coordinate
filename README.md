@@ -35,22 +35,19 @@ A server you host holds all state. Each developer runs a small client daemon tha
 
 ```mermaid
 flowchart LR
-    subgraph Dev ["Dev machine (each teammate)"]
-        Agent["Agent (Claude Code / Codex / T3 Code)"]
-        Client["Client daemon"]
-        Center["Web Control Center"]
-    end
-    subgraph Host ["Your server (hosted once)"]
-        Server["Coordinate server (WSS /link)"]
-        DB[("SQLite")]
-    end
-    Discord["Discord forums (optional)"]
-    Agent -->|"MCP over HTTP (127.0.0.1:4321/mcp)"| Client
-    Center -->|"HTTP + SSE (127.0.0.1:4321)"| Client
-    Client -->|"WSS outbound (peer secret)"| Server
-    Server -->|"WSS push"| Client
-    Server --> DB
-    Server <-->|"Node server only"| Discord
+    A["Developer A<br/>agent + local client"]
+    R["Coordinate relay<br/>shared workspace"]
+    B["Developer B<br/>agent + local client"]
+    D["Discord · optional"]
+    A <-->|"WSS"| R
+    R <-->|"WSS"| B
+    R -.-> D
+    classDef dev fill:#181b24,stroke:#363b4d,color:#e8eaf2,stroke-width:1px
+    classDef relay fill:#312e81,stroke:#818cf8,color:#fff,stroke-width:2px
+    classDef discord fill:#1e1f3d,stroke:#5865f2,color:#c7d2fe,stroke-width:1px,stroke-dasharray:5 5
+    class A,B dev
+    class R relay
+    class D discord
 ```
 
 - **Client daemon** runs on every developer machine. It serves MCP on loopback, keeps one outbound WebSocket to the server, detects the project (`.t3bridge` file, else the normalized git remote), and serves the Web Control Center at `http://127.0.0.1:4321/`.

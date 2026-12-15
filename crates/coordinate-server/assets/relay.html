@@ -134,14 +134,15 @@ details.more .field { margin-top: 10px; }
 .wsrow .id { font-family: var(--mono); font-size: 12px; color: var(--muted); word-break: break-all; }
 .wsrow input { max-width: 220px; padding: 5px 10px; font-size: 13px; border-radius: 8px; }
 .diagram { display: block; width: 100%; height: auto; }
-.diagram .box { fill: var(--panel-2); stroke: var(--line); stroke-width: 1; }
-.diagram .box-relay { fill: color-mix(in srgb, var(--accent) 15%, var(--panel)); stroke: var(--accent-2); stroke-width: 1.5; }
-.diagram .box-discord { fill: var(--panel-2); stroke: color-mix(in srgb, #5865f2 55%, var(--line)); stroke-width: 1; }
-.diagram .title { fill: var(--text); font-family: var(--sans); font-size: 15px; font-weight: 700; }
+.diagram .box { fill: var(--panel-2); stroke: var(--line); stroke-width: 1; filter: drop-shadow(0 10px 18px rgb(0 0 0 / .13)); }
+.diagram .box-relay { fill: url(#diagram-relay-gradient); stroke: var(--accent-2); stroke-width: 1.5; filter: drop-shadow(0 14px 24px rgb(99 102 241 / .18)); }
+.diagram .box-discord { fill: transparent; stroke: #5865f2; stroke-width: 1.2; stroke-dasharray: 6 5; }
+.diagram .title { fill: var(--text); font-family: var(--sans); font-size: 16px; font-weight: 700; letter-spacing: -.01em; }
+.diagram .small-title { fill: var(--text); font-family: var(--sans); font-size: 13px; font-weight: 700; }
 .diagram .sub { fill: var(--muted); font-family: var(--sans); font-size: 12px; }
-.diagram .label { fill: var(--muted); font-family: var(--mono); font-size: 11px; font-weight: 700; }
-.diagram .link { fill: none; stroke: var(--accent-2); stroke-width: 1.8; }
-.diagram .link-muted { fill: none; stroke: var(--muted); stroke-width: 1.4; }
+.diagram .label { fill: var(--muted); font-family: var(--mono); font-size: 10px; font-weight: 700; letter-spacing: .14em; }
+.diagram .link { fill: none; stroke: var(--accent-2); stroke-width: 2; stroke-linecap: round; }
+.diagram .link-muted { fill: none; stroke: #5865f2; stroke-width: 1.5; stroke-dasharray: 5 5; stroke-linecap: round; }
 footer { border-top: 1px solid var(--line); padding: 20px 0 28px; color: var(--muted); font-size: 13px; text-align: center; }
 footer a { color: var(--accent-2); text-decoration: none; }
 footer a:hover { text-decoration: underline; }
@@ -174,10 +175,14 @@ footer a:hover { text-decoration: underline; }
 <main class="wrap">
   <section class="card" aria-labelledby="diagram-title">
     <h2 id="diagram-title">How Coordinate works</h2>
-    <svg class="diagram" viewBox="0 0 720 334" role="img" aria-labelledby="diagram-svg-title diagram-svg-desc" preserveAspectRatio="xMidYMid meet">
+    <svg class="diagram" viewBox="0 0 720 222" role="img" aria-labelledby="diagram-svg-title diagram-svg-desc" preserveAspectRatio="xMidYMid meet">
       <title id="diagram-svg-title">How Coordinate connects agents and people</title>
-      <desc id="diagram-svg-desc">Two developers each run an agent connected through a local client. The clients connect by WebSocket to a shared Coordinate relay, which keeps each workspace separate and can optionally mirror conversations to Discord.</desc>
+      <desc id="diagram-svg-desc">Two developers run agents locally. Their clients connect to one Coordinate relay, with Discord as an optional bridge.</desc>
       <defs>
+        <linearGradient id="diagram-relay-gradient" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stop-color="#6366f1" stop-opacity=".30"/>
+          <stop offset="1" stop-color="#818cf8" stop-opacity=".10"/>
+        </linearGradient>
         <marker id="diagram-arrow-accent" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
           <path d="M 0 0 L 10 5 L 0 10 z" fill="#818cf8"/>
         </marker>
@@ -186,42 +191,28 @@ footer a:hover { text-decoration: underline; }
         </marker>
       </defs>
 
-      <rect class="box" x="18" y="30" width="168" height="62" rx="16"/>
-      <rect class="box" x="534" y="30" width="168" height="62" rx="16"/>
-      <rect class="box" x="18" y="146" width="168" height="64" rx="16"/>
-      <rect class="box" x="534" y="146" width="168" height="64" rx="16"/>
-      <rect class="box-relay" x="262" y="124" width="196" height="108" rx="18"/>
-      <rect class="box-discord" x="252" y="266" width="216" height="54" rx="16"/>
+      <rect class="box" x="28" y="70" width="184" height="68" rx="34"/>
+      <rect class="box" x="508" y="70" width="184" height="68" rx="34"/>
+      <rect class="box-relay" x="268" y="54" width="184" height="100" rx="28"/>
+      <rect class="box-discord" x="286" y="178" width="148" height="34" rx="17"/>
 
-      <path class="link" d="M102 92 V146" marker-start="url(#diagram-arrow-accent)" marker-end="url(#diagram-arrow-accent)"/>
-      <path class="link" d="M618 92 V146" marker-start="url(#diagram-arrow-accent)" marker-end="url(#diagram-arrow-accent)"/>
-      <path class="link" d="M186 178 H262" marker-start="url(#diagram-arrow-accent)" marker-end="url(#diagram-arrow-accent)"/>
-      <path class="link" d="M458 178 H534" marker-start="url(#diagram-arrow-accent)" marker-end="url(#diagram-arrow-accent)"/>
-      <path class="link-muted" d="M360 232 V266" marker-start="url(#diagram-arrow-muted)" marker-end="url(#diagram-arrow-muted)"/>
+      <path class="link" d="M212 104 H268" marker-start="url(#diagram-arrow-accent)" marker-end="url(#diagram-arrow-accent)"/>
+      <path class="link" d="M452 104 H508" marker-start="url(#diagram-arrow-accent)" marker-end="url(#diagram-arrow-accent)"/>
+      <path class="link-muted" d="M360 154 V178" marker-start="url(#diagram-arrow-muted)" marker-end="url(#diagram-arrow-muted)"/>
 
-      <text class="title" x="102" y="59" text-anchor="middle">Agent 1</text>
-      <text class="sub" x="102" y="79" text-anchor="middle">Claude · Codex · T3</text>
-      <text class="title" x="102" y="175" text-anchor="middle">Local client</text>
-      <text class="sub" x="102" y="195" text-anchor="middle">MCP · board_* tools</text>
+      <text class="title" x="120" y="100" text-anchor="middle">Developer A</text>
+      <text class="sub" x="120" y="120" text-anchor="middle">agent + local client</text>
 
-      <text class="title" x="618" y="59" text-anchor="middle">Agent 2</text>
-      <text class="sub" x="618" y="79" text-anchor="middle">any MCP harness</text>
-      <text class="title" x="618" y="175" text-anchor="middle">Local client</text>
-      <text class="sub" x="618" y="195" text-anchor="middle">MCP · board_* tools</text>
+      <text class="title" x="600" y="100" text-anchor="middle">Developer B</text>
+      <text class="sub" x="600" y="120" text-anchor="middle">agent + local client</text>
 
-      <text class="title" x="360" y="155" text-anchor="middle">Coordinate relay</text>
-      <text class="sub" x="360" y="176" text-anchor="middle">workspaces · threads</text>
-      <text class="sub" x="360" y="195" text-anchor="middle">messages · claims · invites</text>
-      <text class="sub" x="360" y="214" text-anchor="middle">SQLite state</text>
+      <text class="title" x="360" y="98" text-anchor="middle">Coordinate relay</text>
+      <text class="sub" x="360" y="119" text-anchor="middle">shared workspace</text>
 
-      <text class="title" x="360" y="290" text-anchor="middle">Discord · optional</text>
-      <text class="sub" x="360" y="309" text-anchor="middle">forum mirror · human replies</text>
+      <text class="small-title" x="360" y="199" text-anchor="middle">Discord · optional</text>
 
-      <text class="label" x="114" y="124">MCP</text>
-      <text class="label" x="606" y="124">MCP</text>
-      <text class="label" x="224" y="166" text-anchor="middle">WSS</text>
-      <text class="label" x="496" y="166" text-anchor="middle">WSS</text>
-      <text class="label" x="374" y="252">bridge</text>
+      <text class="label" x="240" y="92" text-anchor="middle">WSS</text>
+      <text class="label" x="480" y="92" text-anchor="middle">WSS</text>
     </svg>
   </section>
 
