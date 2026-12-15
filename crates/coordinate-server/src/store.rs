@@ -562,6 +562,18 @@ impl Store {
             .optional()
     }
 
+    /// Operator listing: workspace id, name (or `owner/repo`), comma-separated member ids.
+    pub fn admin_workspaces(&self) -> rusqlite::Result<Vec<(String, String, String)>> {
+        let db = self.lock();
+        let mut stmt = db.prepare(
+            "SELECT w.workspace_id, COALESCE(w.github_full_name, w.name),
+                    COALESCE((SELECT group_concat(user_id) FROM workspace_members m WHERE m.workspace_id = w.workspace_id), COALESCE(w.owner_discord_id, ''))
+             FROM workspaces w ORDER BY 2",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect()
+    }
+
     pub fn revoke_peer(&self, instance_id: &str) -> rusqlite::Result<bool> {
         let n = self.lock().execute(
             "UPDATE peers SET revoked_at = ?1 WHERE instance_id = ?2 AND revoked_at IS NULL",

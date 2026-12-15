@@ -45,7 +45,46 @@ async fn main() {
     }
 }
 
+/// Operator commands against the configured database, for smoke tests and support:
+/// `workspaces`, `mint-peer <workspace_id> <owner_id> <name>`, `revoke-peer <instance_id>`.
+fn admin(args: &[String]) -> Result<bool, Box<dyn std::error::Error>> {
+    let Some(cmd) = args.first() else { return Ok(false) };
+    if !matches!(cmd.as_str(), "workspaces" | "mint-peer" | "revoke-peer") {
+        return Ok(false);
+    }
+    let config = ServerConfig::from_env()?;
+    let store = Store::open(&config.db_path)?;
+    match (cmd.as_str(), &args[1..]) {
+        ("workspaces", []) => {
+            for (id, name, members) in store.admin_workspaces()? {
+                println!("{id}\t{name}\t{members}");
+            }
+        }
+        ("mint-peer", [workspace_id, owner, name]) => {
+            if store.get_workspace(workspace_id)?.is_none() {
+                return Err(format!("no workspace {workspace_id}").into());
+            }
+            let instance_id = format!("inst_{}", &coordinate_server::auth::hash_secret(&coordinate_server::auth::generate_peer_secret())[..12]);
+            let secret = coordinate_server::auth::generate_peer_secret();
+            store.issue_peer(&instance_id, owner, name, &coordinate_server::auth::hash_secret(&secret), workspace_id)?;
+            store.audit("admin", "peer:minted", Some(&format!("{instance_id} in {workspace_id}")));
+            println!("{instance_id} {secret}");
+        }
+        ("revoke-peer", [instance_id]) => {
+            let revoked = store.revoke_peer(instance_id)?;
+            store.audit("admin", "peer:revoked", Some(instance_id));
+            println!("{}", if revoked { "revoked" } else { "not found or already revoked" });
+        }
+        _ => return Err("usage: workspaces | mint-peer <workspace_id> <owner_id> <name> | revoke-peer <instance_id>".into()),
+    }
+    Ok(true)
+}
+
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if admin(&args)? {
+        return Ok(());
+    }
     let config = ServerConfig::from_env()?;
     if config.public_url.is_none() {
         for p in config.providers().into_iter().filter(|p| config.provider_redirect_override(*p).is_none()) {
