@@ -1460,9 +1460,16 @@ async fn cross_origin_cookie_posts_are_rejected() {
     assert_eq!(join.send().await.unwrap().status(), 403);
     assert_eq!(owner.post(&mint).json(&body).send().await.unwrap().status(), 201);
 
-    // Anonymous API use (no session cookie, no Origin) is unchanged.
+    // With OAuth on, sign up and join are OAuth-only: anonymous callers get 401.
     let res = http().post(srv.url("/api/workspaces")).json(&json!({"name": "n", "displayName": "x"})).send().await.unwrap();
-    assert_eq!(res.status(), 201);
+    assert_eq!(res.status(), 401);
+    let res = http()
+        .post(srv.url("/api/workspaces/join"))
+        .json(&json!({"inviteCode": created["inviteCode"], "displayName": "x"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 401);
 }
 
 #[tokio::test]
@@ -1575,16 +1582,20 @@ async fn discord_oauth_end_to_end() {
     assert_eq!(me["workspaces"][0]["name"], "Acme");
     assert!(me["workspaces"][0]["discordGuildId"].is_null());
 
-    // An anonymous workspace is not owned by anyone who signs in.
-    let anonymous = create_workspace(&srv, "Anon", "Someone").await;
-    let anon_row = srv.state.store.get_workspace(anonymous["workspaceId"].as_str().unwrap()).unwrap().unwrap();
-    assert_eq!(anon_row.owner_discord_id, None);
-    let anon_peer = srv.state.store.get_peer(anonymous["instanceId"].as_str().unwrap()).unwrap().unwrap();
-    assert!(anon_peer.owner_discord_id.starts_with("owner_"));
+    // Anonymous signup and join are refused while OAuth is on.
+    let anon = http().post(srv.url("/api/workspaces")).json(&json!({"name": "Anon", "displayName": "Someone"})).send().await.unwrap();
+    assert_eq!(anon.status(), 401);
+    let anon_join = http()
+        .post(srv.url("/api/workspaces/join"))
+        .json(&json!({"inviteCode": created["inviteCode"], "displayName": "Someone"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anon_join.status(), 401);
 
     // Joining while signed in attributes the new peer to the Discord user.
     let join = b
-        .send(b.post(&srv.url("/api/workspaces/join")).json(&json!({"inviteCode": anonymous["inviteCode"], "displayName": "Alice again"})))
+        .send(b.post(&srv.url("/api/workspaces/join")).json(&json!({"inviteCode": created["inviteCode"], "displayName": "Alice again"})))
         .await;
     assert_eq!(join.status(), 201);
     let joined: Value = join.json().await.unwrap();
@@ -1595,7 +1606,8 @@ async fn discord_oauth_end_to_end() {
     let mint_url = srv.url(&format!("/api/workspaces/{workspace_id}/peers"));
     let signed_out = Browser::new(&srv);
     assert_eq!(signed_out.send(signed_out.post(&mint_url).json(&json!({"displayName": "CI agent"}))).await.status(), 401);
-    let others = srv.url(&format!("/api/workspaces/{}/peers", anonymous["workspaceId"].as_str().unwrap()));
+    srv.state.store.create_workspace("ws_unowned", "Unowned", &"x".repeat(64), None).unwrap();
+    let others = srv.url("/api/workspaces/ws_unowned/peers");
     assert_eq!(b.send(b.post(&others).json(&json!({"displayName": "CI agent"}))).await.status(), 403);
     assert_eq!(b.send(b.post(&srv.url("/api/workspaces/ws_missing/peers")).json(&json!({"displayName": "CI agent"}))).await.status(), 403);
     assert_eq!(b.send(b.post(&mint_url).json(&json!({"displayName": ""}))).await.status(), 400);
@@ -1617,7 +1629,7 @@ async fn discord_oauth_end_to_end() {
     // 6. Bot install: needs sign-in + ownership, then binds the guild on callback.
     let bot_url = srv.url(&format!("/auth/discord/bot?workspaceId={workspace_id}"));
     assert_eq!(signed_out.send(signed_out.get(&bot_url)).await.status(), 401);
-    let not_mine = srv.url(&format!("/auth/discord/bot?workspaceId={}", anonymous["workspaceId"].as_str().unwrap()));
+    let not_mine = srv.url("/auth/discord/bot?workspaceId=ws_unowned");
     assert_eq!(b.send(b.get(&not_mine)).await.status(), 403);
     let res = b.send(b.get(&bot_url)).await;
     assert_eq!(res.status(), 302);

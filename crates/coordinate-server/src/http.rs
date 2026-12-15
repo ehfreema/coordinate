@@ -237,6 +237,22 @@ fn rate_limited(state: &AppState, headers: &HeaderMap, addr: Option<SocketAddr>)
     }
 }
 
+/// With any OAuth provider configured, signing up or in is OAuth-only: the caller
+/// must carry a valid session and pass the same-origin check.
+fn require_signup_session(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Option<crate::store::OAuthSessionRow>, Response> {
+    let session = oauth::current_oauth_session(headers, state);
+    if state.config.oauth_enabled() && session.is_none() {
+        return Err(json_error(StatusCode::UNAUTHORIZED, "Sign in required"));
+    }
+    if session.is_some() {
+        oauth::check_same_origin(headers, state)?;
+    }
+    Ok(session)
+}
+
 struct IssuedPeer {
     instance_id: String,
     peer_secret: String,
@@ -305,6 +321,10 @@ async fn create_workspace(
     if let Some(r) = rate_limited(&state, &headers, addr) {
         return r;
     }
+    let session = match require_signup_session(&state, &headers) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
     let body = match parse_json_body(body) {
         Ok(b) => b,
         Err(r) => return r,
@@ -318,12 +338,6 @@ async fn create_workspace(
         Err(r) => return r,
     };
 
-    let session = oauth::current_oauth_session(&headers, &state);
-    if session.is_some() {
-        if let Err(r) = oauth::check_same_origin(&headers, &state) {
-            return r;
-        }
-    }
     let owner_id = session
         .as_ref()
         .map(|s| s.discord_user_id.clone())
@@ -372,6 +386,10 @@ async fn join_workspace(
     if let Some(r) = rate_limited(&state, &headers, addr) {
         return r;
     }
+    let session = match require_signup_session(&state, &headers) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
     let body = match parse_json_body(body) {
         Ok(b) => b,
         Err(r) => return r,
@@ -393,12 +411,6 @@ async fn join_workspace(
         }
         Err(e) => return internal_error("find_workspace_by_invite_code_hash", e),
     };
-    let session = oauth::current_oauth_session(&headers, &state);
-    if session.is_some() {
-        if let Err(r) = oauth::check_same_origin(&headers, &state) {
-            return r;
-        }
-    }
     let owner_id = session
         .map(|s| s.discord_user_id)
         .unwrap_or_else(|| format!("owner_{}", random_hex(8)));

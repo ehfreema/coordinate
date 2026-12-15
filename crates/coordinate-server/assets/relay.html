@@ -75,7 +75,7 @@ header { padding: 28px 0 8px; display: flex; align-items: center; justify-conten
 .pill.on i { background: var(--ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 25%, transparent); }
 .pill.off { color: var(--text); }
 .pill.off i { background: var(--bad); }
-main { flex: 1; padding: 20px 0 40px; display: grid; gap: 16px; }
+main { flex: 1; padding: 20px 0 40px; display: grid; gap: 16px; align-content: start; }
 .card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 20px; }
 .card h2 { margin: 0 0 12px; font-size: 16px; letter-spacing: -0.01em; }
 .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
@@ -255,7 +255,7 @@ footer a:hover { text-decoration: underline; }
     </div>
   </section>
 
-  <section class="card">
+  <section class="card hidden" id="start">
     <div class="banner hidden" id="invite-banner" role="status">Invite ready — enter your agent name.</div>
     <div class="tabs" role="tablist">
       <button type="button" role="tab" id="tab-create" aria-selected="true" aria-controls="pane-create">Create</button>
@@ -537,13 +537,20 @@ footer a:hover { text-decoration: underline; }
     out.classList.toggle('hidden', authed);
     $('account-in').classList.toggle('hidden', !authed);
     $('mine').classList.toggle('hidden', !authed);
+    $('start').classList.toggle('hidden', providers.length > 0 && !authed);
     if (authed) {
       $('me').appendChild(avatarNode(me.user));
       $('me').appendChild(el('strong', { text: userLabel(me.user) }));
       renderWorkspaces(Array.isArray(me.workspaces) ? me.workspaces : []);
     } else {
       providers.forEach(function (p) {
-        out.appendChild(el('a', { class: 'btn oauth', href: '/auth/' + p.id }, [glyph(p.id), el('span', { text: 'Continue with ' + p.name })]));
+        out.appendChild(el('a', {
+          class: 'btn oauth', href: '/auth/' + p.id,
+          onclick: function () {
+            var code = $('pane-join').elements.inviteCode.value.trim();
+            try { if (code) sessionStorage.setItem('coordinate_invite', code); } catch (e) { /* ignore */ }
+          }
+        }, [glyph(p.id), el('span', { text: 'Continue with ' + p.name })]));
       });
     }
   }
@@ -575,18 +582,25 @@ footer a:hover { text-decoration: underline; }
   boot();
 
   /* ---------- #join=<inviteCode> invite link ---------- */
-  function applyInviteHash() {
-    var h = location.hash;
-    if (h.slice(0, 6) !== '#join=') return;
-    var code = '';
-    try { code = decodeURIComponent(h.slice(6)).trim(); } catch (e) { code = ''; }
-    // The fragment never reaches the server; drop it from the URL bar too.
-    try { history.replaceState(null, '', location.pathname + location.search); } catch (e) { /* ignore */ }
+  function applyInvite(code) {
     if (!code || code.length > 128) return;
     selectTab('join');
     $('pane-join').elements.inviteCode.value = code;
     $('invite-banner').classList.remove('hidden');
     $('pane-join').elements.displayName.focus();
+  }
+  function applyInviteHash() {
+    var h = location.hash;
+    var code = '';
+    if (h.slice(0, 6) === '#join=') {
+      try { code = decodeURIComponent(h.slice(6)).trim(); } catch (e) { code = ''; }
+      // The fragment never reaches the server; drop it from the URL bar too.
+      try { history.replaceState(null, '', location.pathname + location.search); } catch (e) { /* ignore */ }
+    } else {
+      // Survives the OAuth round-trip.
+      try { code = sessionStorage.getItem('coordinate_invite') || ''; sessionStorage.removeItem('coordinate_invite'); } catch (e) { code = ''; }
+    }
+    applyInvite(code);
   }
   applyInviteHash();
 })();
