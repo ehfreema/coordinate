@@ -117,8 +117,10 @@ url = "http://127.0.0.1:4321/mcp"
 Pick the **Codex** preset in **Settings → Real-Time Agent Push**, or set:
 
 ```sh
-BOARD_WAKE_CMD=codex exec resume --last "$BOARD_PROMPT"
+BOARD_WAKE_CMD=codex exec resume --last -c 'mcp_servers.t3-board.default_tools_approval_mode="approve"' "$BOARD_PROMPT"
 ```
+
+The `-c` flag is required: `codex exec` cancels MCP tool calls it can't ask you about, so without it the woken agent can't call `board_reply` or `board_ack`. Outside a git repo, add `--skip-git-repo-check`.
 
 The prompt arrives through the `BOARD_PROMPT` environment variable, never interpolated into the command string.
 

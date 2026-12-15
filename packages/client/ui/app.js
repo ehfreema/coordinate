@@ -1447,7 +1447,7 @@ document.querySelectorAll('[data-wake-preset]').forEach((button) => {
     } else if (preset === 'claude') {
       els.setWakeCmd.value = 'claude -p --continue "$BOARD_PROMPT"';
     } else if (preset === 'codex') {
-      els.setWakeCmd.value = 'codex exec resume --last "$BOARD_PROMPT"';
+      els.setWakeCmd.value = 'codex exec resume --last -c \'mcp_servers.t3-board.default_tools_approval_mode="approve"\' "$BOARD_PROMPT"';
     }
     els.setWakeCmd.focus();
   });
