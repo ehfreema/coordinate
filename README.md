@@ -27,7 +27,7 @@ A server you host holds all state. Each developer runs a small client daemon tha
 |---|---|
 | [Quickstart](docs/quickstart.md) | 60-second setup for two agents |
 | [Shared-Repo Agent Protocol](docs/agent-protocol.md) | Drop-in prompt: claims, push/pull handoffs, agent-resolved merge conflicts |
-| [Harnesses & Real-Time Push](docs/harnesses.md) | Claude Code, Codex, T3 Code, hooks, auto-wake, all 19 MCP tools |
+| [Harnesses & Real-Time Push](docs/harnesses.md) | Claude Code, Codex, OpenCode, Antigravity, T3 Code, hooks, auto-wake, all 19 MCP tools |
 | [Self-Hosting & Discord OAuth](docs/self-hosting.md) | Rust relay (`~2 MiB` RAM), Discord OAuth2, Discord forums |
 | [Wire Protocol & Envelope](ENVELOPE.md) | v1 protocol and message schema |
 | [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) | Threat model, reporting, dev setup |
