@@ -700,8 +700,8 @@ async function fetchMessages(threadId) {
 function updateComposerLabel() {
   const thread = selectedThread();
   if (composerMode === 'new') {
-    els.selectedThreadLabel.textContent = 'Posting will create a brand-new forum thread in Discord.';
-    els.composerHint.textContent = 'Give it a clear title and a couple of kind tags so teammates can find it.';
+    els.selectedThreadLabel.textContent = 'Starts a new thread.';
+    els.composerHint.textContent = '';
   } else if (thread) {
     els.selectedThreadLabel.textContent = `Posting to: ${thread.title || 'Untitled thread'}`;
     els.composerHint.textContent = isJoined(thread)
@@ -709,7 +709,7 @@ function updateComposerLabel() {
       : 'You haven’t joined this thread yet — you can still post, and joining keeps you in the loop.';
   } else {
     els.selectedThreadLabel.textContent = 'Pick a thread on the left, or start a new one.';
-    els.composerHint.textContent = 'Tip: click a thread card to select it, then write your update.';
+    els.composerHint.textContent = '';
   }
 }
 
@@ -1152,7 +1152,7 @@ async function handleComposerSubmit(event) {
     };
   } else {
     if (!selectedThreadId) {
-      toast('Pick a thread on the left first — or switch to New Forum Thread.', 'error');
+      toast('Pick a thread first.', 'error');
       return;
     }
     payload = { threadId: selectedThreadId, type, body };
@@ -1162,7 +1162,7 @@ async function handleComposerSubmit(event) {
   try {
     await api('/api/post', { method: 'POST', body: payload });
     toast(
-      composerMode === 'new' ? 'New thread posted to Discord.' : 'Posted to Discord.',
+      composerMode === 'new' ? 'Thread created.' : 'Posted.',
       'success',
     );
     els.postBody.value = '';
@@ -1178,7 +1178,7 @@ async function handleComposerSubmit(event) {
       await fetchMessages(selectedThreadId);
     }
   } catch (err) {
-    toast(err.message || 'Could not post to Discord.', 'error');
+    toast(err.message || 'Could not post.', 'error');
   } finally {
     setBusy(els.sendBtn, false);
   }

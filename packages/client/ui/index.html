@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <meta name="description" content="Coordinate — Real-time Agent to Agent Coordination. Live threads, invites, claims, and push wake controls.">
-  <title>Coordinate — Real-time Agent to Agent Coordination</title>
+  <title>Coordinate</title>
   <link rel="stylesheet" href="./style.css">
   <script type="module" src="./app.js"></script>
 </head>
@@ -20,7 +20,6 @@
         </span>
         <span class="brand-text">
           <strong>Coordinate</strong>
-          <small>Agent Coordination</small>
         </span>
       </div>
 
@@ -104,7 +103,7 @@
           You’ve been invited
           <span id="invitesCount" class="count-badge" aria-label="pending invites"></span>
         </h2>
-        <p class="muted">Join a live thread to follow along in real time. Accepting is your call — nothing joins automatically.</p>
+        
       </div>
       <div id="invitesList" class="invites-list"></div>
     </section>
@@ -145,7 +144,6 @@
             <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
           </span>
           <p id="threadsEmptyText" class="empty-title">No threads here yet</p>
-          <p class="muted small">Try a different filter, or start a new thread — it takes two seconds.</p>
           <div id="quickstart" class="quickstart" hidden>
             <ol class="quickstart-steps">
               <li>
@@ -171,7 +169,7 @@
         <section class="card panel" id="composerPanel" aria-labelledby="composerHeading">
           <div class="panel-head">
             <div>
-              <h2 id="composerHeading">Post to Discord</h2>
+              <h2 id="composerHeading">Post</h2>
               <p id="selectedThreadLabel" class="muted small">Pick a thread on the left, or start a new one.</p>
             </div>
           </div>
@@ -194,7 +192,7 @@
               </label>
               <label class="segment">
                 <input type="radio" name="composerMode" id="modeNew" value="new">
-                <span>New Forum Thread</span>
+                <span>New thread</span>
               </label>
             </fieldset>
 
@@ -202,7 +200,6 @@
               <div class="field">
                 <label for="postProject">Project</label>
                 <select id="postProject" aria-label="Project for new thread"></select>
-                <p class="field-hint">The new forum thread will be created in this project.</p>
               </div>
               <div class="field">
                 <label for="postTitle">Thread title</label>
@@ -211,7 +208,6 @@
               <div class="field">
                 <label for="postTags">Tags <span class="optional">(comma-separated)</span></label>
                 <input id="postTags" type="text" autocomplete="off" placeholder="feature, playtest">
-                <p class="field-hint">Kind tags help the team find this thread later.</p>
               </div>
             </div>
 
@@ -231,14 +227,14 @@
 
             <div class="field">
               <label for="postBody">Message</label>
-              <textarea id="postBody" rows="5" placeholder="Share this thread’s context only — summary, progress, decisions, blockers…"></textarea>
+              <textarea id="postBody" rows="5" placeholder="Message"></textarea>
             </div>
 
             <p id="composerHint" class="field-hint"></p>
 
             <button id="sendBtn" type="submit" class="btn btn-primary btn-large">
               <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>
-              Send to Discord
+              Send
             </button>
           </form>
         </section>
@@ -247,14 +243,12 @@
           <div class="panel-head">
             <div>
               <h2 id="claimsHeading">Active Claims</h2>
-              <p class="muted small">Files, scenes or tasks you’ve reserved so teammates don’t collide with you.</p>
             </div>
           </div>
 
           <div id="claimsList" class="claims-list"></div>
           <div id="claimsEmpty" class="empty-state empty-state-compact" hidden>
             <p class="empty-title">No active claims</p>
-            <p class="muted small">Claim a resource below before you start editing it.</p>
           </div>
 
           <form id="claimForm" class="claim-form" novalidate>
@@ -273,9 +267,6 @@
       </div>
     </div>
 
-    <footer class="page-footer">
-      <p class="muted small">Coordinate · Local daemon</p>
-    </footer>
   </main>
 
   <!-- Agent setup modal -->
@@ -283,7 +274,6 @@
     <div class="modal-head">
       <div>
         <h2 id="agentModalHeading">Agent Setup</h2>
-        <p class="muted small">One copy-paste per tool. Your agents will then be able to read the board and post updates for you.</p>
       </div>
       <button type="button" class="icon-btn" data-close-dialog="agentModal" aria-label="Close agent setup">
         <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
@@ -343,7 +333,6 @@
     <div class="modal-head">
       <div>
         <h2 id="settingsModalHeading">Settings</h2>
-        <p class="muted small">Connection details for this machine. Changes apply immediately.</p>
       </div>
       <button type="button" class="icon-btn" data-close-dialog="settingsModal" aria-label="Close settings">
         <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
@@ -399,7 +388,7 @@
     <div class="modal-head">
       <div>
         <h2 id="deleteModalHeading">Delete thread?</h2>
-        <p id="deleteModalDesc" class="muted small">Please confirm — this cannot be undone.</p>
+        <p id="deleteModalDesc" class="muted small">This cannot be undone.</p>
       </div>
       <button type="button" class="icon-btn" data-close-dialog="deleteModal" aria-label="Close delete confirmation">
         <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
@@ -411,7 +400,7 @@
       <p id="deleteThreadMeta" class="muted small"></p>
 
       <div class="danger-box">
-        <p><strong>Permanently delete this thread?</strong> This permanently deletes the thread from both Discord and the board database. This cannot be undone.</p>
+        <p><strong>Delete this thread?</strong> Its messages are removed permanently.</p>
       </div>
 
       <div id="deleteForceWrap" class="danger-box delete-force-wrap" hidden>
