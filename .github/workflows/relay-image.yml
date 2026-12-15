@@ -145,7 +145,7 @@ jobs:
           context: .
           file: Dockerfile.rust
           platforms: ${{ matrix.platform }}
-          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=relay-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=relay-${{ matrix.arch }}
           provenance: false
