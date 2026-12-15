@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { get as httpGet } from 'node:http';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -442,14 +442,38 @@ async function installLaunchdService(args: {
   const getuid = (process as { getuid?: () => number }).getuid;
   const uid = getuid ? getuid.call(process) : 0;
 
+  const target = `gui/${uid}/com.t3.bridge-client`;
   try {
-    await runCommand('launchctl', ['bootout', `gui/${uid}/com.t3.bridge-client`], {
-      quiet: true,
-    });
+    await runCommand('launchctl', ['bootout', target], { quiet: true });
   } catch {
     // Not loaded yet — bootstrap below installs it fresh.
   }
-  await runCommand('launchctl', ['bootstrap', `gui/${uid}`, plistPath]);
+  // bootout is asynchronous: bootstrapping while the old job is still going away fails
+  // with "Input/output error". Wait until launchd no longer knows the label.
+  for (let i = 0; i < 20; i++) {
+    const loaded = await runCapture('launchctl', ['print', target], 3_000);
+    if (loaded.status !== 'ok') break;
+    await sleep(250);
+  }
+  let lastError: unknown;
+  let started = false;
+  for (let attempt = 1; attempt <= 4 && !started; attempt++) {
+    try {
+      await runCommand('launchctl', ['bootstrap', `gui/${uid}`, plistPath]);
+      started = true;
+    } catch (error) {
+      lastError = error;
+      await sleep(500 * attempt);
+    }
+  }
+  if (!started) {
+    // Already loaded after all (race with bootout): restart it so it reads the new config.
+    try {
+      await runCommand('launchctl', ['kickstart', '-k', target]);
+    } catch {
+      throw lastError instanceof Error ? lastError : new Error('launchctl bootstrap failed');
+    }
+  }
   console.log('Started com.t3.bridge-client via launchd (bootstrap).');
 }
 
@@ -701,7 +725,20 @@ async function main(): Promise<void> {
   if (projectId) {
     envLines.push(`BOARD_PROJECT_ID=${projectId}`);
   }
-  writeFileSync(envFile, `${envLines.join('\n')}\n`, { encoding: 'utf8', mode: 0o600 });
+  const nextEnv = `${envLines.join('\n')}\n`;
+  if (existsSync(envFile)) {
+    try {
+      if (readFileSync(envFile, 'utf8') !== nextEnv) {
+        const backup = `${envFile}.bak-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+        copyFileSync(envFile, backup);
+        chmodSync(backup, 0o600);
+        console.log(`Backed up the existing config to ${backup}`);
+      }
+    } catch {
+      // Best effort: never block setup on the backup.
+    }
+  }
+  writeFileSync(envFile, nextEnv, { encoding: 'utf8', mode: 0o600 });
   chmodSync(envFile, 0o600);
   console.log(`Wrote ${envFile} (mode 600). The secret is stored there only — never printed.`);
 
