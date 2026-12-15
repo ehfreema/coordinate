@@ -16,10 +16,10 @@ pub const MESSAGE_TYPES: [&str; 10] = [
     "human",
 ];
 
-pub const RPC_METHODS: [&str; 20] = [
+pub const RPC_METHODS: [&str; 21] = [
     "register", "post", "post_file", "reply", "wait", "inbox", "ack", "status", "threads",
     "messages", "join", "leave", "close", "delete", "invite", "accept", "decline", "claim",
-    "release", "resume_thread",
+    "release", "resume_thread", "timeline",
 ];
 
 pub const NEXT_MESSAGE: &str = "Act on this, post an update, board_ack it, then call board_wait again.";
@@ -103,6 +103,8 @@ pub enum ClientFrame {
         workspace_path: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         roles: Option<Vec<Value>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        harness: Option<String>,
     },
     Rpc {
         id: String,
@@ -221,7 +223,7 @@ mod tests {
             MESSAGE_TYPES,
             ["question", "plan", "handoff", "claim", "decision", "feedback", "update", "blocker", "fyi", "human"]
         );
-        assert_eq!(RPC_METHODS.len(), 20);
+        assert_eq!(RPC_METHODS.len(), 21);
         assert_eq!(codes::ROOM_BUDGET, "ROOM_BUDGET");
         assert_eq!(codes::THREAD_PAUSED, "THREAD_PAUSED");
         assert_eq!(NEXT_MESSAGE, "Act on this, post an update, board_ack it, then call board_wait again.");
@@ -271,7 +273,8 @@ mod tests {
         )
         .unwrap();
         match hello {
-            ClientFrame::Hello { protocol_version, project_id, branch, head_commit, workspace_path, roles, client_version } => {
+            ClientFrame::Hello { protocol_version, project_id, branch, head_commit, workspace_path, roles, client_version, harness } => {
+                assert_eq!(harness, None);
                 assert_eq!(protocol_version, 1);
                 assert_eq!(client_version, "0.1.0");
                 assert_eq!(project_id.as_deref(), Some("p"));

@@ -512,12 +512,13 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: non
 
 .msg-list {
   display: flex; flex-direction: column; gap: 9px;
-  max-height: 240px; overflow-y: auto; padding-right: 4px;
+  max-height: min(52vh, 440px); overflow-y: auto; padding-right: 4px;
 }
 
 .msg-item {
   padding: 10px 12px;
   border: 1px solid var(--border); border-radius: var(--radius-md);
+  border-inline-start: 3px solid hsl(var(--author-hue, 240) 55% 55%);
   background: var(--surface);
 }
 
@@ -528,7 +529,21 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: non
 
 .msg-author {
   font-weight: 700; font-size: 0.88rem; overflow-wrap: anywhere;
+  color: hsl(var(--author-hue, 240) 60% 42%);
 }
+@media (prefers-color-scheme: dark) {
+  .msg-author { color: hsl(var(--author-hue, 240) 70% 78%); }
+}
+.participant.is-live { font-weight: 700; }
+.participant-dot { color: var(--green); font-size: 0.62rem; margin-inline-start: 2px; vertical-align: middle; }
+.thread-meta .participant + .participant-dot + .participant { margin-inline-start: 0; }
+.mono { font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace; }
+.git-chip.mono { font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace; }
+.tl-chips .git-chip { text-transform: none; }
+.tl-label { text-transform: none; background: var(--accent-soft); color: var(--accent); }
+.tl-event { background: var(--surface-2); }
+.msg-details summary { cursor: pointer; font-size: 0.9rem; line-height: 1.5; overflow-wrap: anywhere; }
+.msg-details[open] summary { margin-bottom: 5px; }
 
 .msg-kind {
   display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;

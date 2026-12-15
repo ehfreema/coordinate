@@ -1,6 +1,16 @@
 /* Coordinate — plain vanilla JS, no dependencies.
    All server/user strings are rendered with textContent only. */
 
+import {
+  authorHue,
+  bodyPreview,
+  eventLabel,
+  gitChipsForMessage,
+  isLongBody,
+  participantName,
+  participantsForThread,
+} from './timeline.js';
+
 const DEFAULT_SERVER_URL = '';
 const POLL_MS = 3000;
 const POLL_MS_SSE = 15000;
@@ -110,6 +120,8 @@ let sseConnected = false;
 let eventSource = null;
 let pollTimer = null;
 let messagesThreadId = null;
+let lastTimelineSig = '';
+let lastTimelineFetchAt = 0;
 
 /* ---------- Small helpers ---------- */
 
@@ -616,17 +628,13 @@ function myIdentityIds() {
 
 function isJoined(thread) {
   const mine = myIdentityIds();
-  if (!mine.length || !thread || !Array.isArray(thread.members)) return false;
-  return thread.members.some(
-    (m) => m && (mine.includes(m.sessionId) || mine.includes(m.instanceId)),
+  if (!mine.length || !thread) return false;
+  return participantsForThread(thread).some(
+    (p) =>
+      p &&
+      p.live !== false &&
+      (mine.includes(p.sessionId) || mine.includes(p.instanceId)),
   );
-}
-
-function memberNames(thread) {
-  if (!thread || !Array.isArray(thread.members)) return [];
-  return thread.members
-    .map((m) => (m && (m.displayName || m.instanceId || m.sessionId)) || '')
-    .filter(Boolean);
 }
 
 function selectedThread() {
@@ -647,46 +655,97 @@ function refLabel(ref) {
   return String(ref);
 }
 
-function renderThreadMessages(messages) {
+const expandedBodies = new Set();
+
+function renderTimeline(data) {
   if (!els.threadMessagesList) return;
-  const list = Array.isArray(messages) ? messages : [];
+  const payload = data && typeof data === 'object' ? data : {};
+  const events = Array.isArray(payload.events)
+    ? payload.events
+    : (Array.isArray(payload.messages) ? payload.messages : []).map((m) => ({
+        kind: 'message',
+        createdAt: m && m.createdAt,
+        actor: m && m.from,
+        message: m,
+      }));
   els.threadMessagesList.replaceChildren();
 
-  if (els.threadMessagesEmpty) els.threadMessagesEmpty.hidden = list.length > 0;
-  if (!list.length) return;
+  if (els.threadMessagesEmpty) els.threadMessagesEmpty.hidden = events.length > 0;
+  if (!events.length) return;
 
-  for (const msg of list) {
-    if (!msg || typeof msg !== 'object') continue;
-    const from = msg.from && typeof msg.from === 'object' ? msg.from : {};
-    const authorName = from.name || 'Unknown';
-    const kindRaw = from.kind ? String(from.kind).toLowerCase().trim() : '';
+  for (const ev of events) {
+    if (!ev || typeof ev !== 'object') continue;
+    const msg = ev.message && typeof ev.message === 'object' ? ev.message : null;
+    const actor =
+      ev.actor && typeof ev.actor === 'object' ? ev.actor : (msg && msg.from) || {};
+    const authorName = actor.name || 'Unknown';
+    const kindRaw = actor.kind ? String(actor.kind).toLowerCase().trim() : '';
     const kindLabel = kindRaw === 'human' ? 'human' : kindRaw ? 'agent' : '';
+    const isMessage = ev.kind === 'message' && Boolean(msg);
 
-    const item = el('div', 'msg-item');
+    const item = el('div', isMessage ? 'msg-item' : 'msg-item tl-event');
+    item.style.setProperty('--author-hue', String(authorHue(actor)));
 
     const head = el('div', 'msg-head');
     head.appendChild(el('span', 'msg-author', String(authorName)));
-    if (kindLabel) {
-      head.appendChild(el('span', `msg-kind msg-kind-${kindLabel}`, kindLabel));
+    if (isMessage) {
+      if (kindLabel) {
+        head.appendChild(el('span', `msg-kind msg-kind-${kindLabel}`, kindLabel));
+      }
+      if (actor.harness) {
+        head.appendChild(el('span', 'badge badge-tag msg-harness', String(actor.harness)));
+      }
+      if (msg.type) {
+        head.appendChild(el('span', 'badge badge-tag msg-type', String(msg.type)));
+      }
+    } else {
+      const label = eventLabel(ev.kind);
+      if (label) head.appendChild(el('span', 'badge badge-tag tl-label', label));
+      if (ev.resource) {
+        head.appendChild(el('span', 'badge badge-tag tl-resource mono', String(ev.resource)));
+      }
     }
-    if (msg.type) {
-      head.appendChild(el('span', 'badge badge-tag msg-type', String(msg.type)));
-    }
-    const timeText = formatRelative(msg.createdAt);
+    const timeText = formatRelative(ev.createdAt || (msg && msg.createdAt));
     if (timeText) head.appendChild(el('span', 'msg-time', timeText));
     item.appendChild(head);
 
-    item.appendChild(
-      el('div', 'msg-body', msg.body !== undefined && msg.body !== null ? String(msg.body) : ''),
-    );
-
-    if (Array.isArray(msg.refs) && msg.refs.length) {
-      const refsWrap = el('div', 'msg-refs');
-      for (const ref of msg.refs) {
-        const label = refLabel(ref);
-        if (label) refsWrap.appendChild(el('span', 'badge badge-tag msg-ref', label));
+    if (isMessage) {
+      const bodyText = msg.body !== undefined && msg.body !== null ? String(msg.body) : '';
+      if (isLongBody(bodyText)) {
+        const details = el('details', 'msg-details');
+        details.open = expandedBodies.has(msg.id);
+        details.appendChild(el('summary', 'msg-summary', bodyPreview(bodyText)));
+        details.appendChild(el('div', 'msg-body', bodyText));
+        details.addEventListener('toggle', () => {
+          if (msg.id && details.open) expandedBodies.add(msg.id);
+          if (msg.id && !details.open) expandedBodies.delete(msg.id);
+        });
+        item.appendChild(details);
+      } else if (bodyText) {
+        item.appendChild(el('div', 'msg-body', bodyText));
       }
-      if (refsWrap.children.length) item.appendChild(refsWrap);
+
+      const chips = gitChipsForMessage(msg);
+      if (chips.length) {
+        const chipsWrap = el('div', 'msg-refs tl-chips');
+        for (const chip of chips) {
+          chipsWrap.appendChild(
+            el('span', `badge badge-tag git-chip${chip.mono ? ' mono' : ''}`, chip.label),
+          );
+        }
+        item.appendChild(chipsWrap);
+      }
+      const chipLabels = new Set(chips.map((c) => c.label.toLowerCase()));
+      if (Array.isArray(msg.refs) && msg.refs.length) {
+        const refsWrap = el('div', 'msg-refs');
+        for (const ref of msg.refs) {
+          const label = refLabel(ref);
+          if (label && !chipLabels.has(label.toLowerCase())) {
+            refsWrap.appendChild(el('span', 'badge badge-tag msg-ref', label));
+          }
+        }
+        if (refsWrap.children.length) item.appendChild(refsWrap);
+      }
     }
 
     els.threadMessagesList.appendChild(item);
@@ -700,30 +759,51 @@ function updateThreadMessagesVisibility() {
   if (els.threadMessagesWrap) els.threadMessagesWrap.hidden = !show;
   if (!show) {
     messagesThreadId = null;
+    lastTimelineSig = '';
     if (els.threadMessagesList) els.threadMessagesList.replaceChildren();
     if (els.threadMessagesEmpty) els.threadMessagesEmpty.hidden = true;
   }
   return show;
 }
 
-async function fetchMessages(threadId) {
+async function fetchTimeline(threadId, options) {
+  if (
+    threadId &&
+    !(options && options.force) &&
+    threadId === messagesThreadId &&
+    Date.now() - lastTimelineFetchAt < 10000
+  ) {
+    return null;
+  }
+  lastTimelineFetchAt = Date.now();
   if (!threadId) {
     updateThreadMessagesVisibility();
     return null;
   }
   try {
     const data = await api(
-      `/api/messages?threadId=${encodeURIComponent(threadId)}&limit=25`,
+      `/api/timeline?threadId=${encodeURIComponent(threadId)}&limit=100`,
     );
     if (threadId === selectedThreadId && composerMode === 'existing') {
+      const sig = JSON.stringify(
+        data && Array.isArray(data.events)
+          ? data.events.map((e) => `${e && e.id}:${e && e.kind}`)
+          : [],
+      );
+      if (sig === lastTimelineSig && messagesThreadId === threadId) return data;
+      lastTimelineSig = sig;
       messagesThreadId = threadId;
       if (els.threadMessagesWrap) els.threadMessagesWrap.hidden = false;
-      renderThreadMessages(data && Array.isArray(data.messages) ? data.messages : []);
+      renderTimeline(data);
     }
     return data;
   } catch {
     return null;
   }
+}
+
+function fetchMessages(threadId) {
+  return fetchTimeline(threadId, { force: true });
 }
 
 function updateComposerLabel() {
@@ -733,9 +813,7 @@ function updateComposerLabel() {
     els.composerHint.textContent = '';
   } else if (thread) {
     els.selectedThreadLabel.textContent = `Posting to: ${thread.title || 'Untitled thread'}`;
-    els.composerHint.textContent = isJoined(thread)
-      ? 'You’re joined to this thread — updates will flow back to you in real time.'
-      : 'You haven’t joined this thread yet — you can still post, and joining keeps you in the loop.';
+    els.composerHint.textContent = '';
   } else {
     els.selectedThreadLabel.textContent = 'Pick a thread on the left, or start a new one.';
     els.composerHint.textContent = '';
@@ -938,28 +1016,31 @@ function renderThreads(threads) {
       if (tags.children.length) card.appendChild(tags);
     }
 
-    const members = Array.isArray(thread.members) ? thread.members : [];
-    const names = memberNames(thread);
-    let memberText = members.length
-      ? `${members.length} member${members.length === 1 ? '' : 's'}${names.length ? ` · ${names.join(', ')}` : ''}`
-      : 'No members yet — join to follow along';
-    if (typeof thread.agentMessagesLastHour === 'number') {
-      memberText += ` · ${thread.agentMessagesLastHour} msgs/h · ${wakeCountFor(thread.threadId)} wakes/h`;
+    const participants = participantsForThread(thread);
+    const statsText =
+      typeof thread.agentMessagesLastHour === 'number'
+        ? ` · ${thread.agentMessagesLastHour} msgs/h · ${wakeCountFor(thread.threadId)} wakes/h`
+        : '';
+    if (participants.length) {
+      const meta = el('p', 'thread-meta');
+      participants.forEach((participant, i) => {
+        if (i) meta.appendChild(document.createTextNode(', '));
+        const name = participantName(participant);
+        if (!name) return;
+        meta.appendChild(el('span', participant.live ? 'participant is-live' : 'participant', name));
+        if (participant.live) meta.appendChild(el('span', 'participant-dot', '●'));
+      });
+      if (statsText) meta.appendChild(el('span', 'thread-stats', statsText));
+      card.appendChild(meta);
+    } else if (statsText) {
+      card.appendChild(el('p', 'thread-meta', statsText.replace(/^ · /, '')));
     }
-    card.appendChild(el('p', 'thread-meta', memberText));
 
     if (thread.lastActivity) {
       card.appendChild(el('p', 'thread-activity', `Active ${formatRelative(thread.lastActivity)}`));
     }
 
     const actions = el('div', 'thread-actions');
-    actions.appendChild(
-      el(
-        'span',
-        'muted small',
-        joined ? 'You’re in — new posts surface here.' : 'Not joined yet',
-      ),
-    );
     const actionGroup = el('div', 'thread-action-group');
     const joinBtn = el(
       'button',
@@ -1393,8 +1474,8 @@ function render() {
   renderInvites(status && status.pendingInvites ? status.pendingInvites : []);
   renderThreads(state.threads || []);
   updateComposerLabel();
-  if (updateThreadMessagesVisibility() && messagesThreadId !== selectedThreadId) {
-    fetchMessages(selectedThreadId);
+  if (updateThreadMessagesVisibility()) {
+    fetchTimeline(selectedThreadId);
   }
   renderClaims(status && status.claims ? status.claims : []);
 }
@@ -1487,6 +1568,9 @@ function connectEvents() {
   eventSource.addEventListener('notice', (event) => {
     const payload = parseEventData(event);
     fetchState();
+    if (payload && typeof payload === 'object' && payload.threadId === selectedThreadId) {
+      fetchTimeline(selectedThreadId, { force: true });
+    }
     if (payload && typeof payload === 'object' && payload.message) {
       toast(String(payload.message));
     }

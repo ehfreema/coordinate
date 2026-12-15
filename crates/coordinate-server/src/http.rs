@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query, State};
 use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -14,6 +14,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use rand::rngs::OsRng;
 use rand::RngCore;
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::auth::{generate_peer_secret, generate_prefixed_token, hash_secret, AuthRateLimiter};
@@ -121,6 +122,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             .route("/api/workspaces/join", post(join_workspace))
             .route("/api/workspaces/{workspace_id}/peers", get(list_own_peers).post(mint_peer))
             .route("/api/workspaces/{workspace_id}/audit", get(workspace_audit))
+            .route("/api/workspaces/{workspace_id}/threads", get(workspace_threads))
+            .route(
+                "/api/workspaces/{workspace_id}/threads/{thread_id}/timeline",
+                get(workspace_thread_timeline),
+            )
             .route("/api/workspaces/{workspace_id}/usage", get(workspace_usage))
             .route(
                 "/api/workspaces/{workspace_id}/threads/{thread_id}/resume",
@@ -560,6 +566,60 @@ async fn workspace_audit(
         Err(e) => return internal_error("list_audit_for_workspace", e),
     };
     no_store_json(StatusCode::OK, json!({ "workspaceId": workspace.workspace_id, "events": events }))
+}
+
+#[derive(Deserialize, Default)]
+struct TimelineQuery {
+    limit: Option<i64>,
+    before: Option<i64>,
+}
+
+/// `GET /api/workspaces/{id}/threads`: recent threads for the relay repo page.
+/// Authorised exactly like `workspace_audit`.
+async fn workspace_threads(
+    State(state): State<Arc<AppState>>,
+    Path(workspace_id): Path<String>,
+    Query(query): Query<TimelineQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(session) = oauth::current_oauth_session(&headers, &state) else {
+        return json_error(StatusCode::UNAUTHORIZED, "Sign in first");
+    };
+    let workspace = match authorize_workspace_access(&state, &session, &workspace_id).await {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    match state.board.recent_threads_for_workspace(&workspace.workspace_id, query.limit.unwrap_or(20)) {
+        Ok(v) => no_store_json(StatusCode::OK, v),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
+/// `GET /api/workspaces/{id}/threads/{thread_id}/timeline`: read-only thread
+/// timeline for the relay repo page. Authorised exactly like `workspace_audit`.
+async fn workspace_thread_timeline(
+    State(state): State<Arc<AppState>>,
+    Path((workspace_id, thread_id)): Path<(String, String)>,
+    Query(query): Query<TimelineQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(session) = oauth::current_oauth_session(&headers, &state) else {
+        return json_error(StatusCode::UNAUTHORIZED, "Sign in first");
+    };
+    let workspace = match authorize_workspace_access(&state, &session, &workspace_id).await {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    match state.board.timeline_for_workspace(
+        &workspace.workspace_id,
+        &thread_id,
+        query.limit.unwrap_or(100),
+        query.before,
+    ) {
+        Ok(v) => no_store_json(StatusCode::OK, v),
+        Err(e) if e.starts_with("unknown thread") => json_error(StatusCode::NOT_FOUND, &e),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
 }
 
 /// `GET /api/workspaces/{id}/usage`: rolling agent-message usage vs the room

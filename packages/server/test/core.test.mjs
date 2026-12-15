@@ -1107,6 +1107,28 @@ describe('BoardService threads listing', () => {
 
       assert.throws(() => h.board.threads(connA, { status: 'bogus' }), /invalid status/);
     }));
+
+  test('participants survive members leaving and sessions ending', () =>
+    withHarness({}, async (h) => {
+      const connA = addSession(h, { displayName: 'Alice' });
+      const connB = addSession(h, { instanceId: 'inst_b', sessionId: 'ses_b', owner: 'owner-2', displayName: 'Bob' });
+      const t1 = await h.board.post(connA, { type: 'update', title: 'T', body: 'one' });
+      h.board.join(connB, { threadId: t1.threadId });
+      await h.board.post(connB, { threadId: t1.threadId, type: 'update', body: 'from b' });
+
+      h.board.leave(connB, { threadId: t1.threadId });
+      h.store.prepare("UPDATE sessions SET state = 'disconnected' WHERE session_id = 'ses_a'").run();
+
+      const entry = h.board.threads(connA, { status: 'all' }).threads.find((t) => t.threadId === t1.threadId);
+      assert.deepEqual(entry.members, []);
+      assert.deepEqual(
+        entry.participants.map((p) => [p.displayName, p.live]),
+        [
+          ['Alice', false],
+          ['Bob', false],
+        ],
+      );
+    }));
 });
 
 // ------------------------------------------------- per-call projectId routing

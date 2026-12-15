@@ -24,6 +24,7 @@ export const RPC_METHODS = [
   'claim',
   'release',
   'resume_thread',
+  'timeline',
 ] as const;
 export type RpcMethod = (typeof RPC_METHODS)[number];
 
@@ -35,6 +36,7 @@ export interface RegisterParams {
   task?: string;
   files?: string[];
   roles?: string[];
+  harness?: string;
 }
 
 export interface PostParams {
@@ -79,6 +81,13 @@ export interface MessagesParams {
   limit?: number;
 }
 
+export interface TimelineParams {
+  threadId: string;
+  limit?: number;
+  /** Exclusive event-id cursor: return events older than this id. */
+  before?: number;
+}
+
 export interface CloseThreadParams {
   threadId: string;
   archive?: boolean;
@@ -119,6 +128,7 @@ export interface ClientHello {
   headCommit?: string;
   workspacePath?: string;
   roles?: string[];
+  harness?: string;
 }
 
 export interface ServerWelcome {

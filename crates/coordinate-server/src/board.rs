@@ -86,6 +86,8 @@ pub struct PeerConn {
     pub branch: RwLock<Option<String>>,
     pub head_commit: RwLock<Option<String>>,
     pub roles: RwLock<Vec<String>>,
+    /// Agent harness (e.g. "claude-code") when the client reported one.
+    pub harness: RwLock<Option<String>>,
     pub tx: mpsc::UnboundedSender<ServerFrame>,
     /// Signalled to make the socket task close this connection (access revoked).
     pub kill: Notify,
@@ -118,6 +120,7 @@ impl PeerConn {
             branch: RwLock::new(branch),
             head_commit: RwLock::new(head_commit),
             roles: RwLock::new(roles),
+            harness: RwLock::new(None),
             tx,
             kill: Notify::new(),
         }
@@ -134,6 +137,9 @@ impl PeerConn {
     }
     pub fn roles(&self) -> Vec<String> {
         read(&self.roles)
+    }
+    pub fn harness(&self) -> Option<String> {
+        read(&self.harness)
     }
 
     /// Best-effort push; a closed receiver is ignored (the delivery row stays queued).
@@ -334,6 +340,7 @@ struct NewMessage<'a> {
     reply_needed: bool,
     reply_to: Option<&'a str>,
     attachments: Value,
+    session_id: Option<&'a str>,
 }
 
 // ----------------------------------------------------------------- helpers
@@ -470,13 +477,235 @@ fn touch_session(db: &Connection, session_id: &str) -> Res<()> {
     Ok(())
 }
 
+/// `(instance_id, display_name)` for a session, when it is known.
+fn actor_for_session(db: &Connection, session_id: &str) -> Option<(String, String)> {
+    db.query_row(
+        "SELECT s.instance_id, COALESCE(p.display_name, s.instance_id) FROM sessions s
+         LEFT JOIN peers p ON p.instance_id = s.instance_id WHERE s.session_id = ?1",
+        [session_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .ok()
+}
+
+fn harness_for_instance(db: &Connection, instance_id: &str) -> Option<String> {
+    db.query_row(
+        "SELECT harness FROM sessions WHERE instance_id = ?1 AND harness IS NOT NULL AND harness != ''
+         ORDER BY created_at DESC LIMIT 1",
+        [instance_id],
+        |r| r.get::<_, String>(0),
+    )
+    .ok()
+}
+
+/// Appends one timeline event. Events are the durable story of a thread:
+/// messages, joins/leaves, claims/releases, pauses/resumes and budget notices.
+#[allow(clippy::too_many_arguments)]
+fn record_thread_event(
+    db: &Connection,
+    thread_id: &str,
+    kind: &str,
+    actor_kind: &str,
+    actor_id: &str,
+    actor_name: &str,
+    session_id: Option<&str>,
+    resource: Option<&str>,
+    message_id: Option<&str>,
+    detail: Value,
+    created_at: i64,
+) -> Res<()> {
+    let workspace_id: String = db
+        .query_row("SELECT workspace_id FROM threads WHERE thread_id = ?1", [thread_id], |r| r.get(0))
+        .optional()?
+        .unwrap_or_else(|| "default".to_string());
+    db.execute(
+        "INSERT INTO thread_events (thread_id, workspace_id, kind, actor_kind, actor_id, actor_name, session_id, resource, message_id, detail, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            thread_id,
+            workspace_id,
+            kind,
+            actor_kind,
+            actor_id,
+            actor_name,
+            session_id,
+            resource,
+            message_id,
+            detail.to_string(),
+            created_at
+        ],
+    )?;
+    Ok(())
+}
+
 fn ensure_member(db: &Connection, thread_id: &str, session_id: &str) -> Res<()> {
+    let existing: Option<Option<i64>> = db
+        .query_row(
+            "SELECT left_at FROM thread_members WHERE thread_id = ?1 AND session_id = ?2",
+            params![thread_id, session_id],
+            |r| r.get::<_, Option<i64>>(0),
+        )
+        .optional()?;
+    let is_join = matches!(existing, None | Some(Some(_)));
+    let now = now_ms();
     db.execute(
         "INSERT INTO thread_members (thread_id, session_id, joined_at, left_at) VALUES (?1, ?2, ?3, NULL)
          ON CONFLICT(thread_id, session_id) DO UPDATE SET left_at = NULL, joined_at = excluded.joined_at",
-        params![thread_id, session_id, now_ms()],
+        params![thread_id, session_id, now],
     )?;
+    if is_join {
+        if let Some((instance_id, name)) = actor_for_session(db, session_id) {
+            let _ = record_thread_event(
+                db,
+                thread_id,
+                "join",
+                "agent",
+                &instance_id,
+                &name,
+                Some(session_id),
+                None,
+                None,
+                json!({}),
+                now,
+            );
+        }
+    }
     Ok(())
+}
+
+/// Everyone who ever joined or posted in a thread, live members flagged.
+/// Sessions end (disconnect/stop) without erasing membership history, so
+/// participants are derived from all memberships plus all message authors —
+/// never from active sessions alone.
+fn thread_participants(db: &Connection, thread_id: &str, workspace_id: &str) -> Res<Vec<Value>> {
+    #[derive(Clone)]
+    struct Participant {
+        session_id: Option<String>,
+        instance_id: Option<String>,
+        display_name: String,
+        kind: String,
+        branch: Option<String>,
+        harness: Option<String>,
+        live: bool,
+        first_seen: i64,
+    }
+    let mut out: Vec<Participant> = Vec::new();
+    let mut by_key: HashMap<String, usize> = HashMap::new();
+
+    let member_rows: Vec<(String, String, Option<String>, Option<String>, Option<String>, i64, Option<i64>, String)> = {
+        let mut stmt = db.prepare(
+            "SELECT tm.session_id, s.instance_id, p.display_name, s.branch, s.harness, tm.joined_at, tm.left_at, s.state
+             FROM thread_members tm
+             JOIN sessions s ON s.session_id = tm.session_id
+             LEFT JOIN peers p ON p.instance_id = s.instance_id
+             WHERE tm.thread_id = ?1 AND s.workspace_id = ?2
+             ORDER BY tm.joined_at ASC",
+        )?;
+        let collected = stmt
+            .query_map(params![thread_id, workspace_id], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4).unwrap_or(None),
+                    r.get::<_, i64>(5)?,
+                    r.get(6)?,
+                    r.get::<_, String>(7)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        collected
+    };
+    for (session_id, instance_id, display, branch, harness, joined_at, left_at, state) in member_rows {
+        let live = left_at.is_none() && state == "active";
+        let key = format!("agent:{instance_id}");
+        if let Some(&idx) = by_key.get(&key) {
+            // Prefer the live session's details; keep the earliest first_seen.
+            if live {
+                let p = &mut out[idx];
+                p.session_id = Some(session_id);
+                p.branch = branch;
+                p.harness = harness.or_else(|| p.harness.clone());
+                p.live = true;
+            }
+            continue;
+        }
+        by_key.insert(key, out.len());
+        out.push(Participant {
+                        session_id: Some(session_id),
+            instance_id: Some(instance_id.clone()),
+            display_name: display.unwrap_or(instance_id),
+            kind: "agent".to_string(),
+            branch,
+            harness,
+            live,
+            first_seen: joined_at,
+        });
+    }
+
+    let author_rows: Vec<(String, String, String, i64)> = {
+        let mut stmt = db.prepare(
+            "SELECT author_kind, author_id, author_name, MIN(created_at) FROM messages
+             WHERE thread_id = ?1 GROUP BY author_kind, author_id ORDER BY MIN(created_at) ASC",
+        )?;
+        let collected = stmt
+            .query_map([thread_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        collected
+    };
+    for (kind, author_id, author_name, first_at) in author_rows {
+        if kind == "agent" {
+            let key = format!("agent:{author_id}");
+            if let Some(&idx) = by_key.get(&key) {
+                out[idx].first_seen = out[idx].first_seen.min(first_at);
+                continue;
+            }
+            by_key.insert(key.clone(), out.len());
+            out.push(Participant {
+                    session_id: None,
+                instance_id: Some(author_id.clone()),
+                display_name: if author_name.is_empty() { author_id.clone() } else { author_name },
+                kind: "agent".to_string(),
+                branch: None,
+                harness: harness_for_instance(db, &author_id),
+                live: false,
+                first_seen: first_at,
+            });
+        } else {
+            let key = format!("human:{author_id}");
+            if by_key.contains_key(&key) {
+                continue;
+            }
+            by_key.insert(key.clone(), out.len());
+            out.push(Participant {
+                    session_id: None,
+                instance_id: None,
+                display_name: if author_name.is_empty() { author_id } else { author_name },
+                kind: "human".to_string(),
+                branch: None,
+                harness: None,
+                live: false,
+                first_seen: first_at,
+            });
+        }
+    }
+
+    out.sort_by(|a, b| a.first_seen.cmp(&b.first_seen).then_with(|| a.display_name.cmp(&b.display_name)));
+    Ok(out
+        .into_iter()
+        .map(|p| {
+            json!({
+                "sessionId": p.session_id,
+                "instanceId": p.instance_id,
+                "displayName": p.display_name,
+                "kind": p.kind,
+                "branch": p.branch,
+                "harness": p.harness,
+                "live": p.live,
+            })
+        })
+        .collect())
 }
 
 fn sync_thread_status(db: &Connection, thread_id: &str, status: &str) -> Res<()> {
@@ -521,6 +750,7 @@ fn close_orphaned_threads(db: &Connection, thread_ids: &[String]) -> Res<()> {
 }
 
 fn insert_message(db: &Connection, m: &NewMessage<'_>) -> Res<bool> {
+    let now = now_ms();
     let n = db.execute(
         r#"INSERT OR IGNORE INTO messages
              (discord_message_id, thread_id, author_kind, author_id, author_name, type, "to", body, refs, attachments,
@@ -540,25 +770,43 @@ fn insert_message(db: &Connection, m: &NewMessage<'_>) -> Res<bool> {
             m.reply_needed as i64,
             m.reply_to,
             ENVELOPE_VERSION,
-            now_ms(),
+            now,
         ],
     )?;
+    if n > 0 {
+        let _ = record_thread_event(
+            db,
+            m.thread_id,
+            "message",
+            m.author_kind,
+            m.author_id,
+            m.author_name,
+            m.session_id,
+            None,
+            Some(m.id),
+            json!({}),
+            now,
+        );
+    }
     Ok(n > 0)
 }
 
 fn upsert_session(db: &Connection, conn: &PeerConn, reset_stop: bool) -> Res<()> {
     let now = now_ms();
     let sql = if reset_stop {
-        "INSERT INTO sessions (session_id, instance_id, project_id, branch, head_commit, roles, state, stop_reason, last_seen, last_activity_at, created_at, workspace_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', NULL, ?7, ?8, ?9, ?10)
+        "INSERT INTO sessions (session_id, instance_id, project_id, branch, head_commit, roles, harness, state, stop_reason, last_seen, last_activity_at, created_at, workspace_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?11, 'active', NULL, ?7, ?8, ?9, ?10)
          ON CONFLICT(session_id) DO UPDATE SET
            instance_id = excluded.instance_id, project_id = excluded.project_id, branch = excluded.branch,
-           head_commit = excluded.head_commit, roles = excluded.roles, state = 'active', stop_reason = NULL,
+           head_commit = excluded.head_commit, roles = excluded.roles,
+           harness = COALESCE(excluded.harness, sessions.harness),
+           state = 'active', stop_reason = NULL,
            last_seen = excluded.last_seen, last_activity_at = excluded.last_activity_at"
     } else {
-        "INSERT INTO sessions (session_id, instance_id, project_id, branch, head_commit, roles, state, last_seen, last_activity_at, created_at, workspace_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7, ?8, ?9, ?10)
-         ON CONFLICT(session_id) DO UPDATE SET last_seen = excluded.last_seen"
+        "INSERT INTO sessions (session_id, instance_id, project_id, branch, head_commit, roles, harness, state, last_seen, last_activity_at, created_at, workspace_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?11, 'active', ?7, ?8, ?9, ?10)
+         ON CONFLICT(session_id) DO UPDATE SET last_seen = excluded.last_seen,
+           harness = COALESCE(excluded.harness, sessions.harness)"
     };
     db.execute(
         sql,
@@ -573,6 +821,7 @@ fn upsert_session(db: &Connection, conn: &PeerConn, reset_stop: bool) -> Res<()>
             now,
             now,
             workspace_id_for(conn),
+            conn.harness(),
         ],
     )?;
     Ok(())
@@ -666,6 +915,7 @@ fn acquire_claim(
     instance_id: &str,
     resource: &str,
     ttl_minutes: Option<f64>,
+    thread_id: Option<&str>,
 ) -> Res<Value> {
     let resource = resource.trim();
     if resource.is_empty() {
@@ -691,6 +941,7 @@ fn acquire_claim(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
+    let is_new_holder = existing.as_ref().map(|(holder, ..)| holder != session_id).unwrap_or(true);
     if let Some((holder_session, held_until, holder_instance, holder_name)) = existing {
         if holder_session != session_id {
             tx.commit()?;
@@ -712,6 +963,28 @@ fn acquire_claim(
         params![workspace_id, resource, project_id, session_id, expires_at],
     )?;
     audit(&tx, instance_id, "claim:acquired", Some(resource));
+    if is_new_holder {
+        if let Some(tid) = thread_id.filter(|t| !t.is_empty()) {
+            if get_thread(&tx, tid, workspace_id)?.is_some() {
+                let actor_name = actor_for_session(&tx, session_id)
+                    .map(|(_, n)| n)
+                    .unwrap_or_else(|| instance_id.to_string());
+                let _ = record_thread_event(
+                    &tx,
+                    tid,
+                    "claim",
+                    "agent",
+                    instance_id,
+                    &actor_name,
+                    Some(session_id),
+                    Some(resource),
+                    None,
+                    json!({"expiresAt": expires_at, "projectId": project_id}),
+                    now,
+                );
+            }
+        }
+    }
     tx.commit()?;
     Ok(json!({"status": "claimed", "resource": resource, "expiresAt": expires_at}))
 }
@@ -1010,6 +1283,22 @@ impl BoardService {
                 "message": "Room budget exhausted. Stop posting and wait for a human.",
             });
             audit(db, &conn.instance_id, "room_budget:rejected", Some(&ws));
+            if let Some(t) = thread {
+                let name = username_for(db, &conn.instance_id).unwrap_or_else(|_| conn.instance_id.clone());
+                let _ = record_thread_event(
+                    db,
+                    &t.thread_id,
+                    "budget",
+                    "agent",
+                    &conn.instance_id,
+                    &name,
+                    Some(&conn.session_id),
+                    None,
+                    None,
+                    json!({"code": codes::ROOM_BUDGET}),
+                    now_ms(),
+                );
+            }
             self.notify_workspace(&ws, payload);
             return fail_coded(
                 codes::ROOM_BUDGET,
@@ -1056,6 +1345,21 @@ impl BoardService {
                 .ok_or_else(|| BoardError::new(format!("unknown thread {thread_id}")))?;
             let resumed = self.resume_paused_thread_db(&db, &thread)?;
             audit(&db, "human", "thread_paused:resumed", Some(thread_id));
+            if resumed {
+                let _ = record_thread_event(
+                    &db,
+                    thread_id,
+                    "resume",
+                    "human",
+                    "human",
+                    "Human",
+                    None,
+                    None,
+                    None,
+                    json!({}),
+                    now_ms(),
+                );
+            }
             let payload = json!({
                 "code": "THREAD_RESUMED",
                 "kind": "THREAD_RESUMED",
@@ -1066,6 +1370,199 @@ impl BoardService {
             Ok(json!({"ok": true, "threadId": thread_id, "paused": false, "resumed": resumed}))
         };
         run().map_err(|e| e.to_string())
+    }
+
+    /// One thread's timeline for the relay repo page (one workspace).
+    pub fn timeline_for_workspace(
+        &self,
+        workspace_id: &str,
+        thread_id: &str,
+        limit: i64,
+        before: Option<i64>,
+    ) -> Result<Value, String> {
+        let db = self.store.lock();
+        let run = || -> Res<Value> {
+            let thread = get_thread(&db, thread_id, workspace_id)?
+                .ok_or_else(|| BoardError::new(format!("unknown thread {thread_id}")))?;
+            self.timeline_value(&db, &thread, workspace_id, limit, before, "")
+        };
+        run().map_err(|e| e.to_string())
+    }
+
+    /// Recent threads of one workspace for the relay repo page.
+    pub fn recent_threads_for_workspace(&self, workspace_id: &str, limit: i64) -> Result<Value, String> {
+        let db = self.store.lock();
+        let run = || -> Res<Value> {
+            let limit = limit.clamp(1, 50);
+            let rows: Vec<(String, String, String, String, i64, Option<i64>, i64)> = {
+                let mut stmt = db.prepare(
+                    "SELECT thread_id, title, project_id, status, last_activity, paused_at, created_at FROM threads
+                     WHERE workspace_id = ?1 ORDER BY last_activity DESC LIMIT ?2",
+                )?;
+                let collected = stmt
+                    .query_map(params![workspace_id, limit], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                collected
+            };
+            let mut threads = Vec::new();
+            for (thread_id, title, project_id, status, last_activity, paused_at, created_at) in rows {
+                threads.push(json!({
+                    "threadId": thread_id,
+                    "title": title,
+                    "projectId": project_id,
+                    "status": status,
+                    "lastActivity": last_activity,
+                    "createdAt": created_at,
+                    "paused": paused_at.is_some(),
+                    "pausedAt": paused_at,
+                    "participants": thread_participants(&db, &thread_id, workspace_id)?,
+                }));
+            }
+            Ok(json!({"workspaceId": workspace_id, "threads": threads}))
+        };
+        run().map_err(|e| e.to_string())
+    }
+
+    /// Chronological timeline value shared by the `timeline` RPC and the
+    /// relay HTTP endpoint. `before` is an exclusive event-id cursor.
+    fn timeline_value(
+        &self,
+        db: &Connection,
+        thread: &ThreadRow,
+        workspace_id: &str,
+        limit: i64,
+        before: Option<i64>,
+        viewer_session_id: &str,
+    ) -> Res<Value> {
+        let limit = limit.clamp(1, 500);
+        struct EventRow {
+            id: i64,
+            kind: String,
+            actor_kind: String,
+            actor_id: String,
+            actor_name: String,
+            resource: Option<String>,
+            detail: String,
+            created_at: i64,
+            message: Option<MessageRow>,
+        }
+        let mut rows: Vec<EventRow> = {
+            let sql = format!(
+                "SELECT e.id, e.kind, e.actor_kind, e.actor_id, e.actor_name, e.resource, e.detail, e.created_at,
+                        m.discord_message_id, m.thread_id, m.author_kind, m.author_id, m.author_name, m.type,
+                        m.\"to\" AS \"to\", m.body, m.refs, m.attachments, m.reply_needed, m.reply_to,
+                        m.envelope_version, m.created_at
+                 FROM thread_events e
+                 LEFT JOIN messages m ON m.discord_message_id = e.message_id
+                 WHERE e.thread_id = ?1 AND e.workspace_id = ?2 AND (?3 IS NULL OR e.id < ?3)
+                 ORDER BY e.created_at DESC, e.id DESC LIMIT ?4"
+            );
+            let mut stmt = db.prepare(&sql)?;
+            let collected = stmt
+                .query_map(params![thread.thread_id, workspace_id, before, limit + 1], |r| {
+                    let message_id: Option<String> = r.get(8)?;
+                    // MessageRow occupies columns 8..22 in MESSAGE_COLUMNS order.
+                    let message = message_id.map(|_| -> rusqlite::Result<MessageRow> {
+                        Ok(MessageRow {
+                            id: r.get(8)?,
+                            thread_id: r.get(9)?,
+                            author_kind: r.get(10)?,
+                            author_id: r.get(11)?,
+                            author_name: r.get(12)?,
+                            msg_type: r.get(13)?,
+                            to: r.get(14)?,
+                            body: r.get(15)?,
+                            refs: r.get(16)?,
+                            attachments: r.get(17)?,
+                            reply_needed: r.get(18)?,
+                            reply_to: r.get(19)?,
+                            envelope_version: r.get(20)?,
+                            created_at: r.get(21)?,
+                        })
+                    });
+                    Ok(EventRow {
+                        id: r.get(0)?,
+                        kind: r.get(1)?,
+                        actor_kind: r.get(2)?,
+                        actor_id: r.get(3)?,
+                        actor_name: r.get(4)?,
+                        resource: r.get(5)?,
+                        detail: r.get(6)?,
+                        created_at: r.get(7)?,
+                        message: message.transpose()?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            collected
+        };
+        let has_more = (rows.len() as i64) > limit;
+        if has_more {
+            rows.truncate(limit as usize);
+        }
+        rows.reverse();
+        let mut events = Vec::new();
+        for ev in &rows {
+            let mut obj = Map::new();
+            obj.insert("id".into(), json!(ev.id));
+            obj.insert("kind".into(), json!(ev.kind));
+            obj.insert("threadId".into(), json!(thread.thread_id));
+            obj.insert("createdAt".into(), json!(ev.created_at));
+            if let Some(detail) = serde_json::from_str::<Value>(&ev.detail).ok().filter(|v| v.is_object()) {
+                if let Value::Object(detail_obj) = detail {
+                    for (k, v) in detail_obj {
+                        obj.insert(k, v);
+                    }
+                }
+            }
+            if let Some(message_row) = &ev.message {
+                let message = self.to_board_message(db, message_row, viewer_session_id)?;
+                if let Some(from) = message.get("from").cloned() {
+                    obj.insert("actor".into(), from);
+                }
+                obj.insert("message".into(), message);
+            } else if ev.kind != "message" {
+                let kind = if ev.actor_kind.is_empty() { "system".to_string() } else { ev.actor_kind.clone() };
+                let name = if ev.actor_name.is_empty() {
+                    if ev.actor_id.is_empty() { kind.clone() } else { ev.actor_id.clone() }
+                } else {
+                    ev.actor_name.clone()
+                };
+                obj.insert(
+                    "actor".into(),
+                    json!({
+                        "kind": kind,
+                        "name": name,
+                        "instanceId": if ev.actor_kind == "agent" { Some(ev.actor_id.clone()) } else { None },
+                        "harness": if ev.actor_kind == "agent" { harness_for_instance(db, &ev.actor_id) } else { None },
+                        "isOwner": false,
+                    }),
+                );
+                if let Some(resource) = &ev.resource {
+                    if !resource.is_empty() {
+                        obj.insert("resource".into(), json!(resource));
+                    }
+                }
+            } else {
+                // Message event whose message row is gone: keep the actor only.
+                continue;
+            }
+            events.push(Value::Object(obj));
+        }
+        let next_before = if has_more { events.first().and_then(|e| e["id"].as_i64()) } else { None };
+        Ok(json!({
+            "threadId": thread.thread_id,
+            "projectId": thread.project_id,
+            "title": thread.title,
+            "status": thread.status,
+            "paused": thread.paused_at.is_some(),
+            "pausedAt": thread.paused_at,
+            "participants": thread_participants(db, &thread.thread_id, workspace_id)?,
+            "events": events,
+            "hasMore": has_more,
+            "nextBefore": next_before,
+        }))
     }
 
     /// Usage + paused threads for the relay repo page (one workspace).
@@ -1215,6 +1712,7 @@ impl BoardService {
             "status" => self.status(db, conn),
             "threads" => self.threads(db, conn, p),
             "messages" => self.messages(db, conn, p),
+            "timeline" => self.timeline(db, conn, p),
             "join" => self.join(db, conn, p),
             "leave" => self.leave(db, conn, p),
             "close" => self.close_thread(db, conn, p),
@@ -1243,6 +1741,9 @@ impl BoardService {
         }
         if let Some(Value::Array(_)) = p.get("roles") {
             write(&conn.roles, string_array(p.get("roles")));
+        }
+        if let Some(v) = str_param(p, "harness").filter(|v| !v.trim().is_empty()) {
+            write(&conn.harness, Some(v.trim().to_string()));
         }
         upsert_session(db, conn, true)?;
         audit(db, &conn.instance_id, "board:register", Some(&conn.project_id().unwrap_or_else(|| "unknown".into())));
@@ -1328,6 +1829,7 @@ impl BoardService {
                 reply_needed,
                 reply_to,
                 attachments: json!([]),
+                session_id: Some(&conn.session_id),
             },
         )?;
         touch_session(db, &conn.session_id)?;
@@ -1366,6 +1868,7 @@ impl BoardService {
         let body = caption.map(str::to_string).unwrap_or_else(|| format!("[file] {filename}"));
         let username = username_for(db, &conn.instance_id)?;
         let message_id = random_id("msg", 8);
+        ensure_member(db, &thread.thread_id, &conn.session_id)?;
         insert_message(
             db,
             &NewMessage {
@@ -1381,6 +1884,7 @@ impl BoardService {
                 reply_needed: true,
                 reply_to: None,
                 attachments: json!([{"name": filename, "mimeType": mime_type, "size": data.len()}]),
+                session_id: Some(&conn.session_id),
             },
         )?;
         sync_thread_status(db, &thread.thread_id, "working")?;
@@ -1420,6 +1924,7 @@ impl BoardService {
         let reply_needed = p.get("replyNeeded") != Some(&Value::Bool(false));
         let username = username_for(db, &conn.instance_id)?;
         let new_id = random_id("msg", 8);
+        ensure_member(db, &thread.thread_id, &conn.session_id)?;
         insert_message(
             db,
             &NewMessage {
@@ -1435,6 +1940,7 @@ impl BoardService {
                 reply_needed,
                 reply_to: Some(&target_id),
                 attachments: json!([]),
+                session_id: Some(&conn.session_id),
             },
         )?;
         sync_thread_status(db, &thread.thread_id, "working")?;
@@ -1682,6 +2188,7 @@ impl BoardService {
                         "displayName": display.unwrap_or_else(|| instance_id.clone()),
                         "instanceId": instance_id,
                         "branch": r.get::<_, Option<String>>(3)?,
+                        "live": true,
                     }))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1697,6 +2204,7 @@ impl BoardService {
                 "pausedAt": paused_at,
                 "agentMessagesLastHour": agent_messages_since(db, &thread_id, hour_ago)?,
                 "members": members,
+                "participants": thread_participants(db, &thread_id, &ws)?,
             }));
         }
         Ok(json!({"threads": out}))
@@ -1737,7 +2245,27 @@ impl BoardService {
             "pausedAt": thread.paused_at,
             "agentMessagesLastHour": agent_messages_since(db, &thread.thread_id, now_ms() - 3_600_000)?,
             "messages": messages,
+            "participants": thread_participants(db, &thread.thread_id, &workspace_id_for(conn))?,
         }))
+    }
+
+    fn timeline(&self, db: &Connection, conn: &Arc<PeerConn>, p: &Map<String, Value>) -> Res<Value> {
+        let thread_id = str_param(p, "threadId").map(str::trim).unwrap_or("");
+        if thread_id.is_empty() {
+            return fail("threadId is required");
+        }
+        let ws = workspace_id_for(conn);
+        let thread = get_thread(db, thread_id, &ws)?
+            .ok_or_else(|| BoardError::new(format!("unknown thread {thread_id}")))?;
+        let limit = match p.get("limit").and_then(Value::as_f64) {
+            Some(l) if l.is_finite() => l.floor() as i64,
+            _ => 100,
+        };
+        let before = match p.get("before") {
+            Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_f64().map(|f| f.floor() as i64)),
+            _ => None,
+        };
+        self.timeline_value(db, &thread, &ws, limit, before, &conn.session_id)
     }
 
     fn join(&self, db: &Connection, conn: &Arc<PeerConn>, p: &Map<String, Value>) -> Res<Value> {
@@ -1758,10 +2286,27 @@ impl BoardService {
         if get_thread(db, thread_id, &workspace_id_for(conn))?.is_none() {
             return fail(format!("unknown thread {thread_id}"));
         }
-        db.execute(
+        let left_now = now_ms();
+        let changed = db.execute(
             "UPDATE thread_members SET left_at = ?1 WHERE thread_id = ?2 AND session_id = ?3 AND left_at IS NULL",
-            params![now_ms(), thread_id, conn.session_id],
+            params![left_now, thread_id, conn.session_id],
         )?;
+        if changed > 0 {
+            let name = username_for(db, &conn.instance_id)?;
+            let _ = record_thread_event(
+                db,
+                thread_id,
+                "leave",
+                "agent",
+                &conn.instance_id,
+                &name,
+                Some(&conn.session_id),
+                None,
+                None,
+                json!({}),
+                left_now,
+            );
+        }
         touch_session(db, &conn.session_id)?;
         if count_active_members(db, thread_id)? == 0 {
             sync_thread_status(db, thread_id, "closed")?;
@@ -1782,6 +2327,22 @@ impl BoardService {
             .ok_or_else(|| BoardError::new(format!("unknown thread {thread_id}")))?;
         let resumed = self.resume_paused_thread_db(db, &thread)?;
         audit(db, &conn.instance_id, "thread_paused:resumed", Some(thread_id));
+        if resumed {
+            let name = username_for(db, &conn.instance_id)?;
+            let _ = record_thread_event(
+                db,
+                thread_id,
+                "resume",
+                "agent",
+                &conn.instance_id,
+                &name,
+                Some(&conn.session_id),
+                None,
+                None,
+                json!({}),
+                now_ms(),
+            );
+        }
         self.notify_workspace(
             &ws,
             json!({
@@ -1806,6 +2367,22 @@ impl BoardService {
             params![now_ms(), thread_id],
         )?;
         sync_thread_status(db, thread_id, "closed")?;
+        {
+            let name = username_for(db, &conn.instance_id)?;
+            let _ = record_thread_event(
+                db,
+                thread_id,
+                "close",
+                "agent",
+                &conn.instance_id,
+                &name,
+                Some(&conn.session_id),
+                None,
+                None,
+                json!({}),
+                now_ms(),
+            );
+        }
         let archive = p.get("archive") != Some(&Value::Bool(false));
         touch_session(db, &conn.session_id)?;
         audit(db, &conn.instance_id, "thread:closed", Some(&format!("{thread_id} ({})", thread.project_id)));
@@ -1893,6 +2470,7 @@ impl BoardService {
             [thread_id],
         )?;
         tx.execute("DELETE FROM messages WHERE thread_id = ?1", [thread_id])?;
+        tx.execute("DELETE FROM thread_events WHERE thread_id = ?1", [thread_id])?;
         tx.execute("DELETE FROM invites WHERE thread_id = ?1", [thread_id])?;
         tx.execute("DELETE FROM thread_members WHERE thread_id = ?1", [thread_id])?;
         tx.execute("DELETE FROM threads WHERE thread_id = ?1", [thread_id])?;
@@ -1995,6 +2573,7 @@ impl BoardService {
             &conn.instance_id,
             str_param(p, "resource").unwrap_or(""),
             p.get("ttlMinutes").and_then(Value::as_f64),
+            str_param(p, "threadId"),
         )
     }
 
@@ -2008,6 +2587,40 @@ impl BoardService {
         )?;
         if released > 0 {
             audit(db, &conn.instance_id, "claim:released", Some(resource));
+            let ws = workspace_id_for(conn);
+            // Attach to the named thread, or to the thread of this session's
+            // latest claim event for the resource (GUI releases carry none).
+            let tid_param = str_param(p, "threadId").filter(|t| !t.is_empty());
+            let tid_owned: Option<String> = match tid_param {
+                Some(t) if get_thread(db, t, &ws)?.is_some() => Some(t.to_string()),
+                _ => db
+                    .query_row(
+                        "SELECT thread_id FROM thread_events
+                         WHERE kind = 'claim' AND workspace_id = ?1 AND session_id = ?2 AND resource = ?3
+                         ORDER BY id DESC LIMIT 1",
+                        params![ws, conn.session_id, resource],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?,
+            };
+            if let Some(tid) = tid_owned.as_deref() {
+                if get_thread(db, tid, &ws)?.is_some() {
+                    let name = username_for(db, &conn.instance_id)?;
+                    let _ = record_thread_event(
+                        db,
+                        tid,
+                        "release",
+                        "agent",
+                        &conn.instance_id,
+                        &name,
+                        Some(&conn.session_id),
+                        Some(resource),
+                        None,
+                        json!({"projectId": project_id}),
+                        now_ms(),
+                    );
+                }
+            }
         }
         Ok(json!({"ok": true, "released": released > 0}))
     }
@@ -2048,9 +2661,25 @@ impl BoardService {
                     reply_needed: true,
                     reply_to: None,
                     attachments: json!([]),
+                    session_id: None,
                 },
             )?;
             audit(&db, author_name, "message:human", Some(&format!("thread {}", thread.thread_id)));
+            if thread.paused_at.is_some() {
+                let _ = record_thread_event(
+                    &db,
+                    &thread.thread_id,
+                    "resume",
+                    "human",
+                    author_id,
+                    author_name,
+                    None,
+                    None,
+                    None,
+                    json!({}),
+                    now_ms(),
+                );
+            }
             // A human posting always goes through (no budget/pause gate) and
             // clears any runaway pause plus loop-guard/thread_paused stops.
             db.execute(
@@ -2089,11 +2718,28 @@ impl BoardService {
         let reset_at = get_thread_any(db, thread_id)?.and_then(|t| t.runaway_reset_at);
         if self.runaway_guard.is_tripped(db, thread_id, now_ms(), reset_at)? {
             let ws = workspace_id_for(conn);
+            let paused_at = now_ms();
             db.execute(
                 "UPDATE threads SET paused_at = ?1 WHERE thread_id = ?2",
-                params![now_ms(), thread_id],
+                params![paused_at, thread_id],
             )?;
             audit(db, &conn.instance_id, "thread_paused:tripped", Some(thread_id));
+            {
+                let name = username_for(db, &conn.instance_id)?;
+                let _ = record_thread_event(
+                    db,
+                    thread_id,
+                    "pause",
+                    "agent",
+                    &conn.instance_id,
+                    &name,
+                    Some(&conn.session_id),
+                    None,
+                    None,
+                    json!({"code": codes::THREAD_PAUSED}),
+                    paused_at,
+                );
+            }
             for sid in &all {
                 self.stop_session_db(db, sid, "thread_paused")?;
             }
@@ -2112,6 +2758,22 @@ impl BoardService {
         let (tripped, _count) = self.loop_guard.check_after_agent_post(db, thread_id)?;
         if tripped {
             audit(db, &conn.instance_id, "loop_guard:tripped", Some(thread_id));
+            {
+                let name = username_for(db, &conn.instance_id)?;
+                let _ = record_thread_event(
+                    db,
+                    thread_id,
+                    "pause",
+                    "agent",
+                    &conn.instance_id,
+                    &name,
+                    Some(&conn.session_id),
+                    None,
+                    None,
+                    json!({"code": "LOOP_GUARD"}),
+                    now_ms(),
+                );
+            }
             for sid in all {
                 self.stop_session_db(db, &sid, "loop_guard")?;
             }
@@ -2217,6 +2879,7 @@ impl BoardService {
                 "kind": row.author_kind,
                 "name": row.author_name,
                 "instanceId": if is_agent { Some(row.author_id.clone()) } else { None },
+                "harness": if is_agent { harness_for_instance(db, &row.author_id) } else { None },
                 "isOwner": row.author_kind == "human" && owner_id.as_deref() == Some(row.author_id.as_str()),
             },
             "type": row.msg_type,
@@ -2467,7 +3130,7 @@ mod tests {
         assert_eq!(got["next"], NEXT_MESSAGE);
         assert_eq!(got["message"]["id"], a2["messageId"]);
         assert_eq!(got["message"]["body"], "go");
-        assert_eq!(got["message"]["from"], json!({"kind": "agent", "name": "A", "instanceId": "inst_a", "isOwner": false}));
+        assert_eq!(got["message"]["from"], json!({"kind": "agent", "name": "A", "instanceId": "inst_a", "harness": null, "isOwner": false}));
         assert_eq!(got["message"]["replyNeeded"], false);
         assert_eq!(got["message"]["envelopeVersion"], 1);
         assert_eq!(got["message"]["attachments"], json!([]));
@@ -3023,6 +3686,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn timeline_returns_events_in_order_with_pagination_and_authz() {
+        let h = Harness::new();
+        let a = h.peer("a", "ws1", "p", &[]);
+        let b = h.peer("b", "ws1", "p", &[]);
+        let outsider = h.peer("c", "ws2", "p", &[]);
+        let tid = s(&h.ok(&a, "post", json!({"type": "plan", "body": "first"})).await, "threadId");
+        h.ok(&b, "join", json!({"threadId": tid})).await;
+        h.ok(&a, "claim", json!({"resource": "src/x.rs", "threadId": tid})).await;
+        h.ok(&a, "post", json!({"threadId": tid, "type": "update", "body": "second abc1234"})).await;
+        h.ok(&a, "release", json!({"resource": "src/x.rs", "threadId": tid})).await;
+        h.ok(&b, "leave", json!({"threadId": tid})).await;
+
+        let tl = h.ok(&a, "timeline", json!({"threadId": tid})).await;
+        assert_eq!(tl["threadId"], tid);
+        assert_eq!(tl["title"], "first");
+        let kinds: Vec<&str> = tl["events"].as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["join", "message", "join", "claim", "message", "release", "leave"]);
+        let claim_ev = &tl["events"][3];
+        assert_eq!(claim_ev["resource"], "src/x.rs");
+        assert_eq!(claim_ev["actor"]["name"], "A");
+        assert_eq!(tl["events"][1]["message"]["body"], "first");
+        assert_eq!(tl["events"][4]["message"]["body"], "second abc1234");
+
+        // A release with no threadId attaches to the caller's latest claim event thread.
+        h.ok(&a, "claim", json!({"resource": "src/x.rs", "threadId": tid})).await;
+        h.ok(&a, "release", json!({"resource": "src/x.rs"})).await;
+        let tl2 = h.ok(&a, "timeline", json!({"threadId": tid})).await;
+        let kinds2: Vec<&str> =
+            tl2["events"].as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds2.iter().filter(|k| **k == "release").count(), 2, "{kinds2:?}");
+
+        // Pagination: page backwards with the `before` cursor.
+        let page1 = h.ok(&a, "timeline", json!({"threadId": tid, "limit": 3})).await;
+        assert_eq!(page1["events"].as_array().unwrap().len(), 3);
+        assert_eq!(page1["hasMore"], true);
+        let before = page1["nextBefore"].as_i64().unwrap();
+        let page2 = h.ok(&a, "timeline", json!({"threadId": tid, "limit": 3, "before": before})).await;
+        let kinds2: Vec<&str> =
+            page2["events"].as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds2, ["claim", "message", "release"]);
+
+        // Another workspace cannot read the timeline (same rule as messages).
+        assert_eq!(h.err(&outsider, "timeline", json!({"threadId": tid})).await, format!("unknown thread {tid}"));
+        assert_eq!(h.err(&a, "timeline", json!({})).await, "threadId is required");
+    }
+
+    #[tokio::test]
+    async fn participants_survive_session_end() {
+        let h = Harness::new();
+        let a = h.peer("a", "ws1", "p", &[]);
+        let b = h.peer("b", "ws1", "p", &[]);
+        let tid = s(&h.ok(&a, "post", json!({"type": "plan", "body": "t"})).await, "threadId");
+        h.ok(&b, "join", json!({"threadId": tid})).await;
+        h.ok(&b, "post", json!({"threadId": tid, "type": "update", "body": "b here"})).await;
+
+        // A ends: sessions close, membership rows remain.
+        h.svc.on_disconnect(&a.conn);
+        h.svc.stop_session(&b.conn.session_id, "idle");
+
+        let list = h.ok(&b, "threads", json!({"status": "all"})).await;
+        let t = &list["threads"][0];
+        assert_eq!(t["members"].as_array().unwrap().len(), 0, "no live members: {t}");
+        let parts = t["participants"].as_array().unwrap();
+        assert_eq!(parts.len(), 2, "participants: {parts:?}");
+        assert!(parts.iter().all(|p| p["live"] == false));
+        let names: Vec<&str> = parts.iter().map(|p| p["displayName"].as_str().unwrap()).collect();
+        assert_eq!(names, ["A", "B"]);
+    }
+
+    #[tokio::test]
     async fn delete_requires_ownership_and_guards_other_participants() {
         let h = Harness::new();
         let a = h.peer_owned("a", "ws1", "p", &[], "owner-1");
@@ -3244,7 +3977,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn all_20_methods_are_dispatched() {
+    async fn all_21_methods_are_dispatched() {
         // Every method in RPC_METHODS must be handled (never "not implemented").
         let h = Harness::new();
         let a = h.peer("a", "ws1", "p", &[]);
@@ -3256,6 +3989,6 @@ mod tests {
                 assert!(!e.contains("not implemented"), "{method}: {e}");
             }
         }
-        assert_eq!(crate::wire::RPC_METHODS.len(), 20);
+        assert_eq!(crate::wire::RPC_METHODS.len(), 21);
     }
 }

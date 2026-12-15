@@ -134,6 +134,7 @@ const GUI_FILES: Record<string, { file: string; contentType: string }> = {
   '/': { file: 'index.html', contentType: 'text/html; charset=utf-8' },
   '/index.html': { file: 'index.html', contentType: 'text/html; charset=utf-8' },
   '/app.js': { file: 'app.js', contentType: 'application/javascript; charset=utf-8' },
+  '/timeline.js': { file: 'timeline.js', contentType: 'application/javascript; charset=utf-8' },
   '/style.css': { file: 'style.css', contentType: 'text/css; charset=utf-8' },
 };
 
@@ -220,6 +221,50 @@ export function formatBoardContent(result: unknown): CallToolResult {
       ...imageBlocks,
     ],
   };
+}
+
+/**
+ * Timeline shape synthesised from a `messages` RPC result, for relays that
+ * predate the `timeline` RPC. Participants are the distinct message authors.
+ */
+export function timelineFromMessages(result: unknown): Record<string, unknown> {
+  const base: Record<string, unknown> = isRecord(result) ? { ...result } : {};
+  const messages = Array.isArray(base.messages) ? base.messages : [];
+  const participants: Record<string, unknown>[] = [];
+  const seen = new Set<string>();
+  const events = messages
+    .filter(isRecord)
+    .map((message, i) => {
+      const from = isRecord(message.from) ? message.from : {};
+      const kind = typeof from.kind === 'string' && from.kind ? from.kind : 'agent';
+      const name = typeof from.name === 'string' && from.name ? from.name : 'Unknown';
+      const instanceId = typeof from.instanceId === 'string' ? from.instanceId : null;
+      const pkey = `${kind}:${instanceId ?? name}`;
+      if (!seen.has(pkey)) {
+        seen.add(pkey);
+        participants.push({
+          sessionId: null,
+          instanceId,
+          displayName: name,
+          kind,
+          branch: null,
+          harness: typeof from.harness === 'string' ? from.harness : null,
+          live: false,
+        });
+      }
+      return {
+        id: i + 1,
+        kind: 'message',
+        threadId: typeof message.threadId === 'string' ? message.threadId : base.threadId,
+        createdAt: typeof message.createdAt === 'number' ? message.createdAt : 0,
+        actor: from,
+        message,
+      };
+    });
+  if (Array.isArray(base.participants) && base.participants.length > 0) {
+    return { ...base, events, hasMore: false, nextBefore: null };
+  }
+  return { ...base, events, participants, hasMore: false, nextBefore: null };
 }
 
 export function mimeTypeFromPath(filePath: string): string {
@@ -931,6 +976,54 @@ async function handleApiRequest(
       sendJson(res, 200, result ?? {});
     } catch (err) {
       sendJson(res, 500, { error: errorMessage(err) });
+    }
+    return;
+  }
+  if (pathname === '/api/timeline') {
+    if (req.method !== 'GET') {
+      sendJson(res, 404, { error: 'not found' });
+      return;
+    }
+    const threadId = url.searchParams.get('threadId')?.trim() ?? '';
+    if (!threadId) {
+      sendJson(res, 400, { error: 'threadId is required' });
+      return;
+    }
+    const link = resolveLink(options);
+    if (!link) {
+      sendJson(res, 503, {
+        error: `Not configured. Open http://127.0.0.1:${options.port}/ to configure your peer secret.`,
+      });
+      return;
+    }
+    const limitRaw = url.searchParams.get('limit');
+    const limit = limitRaw ? Number(limitRaw) : undefined;
+    const beforeRaw = url.searchParams.get('before');
+    const before = beforeRaw ? Number(beforeRaw) : undefined;
+    try {
+      const result = await link.rpc('timeline', {
+        threadId,
+        ...(limit ? { limit } : {}),
+        ...(before ? { before } : {}),
+      });
+      sendJson(res, 200, result ?? {});
+    } catch (err) {
+      const message = errorMessage(err);
+      // Relays predating the timeline RPC: synthesise a messages-only feed.
+      if (/not implemented|UNKNOWN_METHOD/i.test(message)) {
+        try {
+          const messagesResult = await link.rpc('messages', {
+            threadId,
+            ...(limit ? { limit } : {}),
+          });
+          sendJson(res, 200, timelineFromMessages(messagesResult));
+          return;
+        } catch (fallbackErr) {
+          sendJson(res, 500, { error: errorMessage(fallbackErr) });
+          return;
+        }
+      }
+      sendJson(res, 500, { error: message });
     }
     return;
   }

@@ -1575,6 +1575,53 @@ async fn relay_usage_and_resume_endpoints() {
 }
 
 #[tokio::test]
+async fn relay_thread_timeline_endpoints_require_workspace_access() {
+    let (srv, _, _) = start_oauth(&["github"], |_| {}).await;
+    let owner = seed_session(&srv, "github:42", "github");
+    let created: Value = owner
+        .send(owner.post(&srv.url("/api/workspaces")).json(&json!({"name": "W", "displayName": "first"})))
+        .await
+        .json()
+        .await
+        .unwrap();
+    let ws = created["workspaceId"].as_str().unwrap().to_string();
+    let secret = created["peerSecret"].as_str().unwrap().to_string();
+
+    let mut p = Peer::connect(srv.addr, &secret).await;
+    p.hello("p", &[]).await;
+    let posted = p.ok("post", json!({"type": "plan", "body": "ship it abc1234"})).await;
+    let tid = posted["threadId"].as_str().unwrap().to_string();
+    p.ok("claim", json!({"resource": "src/a.rs", "threadId": tid})).await;
+
+    let threads_url = srv.url(&format!("/api/workspaces/{ws}/threads"));
+    let list: Value = owner.send(owner.get(&threads_url)).await.json().await.unwrap();
+    assert_eq!(list["threads"].as_array().unwrap().len(), 1, "{list}");
+    assert_eq!(list["threads"][0]["threadId"], tid.as_str());
+    assert_eq!(list["threads"][0]["participants"][0]["displayName"], "first");
+    assert_eq!(list["threads"][0]["participants"][0]["live"], true);
+
+    let timeline_url = srv.url(&format!("/api/workspaces/{ws}/threads/{tid}/timeline"));
+    let tl: Value = owner.send(owner.get(&timeline_url)).await.json().await.unwrap();
+    let kinds: Vec<&str> = tl["events"].as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["join", "message", "claim"], "{tl}");
+    assert_eq!(tl["events"][2]["resource"], "src/a.rs");
+
+    // Authorisation mirrors the audit endpoint: anonymous 401, non-owner 403.
+    let anon = Browser::new(&srv);
+    assert_eq!(anon.send(anon.get(&threads_url)).await.status(), 401);
+    assert_eq!(anon.send(anon.get(&timeline_url)).await.status(), 401);
+    let other = seed_session(&srv, "github:99", "github");
+    assert_eq!(other.send(other.get(&threads_url)).await.status(), 403);
+    assert_eq!(other.send(other.get(&timeline_url)).await.status(), 403);
+    assert_eq!(owner.send(owner.get(&srv.url(&format!("/api/workspaces/{ws}/threads/nope/timeline")))).await.status(), 404);
+
+    let html = http().get(srv.url("/")).send().await.unwrap().text().await.unwrap();
+    for needle in ["/threads", "/timeline", "Recent threads"] {
+        assert!(html.contains(needle), "relay page missing {needle}");
+    }
+}
+
+#[tokio::test]
 async fn cross_origin_cookie_posts_are_rejected() {
     let (srv, _, _) = start_oauth(&["github"], |_| {}).await;
     let owner = seed_session(&srv, "github:5", "github");

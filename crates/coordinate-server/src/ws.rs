@@ -111,7 +111,7 @@ async fn run_socket(state: Arc<AppState>, socket: WebSocket, peer: PeerRow) {
             Ok(_) => send_and_close!(ServerFrame::error(codes::EXPECTED_HELLO, "First frame must be hello")),
         }
     };
-    let ClientFrame::Hello { protocol_version, project_id, branch, head_commit, roles, .. } = hello else {
+    let ClientFrame::Hello { protocol_version, project_id, branch, head_commit, roles, harness, .. } = hello else {
         return;
     };
     if !(MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&protocol_version) {
@@ -146,6 +146,9 @@ async fn run_socket(state: Arc<AppState>, socket: WebSocket, peer: PeerRow) {
         roles,
         tx,
     ));
+    if let Some(h) = harness.filter(|h| !h.trim().is_empty()) {
+        *conn.harness.write().unwrap_or_else(|e| e.into_inner()) = Some(h.trim().to_string());
+    }
 
     let mut writer = tokio::spawn(async move {
         while let Some(frame) = rx.recv().await {

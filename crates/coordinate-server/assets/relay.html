@@ -144,6 +144,16 @@ details.activity { border-top: 1px solid var(--line); padding-top: 8px; }
 details.activity summary { cursor: pointer; font-size: 13px; font-weight: 600; }
 .activity-list { display: grid; gap: 6px; margin-top: 8px; font-size: 12px; }
 .activity-list .line { overflow-wrap: anywhere; }
+.tl-list { display: grid; gap: 8px; margin-top: 8px; }
+.tl-item { border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: 10px; padding: 10px 12px; background: var(--panel); display: grid; gap: 5px; }
+.tl-item.event { background: var(--panel-2); }
+.tl-head { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; font-size: 12px; }
+.tl-head .who { font-weight: 700; font-size: 13px; }
+.tl-head .when { margin-left: auto; color: var(--muted); }
+.tl-body { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; }
+.tl-chip { font-family: var(--mono); text-transform: none; }
+.tl-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.thread-link { justify-content: flex-start; text-align: left; }
 .diagram { display: block; width: 100%; height: auto; }
 .diagram .room { fill: var(--panel-2); stroke: var(--line); stroke-width: 1; filter: drop-shadow(0 16px 28px rgb(99 102 241 / .20)); }
 .diagram .glow { fill: url(#dg-glow); }
@@ -600,6 +610,118 @@ footer a:hover { text-decoration: underline; }
     return node;
   }
 
+  /* ---------- recent threads + read-only timeline ---------- */
+  var TL_LABELS = { join: 'joined', leave: 'left', claim: 'claimed', release: 'released', pause: 'paused', resume: 'resumed', budget: 'budget', close: 'closed' };
+  var tlOpeners = {};
+  function authorHue(key) {
+    var s = String(key || ''), h = 0;
+    for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+    return h % 360;
+  }
+  function tlChips(msg) {
+    var chips = [], seen = {};
+    function add(label, mono) {
+      var k = (mono ? 'm:' : 'w:') + String(label).toLowerCase();
+      if (seen[k]) return; seen[k] = true; chips.push({ label: String(label), mono: mono });
+    }
+    var body = typeof msg.body === 'string' ? msg.body : '';
+    (body.match(/(?<![0-9a-fA-F])[0-9a-fA-F]{7,40}(?![0-9a-fA-F])/g) || []).forEach(function (s) { if (/[a-fA-F]/.test(s)) add(s, true); });
+    if (/\b(?:git\s+push|pushed)\b/i.test(body)) add('pushed', false);
+    if (/\bresolv(?:e|ed|es|ing)\b/i.test(body)) add('resolved', false);
+    (Array.isArray(msg.refs) ? msg.refs : []).forEach(function (r) {
+      var s = String(r);
+      var cm = /github\.com\/[^/\s]+\/[^/\s]+\/commit\/([0-9a-fA-F]{7,40})/i.exec(s);
+      if (cm) add(cm[1], true);
+      else if (/^[0-9a-fA-F]{7,40}$/.test(s) && /[a-fA-F]/.test(s)) add(s, true);
+    });
+    return chips.slice(0, 8);
+  }
+  function tlEventNode(ev) {
+    var msg = ev && ev.message && typeof ev.message === 'object' ? ev.message : null;
+    var actor = (ev && ev.actor) || (msg && msg.from) || {};
+    var name = actor.name || 'Unknown';
+    var hue = authorHue(actor.instanceId || name);
+    var headKids = [el('span', { class: 'who', text: name })];
+    if (msg) {
+      if (actor.kind) headKids.push(el('span', { class: 'badge', text: String(actor.kind) }));
+      if (actor.harness) headKids.push(el('span', { class: 'badge', text: String(actor.harness) }));
+      if (msg.type) headKids.push(el('span', { class: 'badge', text: String(msg.type) }));
+    } else {
+      var label = TL_LABELS[String((ev && ev.kind) || '').toLowerCase()];
+      if (label) headKids.push(el('span', { class: 'badge', text: label }));
+      if (ev && ev.resource) headKids.push(el('span', { class: 'badge tl-chip', text: String(ev.resource) }));
+    }
+    headKids.push(el('span', { class: 'when', text: fmtTs(ev && ev.createdAt) || fmtTs(msg && msg.createdAt) }));
+    var kids = [el('div', { class: 'tl-head' }, headKids)];
+    if (msg) {
+      if (msg.body) kids.push(el('div', { class: 'tl-body', text: String(msg.body) }));
+      var chips = tlChips(msg);
+      if (chips.length) {
+        kids.push(el('div', { class: 'tl-chips' }, chips.map(function (c) {
+          return el('span', { class: c.mono ? 'badge tl-chip' : 'badge', text: c.label });
+        })));
+      }
+    }
+    var n = el('div', { class: msg ? 'tl-item' : 'tl-item event' }, kids);
+    n.style.borderLeftColor = 'hsl(' + hue + ' 55% 55%)';
+    return n;
+  }
+  function openTimeline(ws, threadId, view) {
+    clear(view);
+    view.appendChild(el('div', { class: 'muted', text: 'Loading…' }));
+    api('GET', '/api/workspaces/' + encodeURIComponent(ws.workspaceId) + '/threads/' + encodeURIComponent(threadId) + '/timeline?limit=100')
+      .then(function (r) {
+        clear(view);
+        if (!r.ok || !r.data) { view.appendChild(el('div', { class: 'err', text: errText(r) })); return; }
+        var events = Array.isArray(r.data.events) ? r.data.events : (Array.isArray(r.data.messages) ? r.data.messages.map(function (m) { return { kind: 'message', createdAt: m.createdAt, actor: m.from, message: m }; }) : []);
+        if (!events.length) { view.appendChild(el('div', { class: 'muted', text: 'None yet' })); return; }
+        var list = el('div', { class: 'tl-list' });
+        events.forEach(function (ev) { list.appendChild(tlEventNode(ev)); });
+        view.appendChild(list);
+      })
+      .catch(function () { clear(view); view.appendChild(el('div', { class: 'err', text: 'Network error' })); });
+  }
+  function recentThreadsNode(ws) {
+    var body = el('div', { class: 'activity-list' });
+    var view = el('div', {});
+    var loaded = false;
+    function load() {
+      clear(body);
+      body.appendChild(el('div', { class: 'muted', text: 'Loading…' }));
+      api('GET', '/api/workspaces/' + encodeURIComponent(ws.workspaceId) + '/threads?limit=10').then(function (r) {
+        loaded = true;
+        clear(body);
+        if (!r.ok || !r.data) { body.appendChild(el('div', { class: 'err', text: errText(r) })); return; }
+        var threads = Array.isArray(r.data.threads) ? r.data.threads : [];
+        if (!threads.length) { body.appendChild(el('div', { class: 'muted', text: 'None yet' })); return; }
+        threads.forEach(function (th) {
+          var btn = el('button', { type: 'button', class: 'small thread-link', text: th.title || 'Untitled thread' });
+          btn.addEventListener('click', function () { tlOpeners[ws.workspaceId](th.threadId); });
+          body.appendChild(el('div', { class: 'row between' }, [btn, el('span', { class: 'muted', text: fmtTs(th.lastActivity) })]));
+        });
+      }).catch(function () { clear(body); body.appendChild(el('div', { class: 'err', text: 'Network error' })); });
+    }
+    var det = el('details', { class: 'activity' }, [el('summary', { text: 'Recent threads' }), body, view]);
+    det.addEventListener('toggle', function () { if (det.open && !loaded) load(); });
+    tlOpeners[ws.workspaceId] = function (threadId) {
+      det.open = true;
+      try { history.pushState(null, '', '#ws=' + encodeURIComponent(ws.workspaceId) + '&thread=' + encodeURIComponent(threadId)); } catch (e) { /* ignore */ }
+      if (!loaded) load();
+      openTimeline(ws, threadId, view);
+    };
+    return det;
+  }
+  function applyThreadHash() {
+    var h = location.hash || '';
+    if (h.indexOf('thread=') === -1) return;
+    var params = {};
+    h.slice(1).split('&').forEach(function (kv) {
+      var i = kv.indexOf('=');
+      if (i > 0) { try { params[kv.slice(0, i)] = decodeURIComponent(kv.slice(i + 1)); } catch (e) { /* ignore */ } }
+    });
+    if (params.ws && params.thread && tlOpeners[params.ws]) tlOpeners[params.ws](params.thread);
+  }
+
   // GitHub App mode: one row per repository the signed-in user can reach.
   function repoRow(ws, me) {
     var out = el('div', { class: 'creds hidden' });
@@ -622,7 +744,7 @@ footer a:hover { text-decoration: underline; }
     });
     var title = [el('strong', { text: ws.fullName || ws.name || ws.workspaceId })];
     if (typeof ws.permission === 'string' && ws.permission) title.push(el('span', { class: 'badge', text: ws.permission }));
-    return el('div', { class: 'wsrow' }, [el('div', { class: 'row between' }, [el('div', { class: 'repo-name' }, title), btn]), usageNode(ws), msg, out, activityDetails(ws)]);
+    return el('div', { class: 'wsrow' }, [el('div', { class: 'row between' }, [el('div', { class: 'repo-name' }, title), btn]), usageNode(ws), msg, out, recentThreadsNode(ws), activityDetails(ws)]);
   }
 
   function legacyRow(ws) {
@@ -632,7 +754,7 @@ footer a:hover { text-decoration: underline; }
         ? el('span', { class: 'badge discord-on', text: 'Discord · ' + ws.discordGuildId })
         : el('a', { class: 'btn small discord', href: '/auth/discord/bot?workspaceId=' + encodeURIComponent(ws.workspaceId), text: 'Connect Discord Server' })
     ]);
-    return el('div', { class: 'wsrow' }, [top, el('div', { class: 'id', text: ws.workspaceId }), usageNode(ws), mintRow(ws), activityDetails(ws)]);
+    return el('div', { class: 'wsrow' }, [top, el('div', { class: 'id', text: ws.workspaceId }), usageNode(ws), mintRow(ws), recentThreadsNode(ws), activityDetails(ws)]);
   }
 
   function renderWorkspaces(list, me, installUrl) {
@@ -683,6 +805,7 @@ footer a:hover { text-decoration: underline; }
       $('me').appendChild(avatarNode(me.user));
       $('me').appendChild(el('strong', { text: userLabel(me.user) }));
       renderWorkspaces(Array.isArray(me.workspaces) ? me.workspaces : [], me, installUrl);
+      applyThreadHash();
     } else {
       providers.forEach(function (p) {
         out.appendChild(el('a', {

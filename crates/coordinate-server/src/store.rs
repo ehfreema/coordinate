@@ -166,6 +166,23 @@ CREATE TABLE IF NOT EXISTS oauth_sessions (
   expires_at          INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_oauth_sessions_user ON oauth_sessions(discord_user_id);
+
+CREATE TABLE IF NOT EXISTS thread_events (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  thread_id   TEXT NOT NULL,
+  workspace_id TEXT NOT NULL DEFAULT 'default',
+  kind        TEXT NOT NULL,
+  actor_kind  TEXT NOT NULL DEFAULT '',
+  actor_id    TEXT NOT NULL DEFAULT '',
+  actor_name  TEXT NOT NULL DEFAULT '',
+  session_id  TEXT,
+  resource    TEXT,
+  message_id  TEXT,
+  detail      TEXT NOT NULL DEFAULT '{}',
+  created_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_thread_events_thread ON thread_events(thread_id, created_at, id);
+CREATE INDEX IF NOT EXISTS idx_thread_events_message ON thread_events(message_id);
 "#;
 
 pub fn now_ms() -> i64 {
@@ -402,6 +419,50 @@ pub fn audit(db: &Connection, actor: &str, action: &str, detail: Option<&str>) {
     );
 }
 
+/// Seeds `thread_events` from pre-existing messages and memberships so a
+/// timeline read on an upgraded database still tells the whole story.
+/// Idempotent: existing message/join/leave events are never duplicated.
+fn backfill_thread_events(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO thread_events (thread_id, workspace_id, kind, actor_kind, actor_id, actor_name, session_id, message_id, created_at)
+         SELECT m.thread_id, t.workspace_id, 'message', m.author_kind, m.author_id, m.author_name,
+                (SELECT s.session_id FROM sessions s WHERE s.instance_id = m.author_id ORDER BY s.created_at DESC LIMIT 1),
+                m.discord_message_id, m.created_at
+           FROM messages m JOIN threads t ON t.thread_id = m.thread_id
+          WHERE NOT EXISTS (SELECT 1 FROM thread_events e WHERE e.message_id = m.discord_message_id)
+          ORDER BY m.created_at ASC, m.rowid ASC",
+        [],
+    )?;
+    conn.execute(
+        "INSERT INTO thread_events (thread_id, workspace_id, kind, actor_kind, actor_id, actor_name, session_id, created_at)
+         SELECT tm.thread_id, t.workspace_id, 'join', 'agent', s.instance_id,
+                COALESCE(p.display_name, s.instance_id), tm.session_id, tm.joined_at
+           FROM thread_members tm
+           JOIN threads t ON t.thread_id = tm.thread_id
+           JOIN sessions s ON s.session_id = tm.session_id
+           LEFT JOIN peers p ON p.instance_id = s.instance_id
+          WHERE NOT EXISTS (SELECT 1 FROM thread_events e
+                             WHERE e.thread_id = tm.thread_id AND e.kind = 'join' AND e.session_id = tm.session_id)
+          ORDER BY tm.joined_at ASC",
+        [],
+    )?;
+    conn.execute(
+        "INSERT INTO thread_events (thread_id, workspace_id, kind, actor_kind, actor_id, actor_name, session_id, created_at)
+         SELECT tm.thread_id, t.workspace_id, 'leave', 'agent', s.instance_id,
+                COALESCE(p.display_name, s.instance_id), tm.session_id, tm.left_at
+           FROM thread_members tm
+           JOIN threads t ON t.thread_id = tm.thread_id
+           JOIN sessions s ON s.session_id = tm.session_id
+           LEFT JOIN peers p ON p.instance_id = s.instance_id
+          WHERE tm.left_at IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM thread_events e
+                             WHERE e.thread_id = tm.thread_id AND e.kind = 'leave' AND e.session_id = tm.session_id)
+          ORDER BY tm.left_at ASC",
+        [],
+    )?;
+    Ok(())
+}
+
 /// Thread-safe SQLite store.
 pub struct Store {
     conn: Mutex<Connection>,
@@ -445,6 +506,7 @@ impl Store {
         ensure_column(&conn, "oauth_states", "provider", "provider TEXT")?;
         ensure_column(&conn, "oauth_states", "nonce_hash", "nonce_hash TEXT")?;
         ensure_column(&conn, "oauth_states", "code_verifier", "code_verifier TEXT")?;
+        ensure_column(&conn, "sessions", "harness", "harness TEXT")?;
         conn.execute_batch(
             r#"
             CREATE INDEX IF NOT EXISTS idx_peers_workspace ON peers(workspace_id);
@@ -456,6 +518,7 @@ impl Store {
             "#,
         )?;
         migrate_claims_primary_key(&conn)?;
+        backfill_thread_events(&conn)?;
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -1014,6 +1077,7 @@ mod tests {
         for t in [
             "workspaces", "peers", "projects", "sessions", "threads", "thread_members", "messages",
             "deliveries", "invites", "claims", "audit", "oauth_states", "oauth_sessions", "workspace_members",
+            "thread_events",
         ] {
             assert!(names.iter().any(|n| n == t), "missing table {t}");
         }

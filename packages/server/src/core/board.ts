@@ -1052,6 +1052,7 @@ export class BoardService {
         display_name: string | null;
         branch: string | null;
       }[];
+      const participants = this.threadParticipants(r.thread_id, wsId);
       return {
         threadId: r.thread_id,
         title: r.title,
@@ -1065,7 +1066,9 @@ export class BoardService {
           instanceId: m.instance_id,
           displayName: m.display_name ?? m.instance_id,
           branch: m.branch,
+          live: true,
         })),
+        participants,
       };
     });
 
@@ -1073,6 +1076,113 @@ export class BoardService {
       ? mapped.filter((t) => t.tags.some((tag) => tag.toLowerCase() === tagFilter))
       : mapped;
     return { threads: filtered };
+  }
+
+  /**
+   * Everyone who ever joined or posted in a thread, live members flagged.
+   * Membership history survives session end, so this never filters on
+   * active sessions alone (that is what `members` is for).
+   */
+  threadParticipants(threadId: string, wsId: string): unknown[] {
+    type P = {
+      sessionId: string | null;
+      instanceId: string | null;
+      displayName: string;
+      kind: string;
+      branch: string | null;
+      harness: string | null;
+      live: boolean;
+      firstSeen: number;
+    };
+    const out: P[] = [];
+    const byKey = new Map<string, number>();
+    const memberRows = this.store
+      .prepare(`
+        SELECT tm.session_id AS session_id, s.instance_id AS instance_id,
+               p.display_name AS display_name, s.branch AS branch, tm.joined_at AS joined_at,
+               tm.left_at AS left_at, s.state AS state
+        FROM thread_members tm
+        JOIN sessions s ON s.session_id = tm.session_id
+        LEFT JOIN peers p ON p.instance_id = s.instance_id
+        WHERE tm.thread_id = ? AND s.workspace_id = ?
+        ORDER BY tm.joined_at ASC
+      `)
+      .all(threadId, wsId) as {
+      session_id: string;
+      instance_id: string;
+      display_name: string | null;
+      branch: string | null;
+      joined_at: number;
+      left_at: number | null;
+      state: string;
+    }[];
+    for (const m of memberRows) {
+      const live = m.left_at === null && m.state === 'active';
+      const key = `agent:${m.instance_id}`;
+      const idx = byKey.get(key);
+      if (idx !== undefined) {
+        if (live) {
+          out[idx].sessionId = m.session_id;
+          out[idx].branch = m.branch;
+          out[idx].live = true;
+        }
+        continue;
+      }
+      byKey.set(key, out.length);
+      out.push({
+        sessionId: m.session_id,
+        instanceId: m.instance_id,
+        displayName: m.display_name ?? m.instance_id,
+        kind: 'agent',
+        branch: m.branch,
+        harness: null,
+        live,
+        firstSeen: m.joined_at,
+      });
+    }
+    const authorRows = this.store
+      .prepare(`
+        SELECT author_kind, author_id, author_name, MIN(created_at) AS first_at
+        FROM messages WHERE thread_id = ? GROUP BY author_kind, author_id ORDER BY first_at ASC
+      `)
+      .all(threadId) as { author_kind: string; author_id: string; author_name: string; first_at: number }[];
+    for (const a of authorRows) {
+      if (a.author_kind === 'agent') {
+        const key = `agent:${a.author_id}`;
+        const idx = byKey.get(key);
+        if (idx !== undefined) {
+          out[idx].firstSeen = Math.min(out[idx].firstSeen, a.first_at);
+          continue;
+        }
+        byKey.set(key, out.length);
+        out.push({
+          sessionId: null,
+          instanceId: a.author_id,
+          displayName: a.author_name || a.author_id,
+          kind: 'agent',
+          branch: null,
+          harness: null,
+          live: false,
+          firstSeen: a.first_at,
+        });
+      } else {
+        const key = `human:${a.author_id}`;
+        if (byKey.has(key)) continue;
+        byKey.set(key, out.length);
+        out.push({
+          sessionId: null,
+          instanceId: null,
+          displayName: a.author_name || a.author_id,
+          kind: 'human',
+          branch: null,
+          harness: null,
+          live: false,
+          firstSeen: a.first_at,
+        });
+      }
+    }
+    out.sort((x, y) => x.firstSeen - y.firstSeen);
+    return out.map(({ firstSeen: _f, ...p }) => p);
   }
 
   messages(conn: PeerConnection, params: Record<string, unknown>): unknown {
@@ -1102,6 +1212,7 @@ export class BoardService {
       title: thread.title,
       status: thread.status,
       messages,
+      participants: this.threadParticipants(threadId, this.workspaceIdFor(conn)),
     };
   }
 
