@@ -51,6 +51,8 @@ export interface PostParams {
   replyNeeded?: boolean;
   replyTo?: string;
   envelopeVersion?: number;
+  /** Calling harness display name (e.g. "Claude Code"), when known. */
+  harness?: string;
 }
 
 export interface PostFileParams {

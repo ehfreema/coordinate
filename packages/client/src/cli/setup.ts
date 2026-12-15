@@ -1,12 +1,14 @@
 import { spawn } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { stableNodeBin } from './node-bin.js';
 import { get as httpGet } from 'node:http';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface, type Interface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
+import { writeClientEnvFile } from './env-file.js';
 import { wireHarnesses } from './harness/index.js';
+import { isTrustAnswer } from './harness/codex-trust.js';
 import {
   buildLaunchdPlist,
   buildSystemdUnit,
@@ -20,9 +22,11 @@ import {
 /**
  * Coordinate client setup wizard.
  *
- * Self-contained on purpose: it writes ~/.config/t3-board/client.env
- * directly with node:fs (it does NOT import saveClientEnv from ../config.js),
- * so this file builds and runs independently of the daemon's config module.
+ * Self-contained on purpose: it writes ~/.config/t3-board/client.env via
+ * ./env-file.js (it does NOT import saveClientEnv from ../config.js), so
+ * this file builds and runs independently of the daemon's config module.
+ * The env writer merges: it updates only the keys setup owns and keeps
+ * every other user line (BOARD_WAKE_CMD, BOARD_NOTIFY, …) untouched.
  *
  * It prompts for any missing required value, writes the env file (mode
  * 600), installs a launchd (macOS) or systemd --user (Linux) service that
@@ -47,6 +51,7 @@ interface SetupOptions {
   noOpen: boolean;
   noWire: boolean;
   noHooks: boolean;
+  trustCodexHooks: boolean;
   help: boolean;
 }
 
@@ -75,8 +80,9 @@ const HELP_TEXT = [
   '  --project <id>      Optional BOARD_PROJECT_ID override (auto-detected if omitted)',
   '  --no-service        Only write client.env; do not install/start the OS service',
   '  --no-open           Do not open the Web GUI in the default browser',
-  '  --no-wire           Do not auto-register the MCP server in Claude Code / Codex / OpenCode / Antigravity',
+  '  --no-wire           Do not auto-register the MCP server in Claude Code / Codex / OpenCode / Antigravity / T3 Code',
   '  --no-hooks          Register MCP only; do not install real-time hooks / plugins',
+  '  --trust-codex-hooks  Trust Coordinate\'s Codex hooks via the Codex app-server (non-interactive consent)',
   '  --help, -h          Show this help and exit',
   '',
   'Missing values are prompted on the terminal. The secret is stored only in',
@@ -84,7 +90,7 @@ const HELP_TEXT = [
 ].join('\n');
 
 function parseArgs(argv: string[]): SetupOptions {
-  const options: SetupOptions = { noService: false, noOpen: false, noWire: false, noHooks: false, help: false };
+  const options: SetupOptions = { noService: false, noOpen: false, noWire: false, noHooks: false, trustCodexHooks: false, help: false };
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i] as string;
@@ -131,6 +137,9 @@ function parseArgs(argv: string[]): SetupOptions {
         break;
       case '--no-hooks':
         options.noHooks = true;
+        break;
+      case '--trust-codex-hooks':
+        options.trustCodexHooks = true;
         break;
       case '--help':
       case '-h':
@@ -637,38 +646,13 @@ async function main(): Promise<void> {
     rl?.close();
   }
 
-  // Write ~/.config/t3-board/client.env directly (mode 600, dir 700).
-  mkdirSync(envDir, { recursive: true, mode: 0o700 });
-  try {
-    chmodSync(envDir, 0o700);
-  } catch {
-    // Directory may pre-exist with different ownership; the file below is
-    // still written 600.
+  // Write ~/.config/t3-board/client.env (mode 600, dir 700), merging over
+  // any existing file: only url/secret/port/project are setup-owned, so
+  // user keys (BOARD_WAKE_CMD, BOARD_NOTIFY, …) survive a re-run.
+  const { backup } = writeClientEnvFile(envFile, { serverUrl, peerSecret: secret, port, projectId });
+  if (backup) {
+    console.log(`Backed up the existing config to ${backup}`);
   }
-  const envLines = [
-    '# Coordinate client — written by setup. Mode 600. Do not commit.',
-    `BOARD_SERVER_URL=${serverUrl}`,
-    `BOARD_PEER_SECRET=${secret}`,
-    `BOARD_CLIENT_PORT=${port}`,
-  ];
-  if (projectId) {
-    envLines.push(`BOARD_PROJECT_ID=${projectId}`);
-  }
-  const nextEnv = `${envLines.join('\n')}\n`;
-  if (existsSync(envFile)) {
-    try {
-      if (readFileSync(envFile, 'utf8') !== nextEnv) {
-        const backup = `${envFile}.bak-${new Date().toISOString().replace(/[:.]/g, '-')}`;
-        copyFileSync(envFile, backup);
-        chmodSync(backup, 0o600);
-        console.log(`Backed up the existing config to ${backup}`);
-      }
-    } catch {
-      // Best effort: never block setup on the backup.
-    }
-  }
-  writeFileSync(envFile, nextEnv, { encoding: 'utf8', mode: 0o600 });
-  chmodSync(envFile, 0o600);
   console.log(`Wrote ${envFile} (mode 600). The secret is stored there only — never printed.`);
 
   // Stable runtime: never point the service/hooks into an npx cache or
@@ -745,6 +729,22 @@ async function main(): Promise<void> {
       nodeBin: stableNodeBin(),
       home: homedir(),
       noHooks: options.noHooks,
+      trustCodexHooks: options.trustCodexHooks,
+      // Interactive consent for trusting Codex hooks via its app-server;
+      // the prompt is only offered on a TTY (the flag covers automation).
+      promptTrustCodexHooks: process.stdin.isTTY
+        ? async () => {
+            const promptRl = createInterface({ input: process.stdin, output: process.stdout });
+            try {
+              const answer = await promptRl.question("Trust Coordinate's Codex hooks? [Y/n] ");
+              return isTrustAnswer(answer);
+            } catch {
+              return false;
+            } finally {
+              promptRl.close();
+            }
+          }
+        : undefined,
       run: runCapture,
       log: (line) => console.log(line),
     });

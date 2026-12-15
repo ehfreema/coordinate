@@ -322,6 +322,7 @@ export function harnessRemovalHints(home: string): string[] {
     `  Codex:        remove the t3-board MCP server and hook.js hooks from ${join(home, '.codex', 'hooks.json')} and ${join(home, '.codex', 'config.toml')}`,
     `  OpenCode:     remove mcp t3-board from ${join(home, '.config', 'opencode', 'opencode.json')} and delete ${join(home, '.config', 'opencode', 'plugins', 't3-board.js')}`,
     `  Antigravity:  remove t3-board from ${join(home, '.gemini', 'config', 'mcp_config.json')} and ${join(home, '.gemini', 'config', 'hooks.json')}`,
+    `  T3 Code:      remove t3-board from mcpServers in ${join(home, '.t3', 'userdata', 'settings.json')}`,
     `Your config (with the peer secret) is kept at ${join(home, '.config', 't3-board', 'client.env')} — delete it to remove the secret.`,
   ];
 }

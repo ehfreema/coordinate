@@ -18,6 +18,14 @@ export interface WireContext {
   home: string;
   /** --no-hooks: register MCP only; do not touch harness config for real-time hooks/plugins. */
   noHooks: boolean;
+  /** --trust-codex-hooks: non-interactive consent to trust Coordinate's Codex hooks via the app-server. */
+  trustCodexHooks?: boolean;
+  /** Interactive consent prompt for trusting Codex hooks; absent = no TTY, print the /hooks instruction. */
+  promptTrustCodexHooks?: () => Promise<boolean>;
+  /** Full argv spawning the Codex app-server (default: codex app-server). Injectable for tests. */
+  codexAppServerCommand?: readonly string[];
+  /** Overall timeout for the Codex trust conversation in ms (default 10s). */
+  codexTrustTimeoutMs?: number;
   /** Run a command quietly with a timeout; never rejects. */
   run(command: string, args: string[], timeoutMs: number): Promise<RunResult>;
   /** Print one indented status line ("  ✓ ...", "  ! ..."). */

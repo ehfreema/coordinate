@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -5,7 +6,7 @@ import { basename, extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import type { CallToolResult, ImageContent } from '@modelcontextprotocol/sdk/types.js';
+import { isInitializeRequest, type CallToolResult, type ImageContent } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import { BOARD_CLIENT_VERSION, MESSAGE_TYPES, type PushFrame } from '@t3-board/shared';
 import { formatPushPrompt, isWoken } from '../adapters/wake.js';
@@ -89,6 +90,53 @@ function sendJson(res: ServerResponse, status: number, value: unknown): void {
   res.end(JSON.stringify(value));
 }
 
+/** Read and JSON-parse a request body (any JSON value); undefined for an empty body. */
+async function readRawJsonBody(req: IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buffer.length;
+    if (total > MAX_JSON_BODY_BYTES) {
+      throw new Error('Request body too large (max 1 MiB)');
+    }
+    chunks.push(buffer);
+  }
+  const text = Buffer.concat(chunks).toString('utf8');
+  if (!text.trim()) return undefined;
+  return JSON.parse(text) as unknown;
+}
+
+/**
+ * Display name for an MCP client's `clientInfo.name`, for the relay's
+ * per-call `harness` field. Known harnesses map to their product name;
+ * anything else passes through sanitized (trimmed, single line, capped).
+ */
+export function harnessDisplayName(clientInfoName: unknown): string | undefined {
+  if (typeof clientInfoName !== 'string') return undefined;
+  const cleaned = clientInfoName.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 64).trim();
+  if (!cleaned) return undefined;
+  const known: Record<string, string> = {
+    'claude-code': 'Claude Code',
+    codex: 'Codex',
+    'codex-mcp-client': 'Codex',
+    opencode: 'OpenCode',
+    antigravity: 'Antigravity',
+    agy: 'Antigravity',
+    't3-code': 'T3 Code',
+  };
+  return known[cleaned.toLowerCase()] ?? cleaned;
+}
+
+/** The calling harness for this MCP session, from its initialize clientInfo. */
+function clientHarness(server: McpServer): string | undefined {
+  try {
+    return harnessDisplayName(server.server.getClientVersion()?.name);
+  } catch {
+    return undefined;
+  }
+}
+
 async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   let total = 0;
@@ -147,6 +195,8 @@ export interface McpServerHandle {
 interface ServerContext {
   sseClients: Set<ServerResponse>;
   mutedStats: { dropped: number };
+  /** Live stateful MCP sessions (mcp-session-id -> transport), so clientInfo outlives initialize. */
+  mcpTransports: Map<string, StreamableHTTPServerTransport>;
 }
 
 function noteMutedDrop(options: StartMcpServerOptions, context?: ServerContext): void {
@@ -417,6 +467,7 @@ function registerTools(
         task: extra?.task,
         files: extra?.files,
         roles: extra?.roles,
+        harness: clientHarness(server),
       });
     }
 
@@ -425,6 +476,7 @@ function registerTools(
       task: extra?.task,
       files: extra?.files,
       roles: extra?.roles,
+      harness: clientHarness(server),
     });
   }
 
@@ -597,8 +649,13 @@ function registerTools(
       const projectId = !args.threadId
         ? await resolveCallProjectId(server, args, options)
         : undefined;
+      const harness = clientHarness(server);
       return jsonResult(
-        await link.rpc('post', { ...rest, ...(projectId ? { projectId } : {}) }),
+        await link.rpc('post', {
+          ...rest,
+          ...(projectId ? { projectId } : {}),
+          ...(harness ? { harness } : {}),
+        }),
       );
     },
   );
@@ -1538,6 +1595,64 @@ async function handleRequest(
     return;
   }
 
+  // MCP sessions: an `initialize` request starts a stateful session so the
+  // client's clientInfo (its harness) is still available on later tool
+  // calls. Clients that never initialize (bare tools/call POSTs) keep the
+  // previous stateless one-server-per-request behaviour.
+  const sessionIdHeader = req.headers['mcp-session-id'];
+  const sessionId = Array.isArray(sessionIdHeader) ? sessionIdHeader[0] : sessionIdHeader;
+
+  let parsedBody: unknown;
+  if (req.method === 'POST') {
+    try {
+      parsedBody = await readRawJsonBody(req);
+    } catch {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          error: { code: -32700, message: 'Parse error' },
+          id: null,
+        }),
+      );
+      return;
+    }
+  }
+
+  if (req.method === 'POST' && isInitializeRequest(parsedBody)) {
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: () => randomUUID(),
+      onsessioninitialized: (sid) => {
+        context.mcpTransports.set(sid, transport);
+      },
+    });
+    transport.onclose = () => {
+      if (transport.sessionId) context.mcpTransports.delete(transport.sessionId);
+    };
+    const server = new McpServer({ name: 't3-board-client', version: BOARD_CLIENT_VERSION });
+    registerTools(server, link, options, context);
+    await server.connect(transport);
+    await transport.handleRequest(req, res, parsedBody);
+    return;
+  }
+
+  if (sessionId) {
+    const transport = context.mcpTransports.get(sessionId);
+    if (!transport) {
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          error: { code: -32001, message: 'Session not found' },
+          id: null,
+        }),
+      );
+      return;
+    }
+    await transport.handleRequest(req, res, parsedBody);
+    return;
+  }
+
   if (req.method !== 'POST') {
     res.writeHead(405, { 'content-type': 'application/json', allow: 'POST' });
     res.end(
@@ -1550,7 +1665,7 @@ async function handleRequest(
     return;
   }
 
-  // Stateless mode: one server + transport per request, as the SDK requires.
+  // Stateless fallback: one server + transport per request.
   const server = new McpServer({ name: 't3-board-client', version: BOARD_CLIENT_VERSION });
   registerTools(server, link, options, context);
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
@@ -1558,12 +1673,16 @@ async function handleRequest(
     void transport.close();
   });
   await server.connect(transport);
-  await transport.handleRequest(req, res);
+  await transport.handleRequest(req, res, parsedBody);
 }
 
 export async function startMcpServer(options: StartMcpServerOptions): Promise<McpServerHandle> {
   const sseClients = new Set<ServerResponse>();
-  const context: ServerContext = { sseClients, mutedStats: options.mutedStats ?? { dropped: 0 } };
+  const context: ServerContext = {
+    sseClients,
+    mutedStats: options.mutedStats ?? { dropped: 0 },
+    mcpTransports: new Map(),
+  };
 
   const broadcastEvent = (frame: PushFrame): void => {
     const data = `event: ${frame.event}\ndata: ${JSON.stringify(frame.payload ?? null)}\n\n`;
@@ -1643,6 +1762,14 @@ export async function startMcpServer(options: StartMcpServerOptions): Promise<Mc
           }
         }
         sseClients.clear();
+        for (const transport of context.mcpTransports.values()) {
+          try {
+            void transport.close();
+          } catch {
+            // Already gone.
+          }
+        }
+        context.mcpTransports.clear();
         httpServer.close(() => resolve());
         httpServer.closeAllConnections();
       }),

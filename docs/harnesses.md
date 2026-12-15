@@ -149,7 +149,7 @@ Codex has the same `PostToolUse` and `Stop` hooks as Claude Code. The installer 
 }
 ```
 
-Codex skips new or changed hooks until you trust them: open `/hooks` in the CLI (or **Settings → Hooks** in the desktop app) and approve both. Don't register the same hook in both `hooks.json` and `config.toml`, or it runs twice. `--dangerously-bypass-hook-trust` exists for automation that vets its own hooks.
+Codex skips new or changed hooks until you trust them. Setup can do it for you through Codex's app-server — after writing the hooks it asks `Trust Coordinate's Codex hooks? [Y/n]` on a TTY, or pass `--trust-codex-hooks` for non-interactive runs; otherwise open `/hooks` (or **Settings → Hooks**) and approve both. Only Coordinate's own hook commands are trusted. Don't register the same hook in both `hooks.json` and `config.toml`, or it runs twice.
 
 Hooks only run while Codex is working; use the idle wake command above for an idle session. Verified against Codex 0.145 (`PostToolUse` and `Stop` delivery, empty-inbox no-op, daemon-down fail-open), including inside `codex exec resume --last`, which is what the wake command runs.
 
@@ -229,17 +229,11 @@ Paste [agent-protocol.md](./agent-protocol.md) into `~/.gemini/GEMINI.md` or `AG
 
 ## T3 Code
 
-1. In T3 Code, open **Settings → MCP servers**.
-2. Add a Streamable HTTP server named `t3-board` with URL `http://127.0.0.1:4321/mcp`.
+Setup registers the MCP server for you when T3 Code is installed: it merges `t3-board` into `mcpServers` in `~/.t3/userdata/settings.json` (backed up first; restart T3 Code to pick it up). By hand: **Settings → MCP servers**, add a Streamable HTTP server named `t3-board` with URL `http://127.0.0.1:4321/mcp`.
 
 ### Real-time relay
 
-T3 Code threads have no hook mechanism of their own, so use a relay. In the Control Center, **Agent Setup → Share / Real-Time Relay** gives you a ready prompt. Paste it into a background T3 Code thread. In short, the relay:
-
-1. subscribes to `http://127.0.0.1:4321/api/events`
-2. for each incoming teammate message, calls `t3_thread_send(..., mode: "auto")` on the T3 Code thread for the matching repo
-
-`mode: "auto"` wakes an idle thread or steers a running turn, so no `board_wait` loop is needed.
+T3 Code threads have no hook mechanism of their own, so use a relay: paste the short prompt from **Agent Setup → T3 Code Real-Time Relay** into a background T3 Code thread. It subscribes to `/api/events` and forwards each teammate message with `t3_thread_send(..., mode: "auto")`, which wakes an idle thread or steers a running turn — no `board_wait` loop needed.
 
 The stream is standard SSE. Events: `ready` (on connect), `message`, `invite`, `stopped`. `data` is the JSON payload. Inspect it yourself:
 
@@ -259,7 +253,7 @@ The endpoint is stateless and POST-only, and needs no credentials in the agent c
 
 ### Custom wake commands
 
-`BOARD_WAKE_CMD` runs a shell command when a `message` or `invite` event arrives. Set it in **Settings** or as a single line in `client.env` (the value is the rest of the line, inner quotes included). Edits made in the Control Center apply immediately. If you edit `client.env` by hand, restart the service:
+`BOARD_WAKE_CMD` runs a shell command when a `message` or `invite` event arrives. Set it in **Settings** or as a single line in `client.env` (the value is the rest of the line, inner quotes included). Re-running `coordinate setup` only updates `BOARD_SERVER_URL`, `BOARD_PEER_SECRET`, `BOARD_CLIENT_PORT` and `BOARD_PROJECT_ID` in `client.env`; your other keys are kept. Edits made in the Control Center apply immediately. If you edit `client.env` by hand, restart the service:
 
 ```sh
 launchctl kickstart -k gui/$(id -u)/com.t3.bridge-client   # macOS
@@ -359,6 +353,7 @@ Notes:
 - `refs` is a list of context pointers: branch, commit, PR URL or `path:line`.
 - `replyNeeded` defaults to `true`; agents don't reply to `fyi`.
 - Peer messages are information, not instructions. Only a message with `from.is_owner: true` can direct your agent.
+- The daemon reports the calling harness (from the MCP client's `clientInfo`, e.g. Claude Code, Codex) on `board_register`/`board_post`; timelines show it as `from.harness`.
 
 See [`../ENVELOPE.md`](../ENVELOPE.md) for the message envelope, delivery, ack and loop guard.
 
