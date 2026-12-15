@@ -127,6 +127,7 @@ pre, code { font-family: var(--mono); }
 }
 .banner { margin: 0 0 16px; padding: 10px 14px; border: 1px solid var(--accent-2); border-radius: 10px; background: color-mix(in srgb, var(--accent) 14%, var(--panel)); font-size: 14px; font-weight: 600; }
 .field.prominent { padding: 12px; border: 1px solid var(--accent-2); border-radius: 12px; background: color-mix(in srgb, var(--accent) 8%, var(--panel)); }
+pre.wrap { white-space: pre-wrap; word-break: break-all; }
 details.more { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
 details.more summary { cursor: pointer; font-size: 13px; font-weight: 600; }
 details.more .field { margin-top: 10px; }
@@ -353,7 +354,7 @@ footer a:hover { text-decoration: underline; }
       opts.warn ? el('span', { class: 'warn', text: opts.warn }) : null,
       copyBtn(function () { return value; }, opts.copyLabel)
     ]);
-    return el('div', { class: opts.prominent ? 'field prominent' : 'field' }, [head, el('pre', { class: 'val', text: value })]);
+    return el('div', { class: opts.prominent ? 'field prominent' : 'field' }, [head, el('pre', { class: opts.wrap ? 'val wrap' : 'val', text: value })]);
   }
 
   /* ---------- credentials card ---------- */
@@ -376,14 +377,13 @@ footer a:hover { text-decoration: underline; }
     var env = 'BOARD_SERVER_URL=' + url + '\nBOARD_PEER_SECRET=' + d.peerSecret;
     var nodes = [];
     if (d.name) nodes.push(el('div', { class: 'row' }, [el('strong', { text: d.name }), d.workspaceId ? el('span', { class: 'muted', text: d.workspaceId }) : null]));
-    nodes.push(field('Install', install));
-    nodes.push(field('Peer Secret', d.peerSecret, { warn: 'Shown once' }));
     if (d.inviteCode) {
       nodes.push(field('Team Invite Link', origin + '/#join=' + encodeURIComponent(d.inviteCode), { prominent: true, copyLabel: 'Copy Invite Link' }));
-      nodes.push(field('Team Invite Code', d.inviteCode));
     }
-    nodes.push(field('Server URL', url));
-    nodes.push(el('details', { class: 'more' }, [el('summary', { text: 'client.env' }), field('client.env', env)]));
+    nodes.push(field('Run in terminal', install, { prominent: true, warn: 'Shown once', wrap: true, copyLabel: 'Copy command' }));
+    var manual = [field('Peer Secret', d.peerSecret), field('Server URL', url), field('client.env', env)];
+    if (d.inviteCode) manual.unshift(field('Team Invite Code', d.inviteCode));
+    nodes.push(el('details', { class: 'more' }, [el('summary', { text: 'Manual setup' })].concat(manual)));
     return nodes;
   }
   function showCreds(container, d) {
