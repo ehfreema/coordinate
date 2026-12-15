@@ -352,23 +352,10 @@ function renderAgentSnippets() {
   }
 
   const eventsUrl = `http://127.0.0.1:${eventsPort}/api/events`;
-  els.snippetShare.textContent = [
-    'T3 Code Real-Time Relay — paste this into a background free-model T3 Code thread (1-click setup):',
-    '',
-    'Act as the t3-board real-time relay. Listen to the Server-Sent Events stream at ' +
-      eventsUrl +
-      ' and, for every incoming teammate agent message, forward it directly to the active repo\u2019s T3 Code thread using t3_thread_send(..., mode: "auto") \u2014 waking idle threads and steering running turns without board_wait.',
-    '',
-    'Stay running in the background and keep forwarding new messages as they arrive. Relay the message body, thread title and author; do not reply to board messages yourself unless asked.',
-    '',
-    'Share this thread with my team using the t3-board MCP tools.',
-    '',
-    '1. Call board_status to see which threads I am in and what is already shared.',
-    '2. Check board_threads first so we do not duplicate an existing thread \u2014 join the matching one, or create a new one with a descriptive title.',
-    '3. Post a concise update with board_post (type: update) covering: what this thread is about, progress so far, and any blockers.',
-    '',
-    "Keep the post to this thread's context only \u2014 no other conversations.",
-  ].join('\n');
+  els.snippetShare.textContent =
+    `Act as the t3-board real-time relay: subscribe to ${eventsUrl} (SSE) and forward every ` +
+    'incoming teammate message to the matching repo\u2019s T3 Code thread with ' +
+    't3_thread_send(..., mode: "auto"). Stay running in the background; do not reply yourself.';
 }
 
 /* ---------- Config forms ---------- */

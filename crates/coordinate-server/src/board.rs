@@ -1758,6 +1758,11 @@ impl BoardService {
     }
 
     fn post(&self, db: &Connection, conn: &Arc<PeerConn>, p: &Map<String, Value>) -> Res<Value> {
+        // Per-call harness (the daemon serves many harnesses over one relay
+        // session): update before upsert so the session row carries it.
+        if let Some(v) = str_param(p, "harness").filter(|v| !v.trim().is_empty()) {
+            write(&conn.harness, Some(v.trim().to_string()));
+        }
         upsert_session(db, conn, false)?;
         let (ty, to) = validate_envelope(db, &conn.instance_id, p, None)?;
         let body = str_param(p, "body").map(str::trim).unwrap_or("");
@@ -2997,6 +3002,25 @@ mod tests {
         assert_eq!(a.conn.branch().as_deref(), Some("feat"));
         assert_eq!(a.conn.roles(), vec!["reviewer".to_string()]);
         assert_eq!(r["availableProjects"], json!([{"projectId": "beta", "forumChannelId": ""}]));
+    }
+
+    #[tokio::test]
+    async fn register_and_post_accept_per_call_harness() {
+        let h = Harness::new();
+        let a = h.peer("a", "ws1", "alpha", &[]);
+        h.ok(&a, "register", json!({"harness": "Claude Code"})).await;
+        let t = h.ok(&a, "post", json!({"type": "fyi", "body": "one"})).await;
+        let tid = s(&t, "threadId");
+        let got = h.ok(&a, "messages", json!({"threadId": tid})).await;
+        assert_eq!(got["messages"][0]["from"]["harness"], "Claude Code");
+
+        // A later post from a different harness on the same relay session
+        // updates it; a post without harness keeps the last one.
+        h.ok(&a, "post", json!({"threadId": tid, "type": "fyi", "body": "two", "harness": "Codex"})).await;
+        h.ok(&a, "post", json!({"threadId": tid, "type": "fyi", "body": "three"})).await;
+        let got = h.ok(&a, "messages", json!({"threadId": tid})).await;
+        assert_eq!(got["messages"][1]["from"]["harness"], "Codex");
+        assert_eq!(got["messages"][2]["from"]["harness"], "Codex");
     }
 
     #[tokio::test]
