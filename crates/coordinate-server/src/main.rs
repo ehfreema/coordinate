@@ -47,6 +47,14 @@ async fn main() {
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let config = ServerConfig::from_env()?;
+    if config.public_url.is_none() {
+        for p in config.providers().into_iter().filter(|p| config.provider_redirect_override(*p).is_none()) {
+            tracing::warn!(
+                "[coordinate] {} sign-in derives its callback URL from the request Host; set PUBLIC_URL",
+                p.as_str()
+            );
+        }
+    }
     let store = Arc::new(Store::open(&config.db_path)?);
     let board = Arc::new(BoardService::new(config.clone(), store.clone()));
     let state = Arc::new(AppState::new(config.clone(), store, board));

@@ -139,6 +139,7 @@ CREATE TABLE IF NOT EXISTS oauth_states (
   workspace_id  TEXT,
   expires_at    INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_oauth_states_expires ON oauth_states(expires_at);
 
 CREATE TABLE IF NOT EXISTS oauth_sessions (
   session_token_hash  TEXT PRIMARY KEY,
@@ -187,9 +188,43 @@ pub struct ProjectRow {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct OAuthStateRow {
+    /// SHA-256 of the `state` parameter handed to the provider.
     pub state: String,
     pub kind: String,
     pub workspace_id: Option<String>,
+    /// Provider id the state was issued for. Legacy rows (NULL) are Discord.
+    pub provider: String,
+    /// SHA-256 of the browser-bound nonce cookie (login-CSRF defence).
+    pub nonce_hash: Option<String>,
+    /// PKCE verifier for the token exchange; never leaves the server.
+    pub code_verifier: Option<String>,
+    pub expires_at: i64,
+}
+
+/// Input for [`Store::create_oauth_state`].
+#[derive(Debug, Clone, Copy)]
+pub struct NewOAuthState<'a> {
+    pub state: &'a str,
+    pub kind: &'a str,
+    pub workspace_id: Option<&'a str>,
+    pub provider: &'a str,
+    pub nonce_hash: &'a str,
+    pub code_verifier: Option<&'a str>,
+    pub expires_at: i64,
+}
+
+/// Input for [`Store::create_oauth_session`].
+#[derive(Debug, Clone, Copy)]
+pub struct NewOAuthSession<'a> {
+    pub session_token_hash: &'a str,
+    /// Identity key. Stored in the legacy `discord_user_id` column; see `oauth::identity_key`.
+    pub identity: &'a str,
+    pub provider: &'a str,
+    pub username: &'a str,
+    pub display_name: &'a str,
+    /// Discord avatar hash (legacy column).
+    pub avatar: Option<&'a str>,
+    pub avatar_url: Option<&'a str>,
     pub expires_at: i64,
 }
 
@@ -200,6 +235,9 @@ pub struct OAuthSessionRow {
     pub username: String,
     pub display_name: String,
     pub avatar: Option<String>,
+    /// Provider id. Legacy rows (NULL) are Discord.
+    pub provider: String,
+    pub avatar_url: Option<String>,
     pub created_at: i64,
     pub expires_at: i64,
 }
@@ -327,6 +365,11 @@ impl Store {
         }
         ensure_column(&conn, "workspaces", "owner_discord_id", "owner_discord_id TEXT")?;
         ensure_column(&conn, "workspaces", "discord_guild_id", "discord_guild_id TEXT")?;
+        ensure_column(&conn, "oauth_sessions", "provider", "provider TEXT")?;
+        ensure_column(&conn, "oauth_sessions", "avatar_url", "avatar_url TEXT")?;
+        ensure_column(&conn, "oauth_states", "provider", "provider TEXT")?;
+        ensure_column(&conn, "oauth_states", "nonce_hash", "nonce_hash TEXT")?;
+        ensure_column(&conn, "oauth_states", "code_verifier", "code_verifier TEXT")?;
         conn.execute_batch(
             r#"
             CREATE INDEX IF NOT EXISTS idx_peers_workspace ON peers(workspace_id);
@@ -543,18 +586,28 @@ impl Store {
 
     // ------------------------------------------------------------- oauth
 
-    pub fn create_oauth_state(
-        &self,
-        state: &str,
-        kind: &str,
-        workspace_id: Option<&str>,
-        expires_at: i64,
-    ) -> rusqlite::Result<()> {
+    pub fn create_oauth_state(&self, new: &NewOAuthState<'_>) -> rusqlite::Result<()> {
         self.lock().execute(
-            "INSERT INTO oauth_states (state, kind, workspace_id, expires_at) VALUES (?1, ?2, ?3, ?4)",
-            params![state, kind, workspace_id, expires_at],
+            "INSERT INTO oauth_states (state, kind, workspace_id, provider, nonce_hash, code_verifier, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![new.state, new.kind, new.workspace_id, new.provider, new.nonce_hash, new.code_verifier, new.expires_at],
         )?;
         Ok(())
+    }
+
+    /// Like [`Self::create_oauth_state`], but refuses (`Ok(false)`) while `max_pending` states exist.
+    pub fn create_oauth_state_capped(&self, new: &NewOAuthState<'_>, max_pending: i64) -> rusqlite::Result<bool> {
+        let db = self.lock();
+        let pending: i64 = db.query_row("SELECT COUNT(*) FROM oauth_states", [], |r| r.get(0))?;
+        if pending >= max_pending {
+            return Ok(false);
+        }
+        db.execute(
+            "INSERT INTO oauth_states (state, kind, workspace_id, provider, nonce_hash, code_verifier, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![new.state, new.kind, new.workspace_id, new.provider, new.nonce_hash, new.code_verifier, new.expires_at],
+        )?;
+        Ok(true)
     }
 
     /// One-shot: deletes the state and returns it only if it had not expired at `now`.
@@ -562,14 +615,18 @@ impl Store {
         let db = self.lock();
         let row = db
             .query_row(
-                "SELECT state, kind, workspace_id, expires_at FROM oauth_states WHERE state = ?1",
+                "SELECT state, kind, workspace_id, COALESCE(provider, 'discord'), nonce_hash, code_verifier, expires_at
+                 FROM oauth_states WHERE state = ?1",
                 [state],
                 |r| {
                     Ok(OAuthStateRow {
                         state: r.get(0)?,
                         kind: r.get(1)?,
                         workspace_id: r.get(2)?,
-                        expires_at: r.get(3)?,
+                        provider: r.get(3)?,
+                        nonce_hash: r.get(4)?,
+                        code_verifier: r.get(5)?,
+                        expires_at: r.get(6)?,
                     })
                 },
             )
@@ -584,20 +641,23 @@ impl Store {
         self.lock().execute("DELETE FROM oauth_states WHERE expires_at <= ?1", [now])
     }
 
-    pub fn create_oauth_session(
-        &self,
-        session_token_hash: &str,
-        discord_user_id: &str,
-        username: &str,
-        display_name: &str,
-        avatar: Option<&str>,
-        expires_at: i64,
-    ) -> rusqlite::Result<()> {
+    pub fn create_oauth_session(&self, new: &NewOAuthSession<'_>) -> rusqlite::Result<()> {
         self.lock().execute(
             "INSERT INTO oauth_sessions
-               (session_token_hash, discord_user_id, username, display_name, avatar, created_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![session_token_hash, discord_user_id, username, display_name, avatar, now_ms(), expires_at],
+               (session_token_hash, discord_user_id, provider, username, display_name, avatar, avatar_url,
+                created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                new.session_token_hash,
+                new.identity,
+                new.provider,
+                new.username,
+                new.display_name,
+                new.avatar,
+                new.avatar_url,
+                now_ms(),
+                new.expires_at
+            ],
         )?;
         Ok(())
     }
@@ -606,7 +666,8 @@ impl Store {
     pub fn get_oauth_session(&self, session_token_hash: &str, now: i64) -> rusqlite::Result<Option<OAuthSessionRow>> {
         self.lock()
             .query_row(
-                "SELECT session_token_hash, discord_user_id, username, display_name, avatar, created_at, expires_at
+                "SELECT session_token_hash, discord_user_id, username, display_name, avatar, created_at, expires_at,
+                        COALESCE(provider, 'discord'), avatar_url
                  FROM oauth_sessions WHERE session_token_hash = ?1 AND expires_at > ?2",
                 params![session_token_hash, now],
                 |r| {
@@ -618,6 +679,8 @@ impl Store {
                         avatar: r.get(4)?,
                         created_at: r.get(5)?,
                         expires_at: r.get(6)?,
+                        provider: r.get(7)?,
+                        avatar_url: r.get(8)?,
                     })
                 },
             )
@@ -670,9 +733,15 @@ mod tests {
         );
         assert_eq!(
             columns(&db, "oauth_sessions"),
-            ["session_token_hash", "discord_user_id", "username", "display_name", "avatar", "created_at", "expires_at"]
+            [
+                "session_token_hash", "discord_user_id", "username", "display_name", "avatar", "created_at",
+                "expires_at", "provider", "avatar_url"
+            ]
         );
-        assert_eq!(columns(&db, "oauth_states"), ["state", "kind", "workspace_id", "expires_at"]);
+        assert_eq!(
+            columns(&db, "oauth_states"),
+            ["state", "kind", "workspace_id", "expires_at", "provider", "nonce_hash", "code_verifier"]
+        );
         assert!(columns(&db, "messages").contains(&"to".to_string()));
         assert!(columns(&db, "messages").contains(&"discord_message_id".to_string()));
     }
@@ -799,15 +868,42 @@ mod tests {
         assert!(store.find_peer_by_secret_hash("hash_a").unwrap().is_none(), "revoked peers cannot authenticate");
     }
 
+    fn new_state<'a>(state: &'a str, kind: &'a str, ws: Option<&'a str>, expires_at: i64) -> NewOAuthState<'a> {
+        NewOAuthState {
+            state,
+            kind,
+            workspace_id: ws,
+            provider: "github",
+            nonce_hash: "nh",
+            code_verifier: Some("verifier"),
+            expires_at,
+        }
+    }
+
+    #[test]
+    fn pending_oauth_states_are_capped() {
+        let store = Store::open_in_memory().unwrap();
+        assert!(store.create_oauth_state_capped(&new_state("s1", "login", None, 2_000), 2).unwrap());
+        assert!(store.create_oauth_state_capped(&new_state("s2", "login", None, 2_000), 2).unwrap());
+        assert!(!store.create_oauth_state_capped(&new_state("s3", "login", None, 2_000), 2).unwrap());
+        assert!(store.consume_oauth_state("s3", 1_000).unwrap().is_none());
+        assert!(store.consume_oauth_state("s1", 1_000).unwrap().is_some());
+        assert!(store.create_oauth_state_capped(&new_state("s3", "login", None, 2_000), 2).unwrap());
+    }
+
     #[test]
     fn oauth_states_are_single_use_and_expire() {
         let store = Store::open_in_memory().unwrap();
-        store.create_oauth_state("s1", "login", None, 2_000).unwrap();
-        store.create_oauth_state("s2", "bind", Some("ws_1"), 2_000).unwrap();
-        store.create_oauth_state("s3", "login", None, 500).unwrap();
+        store.create_oauth_state(&new_state("s1", "login", None, 2_000)).unwrap();
+        store.create_oauth_state(&new_state("s2", "bind", Some("ws_1"), 2_000)).unwrap();
+        store.create_oauth_state(&new_state("s3", "login", None, 500)).unwrap();
 
         let s2 = store.consume_oauth_state("s2", 1_000).unwrap().unwrap();
         assert_eq!((s2.kind.as_str(), s2.workspace_id.as_deref()), ("bind", Some("ws_1")));
+        assert_eq!(
+            (s2.provider.as_str(), s2.nonce_hash.as_deref(), s2.code_verifier.as_deref()),
+            ("github", Some("nh"), Some("verifier"))
+        );
         assert!(store.consume_oauth_state("s2", 1_000).unwrap().is_none(), "single use");
         assert!(store.consume_oauth_state("s3", 1_000).unwrap().is_none(), "expired");
         assert!(store.consume_oauth_state("s3", 1_000).unwrap().is_none(), "expired state is also deleted");
@@ -815,18 +911,60 @@ mod tests {
         assert_eq!(store.purge_expired_oauth_states(3_000).unwrap(), 1);
     }
 
+    fn new_session<'a>(hash: &'a str, identity: &'a str, expires_at: i64) -> NewOAuthSession<'a> {
+        NewOAuthSession {
+            session_token_hash: hash,
+            identity,
+            provider: "github",
+            username: "ann",
+            display_name: "Ann A",
+            avatar: None,
+            avatar_url: Some("https://a.example/x.png"),
+            expires_at,
+        }
+    }
+
     #[test]
     fn oauth_sessions_lifecycle() {
         let store = Store::open_in_memory().unwrap();
-        store.create_oauth_session("h1", "u1", "ann", "Ann A", Some("av"), now_ms() + 60_000).unwrap();
-        store.create_oauth_session("h2", "u2", "bob", "Bob", None, now_ms() - 1).unwrap();
+        store.create_oauth_session(&new_session("h1", "github:1", now_ms() + 60_000)).unwrap();
+        store.create_oauth_session(&new_session("h2", "github:2", now_ms() - 1)).unwrap();
         let s = store.get_oauth_session("h1", now_ms()).unwrap().unwrap();
-        assert_eq!((s.discord_user_id.as_str(), s.username.as_str(), s.avatar.as_deref()), ("u1", "ann", Some("av")));
+        assert_eq!((s.discord_user_id.as_str(), s.username.as_str(), s.provider.as_str()), ("github:1", "ann", "github"));
+        assert_eq!(s.avatar_url.as_deref(), Some("https://a.example/x.png"));
         assert!(store.get_oauth_session("h2", now_ms()).unwrap().is_none(), "expired");
         assert!(store.get_oauth_session("nope", now_ms()).unwrap().is_none());
         assert_eq!(store.purge_expired_oauth_sessions(now_ms()).unwrap(), 1);
         assert!(store.delete_oauth_session("h1").unwrap());
         assert!(!store.delete_oauth_session("h1").unwrap());
+    }
+
+    #[test]
+    fn legacy_oauth_rows_resolve_as_discord() {
+        let dir = tempdir();
+        let path = dir.join("legacy-oauth.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                r#"
+                CREATE TABLE oauth_states (state TEXT PRIMARY KEY, kind TEXT NOT NULL, workspace_id TEXT, expires_at INTEGER NOT NULL);
+                INSERT INTO oauth_states VALUES ('old-state','login',NULL,9999999999999);
+                CREATE TABLE oauth_sessions (session_token_hash TEXT PRIMARY KEY, discord_user_id TEXT NOT NULL,
+                  username TEXT NOT NULL, display_name TEXT NOT NULL, avatar TEXT, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+                INSERT INTO oauth_sessions VALUES ('h','1234567890','alice','Alice','abc',1,9999999999999);
+                "#,
+            )
+            .unwrap();
+        }
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+        let s = store.get_oauth_session("h", 0).unwrap().unwrap();
+        assert_eq!((s.discord_user_id.as_str(), s.provider.as_str(), s.avatar.as_deref()), ("1234567890", "discord", Some("abc")));
+        assert_eq!(s.avatar_url, None);
+        let st = store.consume_oauth_state("old-state", 0).unwrap().unwrap();
+        assert_eq!((st.provider.as_str(), st.nonce_hash, st.code_verifier), ("discord", None, None));
+        // Reopening is idempotent.
+        drop(store);
+        Store::open(path.to_str().unwrap()).unwrap();
     }
 
     #[test]

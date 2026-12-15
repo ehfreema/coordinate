@@ -10,6 +10,40 @@ pub const DEFAULT_AUTH_RATE_LIMIT_MAX: usize = 10;
 pub const DEFAULT_AUTH_RATE_LIMIT_WINDOW_MS: u64 = 60 * 1000;
 pub const DEFAULT_PORT: u16 = 4320;
 
+/// An OAuth sign-in provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProviderId {
+    Github,
+    Google,
+    Discord,
+}
+
+impl ProviderId {
+    /// Display order for `/auth/providers`.
+    pub const ALL: [ProviderId; 3] = [ProviderId::Github, ProviderId::Google, ProviderId::Discord];
+
+    /// URL path segment and wire id.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProviderId::Github => "github",
+            ProviderId::Google => "google",
+            ProviderId::Discord => "discord",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            ProviderId::Github => "GitHub",
+            ProviderId::Google => "Google",
+            ProviderId::Discord => "Discord",
+        }
+    }
+
+    pub fn parse(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.as_str() == id)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
     pub host: String,
@@ -19,6 +53,8 @@ pub struct ServerConfig {
     pub public_relay: bool,
     /// Optional canonical wss/https URL shown by the public relay.
     pub public_url: Option<String>,
+    /// Behind a reverse proxy that sets `X-Forwarded-For` (`TRUST_PROXY=1|true`).
+    pub trust_proxy: bool,
     pub idle_timeout_ms: u64,
     pub max_session_ms: u64,
     pub loop_guard_limit: usize,
@@ -28,6 +64,12 @@ pub struct ServerConfig {
     pub discord_client_id: Option<String>,
     pub discord_client_secret: Option<String>,
     pub discord_oauth_redirect_uri: Option<String>,
+    pub github_client_id: Option<String>,
+    pub github_client_secret: Option<String>,
+    pub github_oauth_redirect_uri: Option<String>,
+    pub google_client_id: Option<String>,
+    pub google_client_secret: Option<String>,
+    pub google_oauth_redirect_uri: Option<String>,
 }
 
 impl ServerConfig {
@@ -89,6 +131,12 @@ impl ServerConfig {
             db_path: non_empty("DB_PATH").unwrap_or_else(default_db_path),
             public_relay,
             public_url: non_empty("PUBLIC_URL"),
+            trust_proxy: get("TRUST_PROXY")
+                .map(|v| {
+                    let v = v.trim().to_ascii_lowercase();
+                    v == "1" || v == "true"
+                })
+                .unwrap_or(false),
             idle_timeout_ms: positive("IDLE_TIMEOUT_MS", DEFAULT_IDLE_TIMEOUT_MS)?,
             max_session_ms: positive("MAX_SESSION_MS", DEFAULT_MAX_SESSION_MS)?,
             loop_guard_limit: positive("LOOP_GUARD_LIMIT", DEFAULT_LOOP_GUARD_LIMIT as u64)? as usize,
@@ -102,12 +150,46 @@ impl ServerConfig {
             discord_client_id: non_empty("DISCORD_CLIENT_ID"),
             discord_client_secret: non_empty("DISCORD_CLIENT_SECRET"),
             discord_oauth_redirect_uri: non_empty("DISCORD_OAUTH_REDIRECT_URI"),
+            github_client_id: non_empty("GITHUB_CLIENT_ID"),
+            github_client_secret: non_empty("GITHUB_CLIENT_SECRET"),
+            github_oauth_redirect_uri: non_empty("GITHUB_OAUTH_REDIRECT_URI"),
+            google_client_id: non_empty("GOOGLE_CLIENT_ID"),
+            google_client_secret: non_empty("GOOGLE_CLIENT_SECRET"),
+            google_oauth_redirect_uri: non_empty("GOOGLE_OAUTH_REDIRECT_URI"),
         })
     }
 
-    /// Discord OAuth2 login is available only when both client id and secret are configured.
+    /// Client id and secret of `provider`, only when both are set.
+    pub fn provider_credentials(&self, provider: ProviderId) -> Option<(&str, &str)> {
+        let (id, secret) = match provider {
+            ProviderId::Github => (&self.github_client_id, &self.github_client_secret),
+            ProviderId::Google => (&self.google_client_id, &self.google_client_secret),
+            ProviderId::Discord => (&self.discord_client_id, &self.discord_client_secret),
+        };
+        Some((id.as_deref()?, secret.as_deref()?))
+    }
+
+    /// Explicit `<ID>_OAUTH_REDIRECT_URI` override, if any.
+    pub fn provider_redirect_override(&self, provider: ProviderId) -> Option<&str> {
+        match provider {
+            ProviderId::Github => self.github_oauth_redirect_uri.as_deref(),
+            ProviderId::Google => self.google_oauth_redirect_uri.as_deref(),
+            ProviderId::Discord => self.discord_oauth_redirect_uri.as_deref(),
+        }
+    }
+
+    pub fn provider_enabled(&self, provider: ProviderId) -> bool {
+        self.provider_credentials(provider).is_some()
+    }
+
+    /// Configured providers (client id and secret both set), in display order.
+    pub fn providers(&self) -> Vec<ProviderId> {
+        ProviderId::ALL.into_iter().filter(|p| self.provider_enabled(*p)).collect()
+    }
+
+    /// OAuth sign-in is available when at least one provider is configured.
     pub fn oauth_enabled(&self) -> bool {
-        self.discord_client_id.is_some() && self.discord_client_secret.is_some()
+        ProviderId::ALL.into_iter().any(|p| self.provider_enabled(p))
     }
 
     /// Defaults with an in-memory database; for tests and embedding.
@@ -200,6 +282,37 @@ mod tests {
         assert!(!cfg(&[("DISCORD_CLIENT_ID", ""), ("DISCORD_CLIENT_SECRET", "s")])
             .unwrap()
             .oauth_enabled());
+    }
+
+    #[test]
+    fn providers_are_listed_when_configured() {
+        assert!(cfg(&[]).unwrap().providers().is_empty());
+        let c = cfg(&[
+            ("GOOGLE_CLIENT_ID", "g"),
+            ("GOOGLE_CLIENT_SECRET", "gs"),
+            ("GITHUB_CLIENT_ID", "h"),
+            ("GITHUB_CLIENT_SECRET", "hs"),
+            ("GITHUB_OAUTH_REDIRECT_URI", "https://x/gh"),
+            ("DISCORD_CLIENT_ID", "d"),
+        ])
+        .unwrap();
+        assert!(c.oauth_enabled());
+        assert_eq!(c.providers(), [ProviderId::Github, ProviderId::Google]);
+        assert_eq!(c.provider_credentials(ProviderId::Github), Some(("h", "hs")));
+        assert_eq!(c.provider_credentials(ProviderId::Discord), None);
+        assert_eq!(c.provider_redirect_override(ProviderId::Github), Some("https://x/gh"));
+        assert_eq!(c.provider_redirect_override(ProviderId::Google), None);
+        assert!(cfg(&[("GITHUB_CLIENT_ID", "h")]).unwrap().providers().is_empty());
+        assert!(!cfg(&[("GOOGLE_CLIENT_SECRET", "s")]).unwrap().oauth_enabled());
+    }
+
+    #[test]
+    fn provider_ids_round_trip() {
+        for p in ProviderId::ALL {
+            assert_eq!(ProviderId::parse(p.as_str()), Some(p));
+        }
+        assert_eq!(ProviderId::parse("facebook"), None);
+        assert_eq!(ProviderId::parse("GitHub"), None);
     }
 
     #[test]

@@ -42,7 +42,7 @@ pub async fn ws_handler(
     headers: HeaderMap,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
-    let ip = client_ip(&headers, addr);
+    let ip = client_ip(&state.config, &headers, addr);
 
     if state.ws_rate_limiter.is_limited(&ip) {
         state.store.audit("unknown", "link:rate-limited", Some(&ip));

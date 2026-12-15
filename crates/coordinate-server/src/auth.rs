@@ -48,7 +48,11 @@ pub struct AuthRateLimiter {
     failures: Mutex<HashMap<String, Vec<Instant>>>,
     max_attempts: usize,
     window: Duration,
+    max_keys: usize,
 }
+
+/// Upper bound on distinct tracked keys; beyond it the stalest key is evicted.
+const MAX_LIMITER_KEYS: usize = 10_000;
 
 impl AuthRateLimiter {
     pub fn new(max_attempts: usize, window_ms: u64) -> Self {
@@ -56,6 +60,33 @@ impl AuthRateLimiter {
             failures: Mutex::new(HashMap::new()),
             max_attempts,
             window: Duration::from_millis(window_ms),
+            max_keys: MAX_LIMITER_KEYS,
+        }
+    }
+
+    /// Same limiter with a custom key cap (at least 1).
+    pub fn with_max_keys(mut self, max_keys: usize) -> Self {
+        self.max_keys = max_keys.max(1);
+        self
+    }
+
+    /// Number of keys currently tracked.
+    pub fn tracked_keys(&self) -> usize {
+        self.lock().len()
+    }
+
+    /// Makes room for one new key: drops keys whose window has fully passed, then, if the map is
+    /// still full, the key whose latest attempt is oldest.
+    fn make_room(&self, map: &mut HashMap<String, Vec<Instant>>, key: &str, now: Instant) {
+        if map.len() < self.max_keys || map.contains_key(key) {
+            return;
+        }
+        map.retain(|_, list| list.last().is_some_and(|ts| now.saturating_duration_since(*ts) < self.window));
+        if map.len() >= self.max_keys {
+            let stalest = map.iter().min_by_key(|(_, list)| list.last().copied()).map(|(k, _)| k.clone());
+            if let Some(k) = stalest {
+                map.remove(&k);
+            }
         }
     }
 
@@ -89,6 +120,7 @@ impl AuthRateLimiter {
     pub fn record_failure_at(&self, key: &str, now: Instant) {
         let mut map = self.lock();
         self.prune(&mut map, key, now);
+        self.make_room(&mut map, key, now);
         map.entry(key.to_string()).or_default().push(now);
     }
 
@@ -106,6 +138,7 @@ impl AuthRateLimiter {
         if self.prune(&mut map, key, now) >= self.max_attempts {
             return false;
         }
+        self.make_room(&mut map, key, now);
         map.entry(key.to_string()).or_default().push(now);
         true
     }
@@ -176,6 +209,25 @@ mod tests {
         assert!(!rl.is_limited("other"));
         rl.reset("ip");
         assert!(!rl.is_limited("ip"));
+    }
+
+    #[test]
+    fn rate_limiter_key_count_is_bounded() {
+        let rl = AuthRateLimiter::new(2, 60_000).with_max_keys(3);
+        let t0 = Instant::now();
+        for (i, key) in ["a", "b", "c", "d", "e"].iter().enumerate() {
+            assert!(rl.check_and_record_at(key, t0 + Duration::from_millis(i as u64)));
+            assert!(rl.tracked_keys() <= 3);
+        }
+        assert_eq!(rl.tracked_keys(), 3);
+        // The stalest keys were evicted, the newest survive and stay limited.
+        let now = t0 + Duration::from_millis(10);
+        assert!(rl.check_and_record_at("e", now));
+        assert!(!rl.check_and_record_at("e", now));
+        // Expired keys are swept before anything live is evicted.
+        let later = t0 + Duration::from_secs(120);
+        assert!(rl.check_and_record_at("f", later));
+        assert_eq!(rl.tracked_keys(), 1);
     }
 
     #[test]

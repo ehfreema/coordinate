@@ -29,9 +29,12 @@ const MAX_INVITE_CODE_LENGTH: usize = 128;
 const MAX_BODY_BYTES: usize = 16 * 1024;
 const RELAY_RATE_LIMIT_MAX: usize = 20;
 const RELAY_RATE_LIMIT_WINDOW_MS: u64 = 10 * 60 * 1000;
+const OAUTH_RATE_LIMIT_MAX: usize = 30;
+const OAUTH_RATE_LIMIT_WINDOW_MS: u64 = 10 * 60 * 1000;
 
 const CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
-connect-src 'self'; img-src 'self' data:; form-action 'self'";
+connect-src 'self'; img-src 'self' data: https://avatars.githubusercontent.com https://*.googleusercontent.com \
+https://cdn.discordapp.com; form-action 'self'";
 
 /// Shared server state.
 pub struct AppState {
@@ -42,8 +45,22 @@ pub struct AppState {
     pub ws_rate_limiter: AuthRateLimiter,
     /// Public Relay onboarding requests per client IP.
     pub relay_rate_limiter: AuthRateLimiter,
-    /// Base URL of the Discord API/website (overridable so tests can use a mock server).
+    /// `/auth/<id>` and `/auth/<id>/callback` requests per client IP.
+    pub oauth_rate_limiter: AuthRateLimiter,
+    // Provider base URLs. Fixed at construction (never read from the environment) so only code
+    // embedding the server, such as tests pointing at a mock provider, can change them.
+    /// Discord API/website.
     pub discord_api_base: String,
+    /// GitHub consent and token endpoints.
+    pub github_web_base: String,
+    /// GitHub REST API (`/user`).
+    pub github_api_base: String,
+    /// Google consent endpoint.
+    pub google_accounts_base: String,
+    /// Google token endpoint.
+    pub google_token_base: String,
+    /// Google OpenID Connect userinfo endpoint.
+    pub google_userinfo_base: String,
     pub http_client: reqwest::Client,
 }
 
@@ -52,6 +69,8 @@ impl AppState {
         let ws_rate_limiter = AuthRateLimiter::new(config.auth_rate_limit_max, config.auth_rate_limit_window_ms);
         let http_client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
+            // Never follow redirects with credentials attached.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_default();
         Self {
@@ -60,7 +79,13 @@ impl AppState {
             board,
             ws_rate_limiter,
             relay_rate_limiter: AuthRateLimiter::new(RELAY_RATE_LIMIT_MAX, RELAY_RATE_LIMIT_WINDOW_MS),
+            oauth_rate_limiter: AuthRateLimiter::new(OAUTH_RATE_LIMIT_MAX, OAUTH_RATE_LIMIT_WINDOW_MS),
             discord_api_base: "https://discord.com".to_string(),
+            github_web_base: "https://github.com".to_string(),
+            github_api_base: "https://api.github.com".to_string(),
+            google_accounts_base: "https://accounts.google.com".to_string(),
+            google_token_base: "https://oauth2.googleapis.com".to_string(),
+            google_userinfo_base: "https://openidconnect.googleapis.com".to_string(),
             http_client,
         }
     }
@@ -70,11 +95,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     let mut router = Router::new()
         .route("/health", get(health))
         .route("/link", get(ws::ws_handler))
-        .route("/auth/discord", get(oauth::login))
-        .route("/auth/discord/bot", get(oauth::bot_install))
-        .route("/auth/discord/callback", get(oauth::callback))
+        .route("/auth/providers", get(oauth::providers))
         .route("/auth/me", get(oauth::me))
-        .route("/auth/logout", post(oauth::logout));
+        .route("/auth/logout", post(oauth::logout))
+        .route("/auth/discord/bot", get(oauth::bot_install))
+        .route("/auth/{provider}", get(oauth::login))
+        .route("/auth/{provider}/callback", get(oauth::callback));
 
     if state.config.public_relay {
         let relay = Router::new()
@@ -121,11 +147,25 @@ impl<S: Send + Sync> FromRequestParts<S> for MaybeAddr {
     }
 }
 
-/// `x-forwarded-for` first token, else the socket peer address, else `"unknown"`.
-pub fn client_ip(headers: &HeaderMap, addr: Option<SocketAddr>) -> String {
-    first_header(headers, "x-forwarded-for")
-        .or_else(|| addr.map(|a| a.ip().to_string()))
-        .unwrap_or_else(|| "unknown".to_string())
+/// The rate-limit key of a client: the socket peer address.
+///
+/// With `TRUST_PROXY` the proxy's own `X-Forwarded-For` entry (the last one, which the proxy
+/// appended itself) is used instead. Earlier entries are client-supplied and never trusted. An
+/// entry that is not an IP address falls back to the peer address, so keys stay short and bounded.
+pub fn client_ip(config: &ServerConfig, headers: &HeaderMap, addr: Option<SocketAddr>) -> String {
+    let peer = addr.map(|a| a.ip().to_string()).unwrap_or_else(|| "unknown".to_string());
+    if !config.trust_proxy {
+        return peer;
+    }
+    headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .next_back()
+        .and_then(|hop| hop.trim().parse::<std::net::IpAddr>().ok())
+        .map(|ip| ip.to_string())
+        .unwrap_or(peer)
 }
 
 fn derive_server_url(headers: &HeaderMap, public_url: Option<&str>) -> String {
@@ -188,7 +228,7 @@ fn no_store_json(status: StatusCode, body: Value) -> Response {
 }
 
 fn rate_limited(state: &AppState, headers: &HeaderMap, addr: Option<SocketAddr>) -> Option<Response> {
-    let ip = client_ip(headers, addr);
+    let ip = client_ip(&state.config, headers, addr);
     if state.relay_rate_limiter.check_and_record(&ip) {
         None
     } else {
@@ -278,7 +318,12 @@ async fn create_workspace(
         Err(r) => return r,
     };
 
-    let session = oauth::current_oauth_session(&headers, &state.store);
+    let session = oauth::current_oauth_session(&headers, &state);
+    if session.is_some() {
+        if let Err(r) = oauth::check_same_origin(&headers, &state) {
+            return r;
+        }
+    }
     let owner_id = session
         .as_ref()
         .map(|s| s.discord_user_id.clone())
@@ -348,7 +393,13 @@ async fn join_workspace(
         }
         Err(e) => return internal_error("find_workspace_by_invite_code_hash", e),
     };
-    let owner_id = oauth::current_oauth_session(&headers, &state.store)
+    let session = oauth::current_oauth_session(&headers, &state);
+    if session.is_some() {
+        if let Err(r) = oauth::check_same_origin(&headers, &state) {
+            return r;
+        }
+    }
+    let owner_id = session
         .map(|s| s.discord_user_id)
         .unwrap_or_else(|| format!("owner_{}", random_hex(8)));
     let peer = match issue_peer(&state, &headers, &owner_id, &display_name, &workspace.workspace_id) {
@@ -379,9 +430,12 @@ async fn mint_peer(
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
-    let Some(session) = oauth::current_oauth_session(&headers, &state.store) else {
-        return json_error(StatusCode::UNAUTHORIZED, "Sign in with Discord first");
+    let Some(session) = oauth::current_oauth_session(&headers, &state) else {
+        return json_error(StatusCode::UNAUTHORIZED, "Sign in first");
     };
+    if let Err(r) = oauth::check_same_origin(&headers, &state) {
+        return r;
+    }
     let workspace = match state.store.get_workspace(&workspace_id) {
         Ok(w) => w,
         Err(e) => return internal_error("get_workspace", e),
