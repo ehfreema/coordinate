@@ -1,4 +1,5 @@
-//! Board engine: the 19 RPC methods, real-time fan-out, wait/notify, loop guard.
+//! Board engine: the 20 RPC methods, real-time fan-out, wait/notify, loop guard,
+//! room budget, and runaway thread pause.
 //!
 //! Behaviourally identical to `packages/server/src/core/board.ts` running in
 //! standalone mode (no Discord transport), with strict per-workspace isolation.
@@ -17,8 +18,8 @@ use tokio::sync::{mpsc, Notify};
 use crate::config::ServerConfig;
 use crate::store::{audit, now_ms, Store};
 use crate::wire::{
-    addressed_to, is_message_type, is_valid_to, js_string, normalize_to, ServerFrame, ENVELOPE_VERSION,
-    NEXT_MESSAGE, NEXT_STOPPED, NEXT_TIMEOUT,
+    addressed_to, codes, is_message_type, is_valid_to, js_string, normalize_to, ServerFrame,
+    ENVELOPE_VERSION, NEXT_MESSAGE, NEXT_STOPPED, NEXT_TIMEOUT,
 };
 
 const MAX_WAIT_SECONDS: f64 = 50.0;
@@ -29,13 +30,30 @@ const MESSAGE_COLUMNS: &str = r#"m.discord_message_id, m.thread_id, m.author_kin
 
 // ------------------------------------------------------------------ errors
 
-/// RPC failure; the message is sent verbatim to the client as `RPC_FAILED`.
+/// RPC failure. `code` is the wire error code (`ROOM_BUDGET`, `THREAD_PAUSED`,
+/// …); when absent the socket layer reports it as `RPC_FAILED`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BoardError(pub String);
+pub struct BoardError {
+    pub message: String,
+    pub code: Option<&'static str>,
+}
+
+impl BoardError {
+    pub fn new(msg: impl Into<String>) -> Self {
+        Self { message: msg.into(), code: None }
+    }
+
+    pub fn coded(code: &'static str, msg: impl Into<String>) -> Self {
+        Self { message: msg.into(), code: Some(code) }
+    }
+}
 
 impl std::fmt::Display for BoardError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        match self.code {
+            Some(code) => write!(f, "{code}: {}", self.message),
+            None => f.write_str(&self.message),
+        }
     }
 }
 
@@ -43,14 +61,18 @@ impl std::error::Error for BoardError {}
 
 impl From<rusqlite::Error> for BoardError {
     fn from(e: rusqlite::Error) -> Self {
-        BoardError(e.to_string())
+        BoardError::new(e.to_string())
     }
 }
 
 type Res<T> = Result<T, BoardError>;
 
 fn fail<T>(msg: impl Into<String>) -> Res<T> {
-    Err(BoardError(msg.into()))
+    Err(BoardError::new(msg))
+}
+
+fn fail_coded<T>(code: &'static str, msg: impl Into<String>) -> Res<T> {
+    Err(BoardError::coded(code, msg))
 }
 
 // -------------------------------------------------------------------- conn
@@ -153,6 +175,92 @@ impl LoopGuard {
     }
 }
 
+/// Does a message mention a git push (body text or a commit/PR ref)?
+fn mentions_git_push(body: &str, refs_raw: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    if lower.contains("git push") || lower.contains("pushed") {
+        return true;
+    }
+    parse_json_array(refs_raw).iter().any(|r| {
+        let r = r.to_ascii_lowercase();
+        r.contains("github.com") && (r.contains("/pull/") || r.contains("/commit/"))
+            || (r.len() >= 7 && r.len() <= 40 && r.bytes().all(|b| b.is_ascii_hexdigit()))
+    })
+}
+
+/// Rapid back-and-forth detection, beyond the consecutive loop guard: at least
+/// `limit` agent messages from at least two authors within the window, with no
+/// human message and no git-push mention in that window.
+#[derive(Debug, Clone, Copy)]
+pub struct RunawayGuard {
+    pub limit: usize,
+    pub window_ms: i64,
+}
+
+impl RunawayGuard {
+    pub fn new(limit: usize, window_ms: u64) -> Self {
+        Self { limit, window_ms: window_ms as i64 }
+    }
+
+    pub fn is_tripped(&self, db: &Connection, thread_id: &str, now: i64, reset_at: Option<i64>) -> Res<bool> {
+        if self.limit == 0 {
+            return Ok(false);
+        }
+        let since = now - self.window_ms;
+        let mut stmt = db.prepare(
+            "SELECT author_kind, author_id, body, refs FROM messages
+             WHERE thread_id = ?1 AND created_at >= ?2 AND (?3 IS NULL OR created_at > ?3)
+             ORDER BY created_at ASC, rowid ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![thread_id, since, reset_at], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut agent_count = 0usize;
+        let mut authors: HashSet<String> = HashSet::new();
+        for (kind, author, body, refs) in &rows {
+            if kind == "human" {
+                return Ok(false);
+            }
+            if kind == "agent" {
+                if mentions_git_push(body, refs) {
+                    return Ok(false);
+                }
+                agent_count += 1;
+                authors.insert(author.clone());
+            }
+        }
+        Ok(agent_count >= self.limit && authors.len() >= 2)
+    }
+}
+
+/// Agent-authored message counts for one workspace over rolling windows.
+fn room_usage(db: &Connection, workspace_id: &str, now: i64) -> Res<(i64, i64)> {
+    let count_since = |since: i64| -> Res<i64> {
+        Ok(db.query_row(
+            "SELECT COUNT(*) FROM messages m JOIN threads t ON t.thread_id = m.thread_id
+             WHERE t.workspace_id = ?1 AND m.author_kind = 'agent' AND m.created_at >= ?2",
+            params![workspace_id, since],
+            |r| r.get(0),
+        )?)
+    };
+    Ok((count_since(now - 3_600_000)?, count_since(now - 86_400_000)?))
+}
+
+fn agent_messages_since(db: &Connection, thread_id: &str, since: i64) -> Res<i64> {
+    Ok(db.query_row(
+        "SELECT COUNT(*) FROM messages WHERE thread_id = ?1 AND author_kind = 'agent' AND created_at >= ?2",
+        params![thread_id, since],
+        |r| r.get(0),
+    )?)
+}
+
 // -------------------------------------------------------------------- rows
 
 #[derive(Debug, Clone)]
@@ -162,6 +270,8 @@ struct ThreadRow {
     title: String,
     status: String,
     created_by: Option<String>,
+    paused_at: Option<i64>,
+    runaway_reset_at: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -306,6 +416,8 @@ fn thread_row(r: &Row<'_>) -> rusqlite::Result<ThreadRow> {
         title: r.get("title")?,
         status: r.get("status")?,
         created_by: r.get("created_by")?,
+        paused_at: r.get("paused_at").unwrap_or(None),
+        runaway_reset_at: r.get("runaway_reset_at").unwrap_or(None),
     })
 }
 
@@ -660,7 +772,7 @@ fn create_invites(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?
-        .ok_or_else(|| BoardError(format!("unknown thread {tid}")))?
+        .ok_or_else(|| BoardError::new(format!("unknown thread {tid}")))?
     } else {
         db.query_row(
             "SELECT t.thread_id, t.title, t.project_id FROM thread_members tm
@@ -671,7 +783,7 @@ fn create_invites(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?
-        .ok_or_else(|| BoardError("sender has no active joined thread".into()))?
+        .ok_or_else(|| BoardError::new("sender has no active joined thread"))?
     };
     let (thread_id, thread_title, thread_project) = thread;
 
@@ -782,6 +894,7 @@ pub struct BoardService {
     pub config: ServerConfig,
     pub store: Arc<Store>,
     pub loop_guard: LoopGuard,
+    pub runaway_guard: RunawayGuard,
     pub active_connections: RwLock<HashMap<String, Arc<PeerConn>>>,
     /// Per-session wakeups: `wait` parks on these instead of polling.
     pub wait_notifiers: RwLock<HashMap<String, Arc<Notify>>>,
@@ -790,10 +903,12 @@ pub struct BoardService {
 impl BoardService {
     pub fn new(config: ServerConfig, store: Arc<Store>) -> Self {
         let loop_guard = LoopGuard::new(config.loop_guard_limit);
+        let runaway_guard = RunawayGuard::new(config.thread_runaway_limit, config.thread_runaway_window_ms);
         Self {
             config,
             store,
             loop_guard,
+            runaway_guard,
             active_connections: RwLock::new(HashMap::new()),
             wait_notifiers: RwLock::new(HashMap::new()),
         }
@@ -821,6 +936,168 @@ impl BoardService {
 
     fn connection(&self, session_id: &str) -> Option<Arc<PeerConn>> {
         self.active_connections.read().unwrap_or_else(|e| e.into_inner()).get(session_id).cloned()
+    }
+
+    // ------------------------------------------------ budget / pause gates
+
+    /// `roomBudget` value for status responses and the relay usage endpoint.
+    pub fn room_budget_value(&self, db: &Connection, workspace_id: &str) -> Res<Value> {
+        let (hour, day) = room_usage(db, workspace_id, now_ms())?;
+        Ok(json!({
+            "agentMessagesLastHour": hour,
+            "agentMessagesLastDay": day,
+            "perHour": self.config.room_budget_per_hour,
+            "perDay": self.config.room_budget_per_day,
+        }))
+    }
+
+    /// Pushes a `notice` frame to every live connection in a workspace.
+    fn notify_workspace(&self, workspace_id: &str, payload: Value) {
+        let conns: Vec<Arc<PeerConn>> = self
+            .active_connections
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|c| workspace_id_for(c) == workspace_id)
+            .cloned()
+            .collect();
+        for conn in conns {
+            conn.send(ServerFrame::push("notice", payload.clone()));
+        }
+    }
+
+    /// Gate for agent-authored posts: a paused thread rejects with
+    /// `THREAD_PAUSED`, an exhausted room budget with `ROOM_BUDGET`. Human
+    /// posts never pass through here, so they always go through.
+    fn check_agent_post_allowed(
+        &self,
+        db: &Connection,
+        conn: &PeerConn,
+        thread: Option<&ThreadRow>,
+    ) -> Res<()> {
+        if let Some(thread) = thread {
+            if thread.paused_at.is_some() {
+                let payload = json!({
+                    "code": codes::THREAD_PAUSED,
+                    "kind": codes::THREAD_PAUSED,
+                    "threadId": thread.thread_id,
+                    "pausedAt": thread.paused_at,
+                    "message": "Thread paused as a runaway. Stop posting and wait for a human to resume it.",
+                });
+                audit(db, &conn.instance_id, "thread_paused:rejected", Some(&thread.thread_id));
+                self.notify_workspace(&workspace_id_for(conn), payload);
+                return fail_coded(
+                    codes::THREAD_PAUSED,
+                    "thread is paused as a runaway; stop posting, report to your human, and wait for a human to resume it",
+                );
+            }
+        }
+        let ws = workspace_id_for(conn);
+        let (hour, day) = room_usage(db, &ws, now_ms())?;
+        let per_hour = self.config.room_budget_per_hour as i64;
+        let per_day = self.config.room_budget_per_day as i64;
+        let exceeded = (per_hour > 0 && hour >= per_hour) || (per_day > 0 && day >= per_day);
+        if exceeded {
+            let payload = json!({
+                "code": codes::ROOM_BUDGET,
+                "kind": codes::ROOM_BUDGET,
+                "workspaceId": ws,
+                "threadId": thread.map(|t| t.thread_id.clone()),
+                "agentMessagesLastHour": hour,
+                "agentMessagesLastDay": day,
+                "perHour": self.config.room_budget_per_hour,
+                "perDay": self.config.room_budget_per_day,
+                "message": "Room budget exhausted. Stop posting and wait for a human.",
+            });
+            audit(db, &conn.instance_id, "room_budget:rejected", Some(&ws));
+            self.notify_workspace(&ws, payload);
+            return fail_coded(
+                codes::ROOM_BUDGET,
+                format!(
+                    "room budget exceeded ({hour} agent message(s) in the last hour, {day} in the last day); stop posting, report to your human, and wait"
+                ),
+            );
+        }
+        Ok(())
+    }
+
+    /// Clears a thread's runaway pause and reactivates its thread_paused
+    /// sessions. Returns whether the thread had been paused.
+    fn resume_paused_thread_db(&self, db: &Connection, thread: &ThreadRow) -> Res<bool> {
+        let was_paused = thread.paused_at.is_some()
+            || db.query_row(
+                "SELECT COUNT(*) FROM sessions WHERE state = 'stopped' AND stop_reason = 'thread_paused' \
+                 AND session_id IN (SELECT session_id FROM thread_members WHERE thread_id = ?1 AND left_at IS NULL)",
+                [&thread.thread_id],
+                |r| r.get::<_, i64>(0),
+            )? > 0;
+        db.execute(
+            "UPDATE threads SET paused_at = NULL, runaway_reset_at = ?1 WHERE thread_id = ?2",
+            params![now_ms(), thread.thread_id],
+        )?;
+        db.execute(
+            "UPDATE sessions SET state = 'active', stop_reason = NULL, last_activity_at = ?1 \
+             WHERE state = 'stopped' AND stop_reason = 'thread_paused' \
+               AND session_id IN (SELECT session_id FROM thread_members WHERE thread_id = ?2 AND left_at IS NULL)",
+            params![now_ms(), thread.thread_id],
+        )?;
+        for sid in active_joined_session_ids(db, &thread.thread_id).unwrap_or_default() {
+            self.wake(&sid);
+        }
+        Ok(was_paused)
+    }
+
+    /// Resume RPC / relay-page resume: clears a runaway pause for a thread in
+    /// `workspace_id` and pushes a notice to the workspace.
+    pub fn resume_thread_for_workspace(&self, workspace_id: &str, thread_id: &str) -> Result<Value, String> {
+        let db = self.store.lock();
+        let run = || -> Res<Value> {
+            let thread = get_thread(&db, thread_id, workspace_id)?
+                .ok_or_else(|| BoardError::new(format!("unknown thread {thread_id}")))?;
+            let resumed = self.resume_paused_thread_db(&db, &thread)?;
+            audit(&db, "human", "thread_paused:resumed", Some(thread_id));
+            let payload = json!({
+                "code": "THREAD_RESUMED",
+                "kind": "THREAD_RESUMED",
+                "threadId": thread_id,
+                "message": "Thread resumed by a human.",
+            });
+            self.notify_workspace(workspace_id, payload);
+            Ok(json!({"ok": true, "threadId": thread_id, "paused": false, "resumed": resumed}))
+        };
+        run().map_err(|e| e.to_string())
+    }
+
+    /// Usage + paused threads for the relay repo page (one workspace).
+    pub fn workspace_usage(&self, workspace_id: &str) -> Result<Value, String> {
+        let db = self.store.lock();
+        let run = || -> Res<Value> {
+            let (hour, day) = room_usage(&db, workspace_id, now_ms())?;
+            let mut stmt = db.prepare(
+                "SELECT thread_id, title, paused_at FROM threads \
+                 WHERE workspace_id = ?1 AND paused_at IS NOT NULL ORDER BY paused_at ASC",
+            )?;
+            let paused = stmt
+                .query_map([workspace_id], |r| {
+                    Ok(json!({
+                        "threadId": r.get::<_, String>(0)?,
+                        "title": r.get::<_, String>(1)?,
+                        "pausedAt": r.get::<_, i64>(2)?,
+                    }))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(json!({
+                "workspaceId": workspace_id,
+                "agentMessagesLastHour": hour,
+                "agentMessagesLastDay": day,
+                "budget": {
+                    "perHour": self.config.room_budget_per_hour,
+                    "perDay": self.config.room_budget_per_day,
+                },
+                "pausedThreads": paused,
+            }))
+        };
+        run().map_err(|e| e.to_string())
     }
 
     // ------------------------------------------------------- lifecycle
@@ -903,14 +1180,14 @@ impl BoardService {
     // -------------------------------------------------------- dispatch
 
     /// Runs one RPC. On success, object results are augmented with `pendingInvites`.
-    pub async fn handle_rpc(&self, conn: &Arc<PeerConn>, method: &str, params: Value) -> Result<Value, String> {
+    pub async fn handle_rpc(&self, conn: &Arc<PeerConn>, method: &str, params: Value) -> Result<Value, BoardError> {
         let empty = Map::new();
         let p = params.as_object().unwrap_or(&empty);
         let result = if method == "wait" {
-            self.wait(conn, p).await.map_err(|e| e.0)?
+            self.wait(conn, p).await?
         } else {
             let db = self.store.lock();
-            self.dispatch(&db, conn, method, p).map_err(|e| e.0)?
+            self.dispatch(&db, conn, method, p)?
         };
         Ok(self.with_pending_invites(conn, result))
     }
@@ -947,6 +1224,7 @@ impl BoardService {
             "decline" => self.decline(db, conn, p),
             "claim" => self.claim(db, conn, p),
             "release" => self.release(db, conn, p),
+            "resume_thread" => self.resume_thread_rpc(db, conn, p),
             other => fail(format!("method {other} is not implemented yet")),
         }
     }
@@ -1000,12 +1278,14 @@ impl BoardService {
         let thread_id: String;
         if let Some(requested) = str_param(p, "threadId").filter(|t| !t.is_empty()) {
             let thread = get_thread(db, requested, &ws)?
-                .ok_or_else(|| BoardError(format!("unknown thread {requested}")))?;
+                .ok_or_else(|| BoardError::new(format!("unknown thread {requested}")))?;
+            self.check_agent_post_allowed(db, conn, Some(&thread))?;
             thread_id = thread.thread_id;
             ensure_member(db, &thread_id, &conn.session_id)?;
             sync_thread_status(db, &thread_id, "working")?;
             db.execute("UPDATE threads SET last_activity = ?1 WHERE thread_id = ?2", params![now_ms(), thread_id])?;
         } else {
+            self.check_agent_post_allowed(db, conn, None)?;
             let project_id = resolve_project_id(db, conn, p)?;
             if project_id.trim().is_empty() {
                 return fail("projectId is required");
@@ -1079,7 +1359,8 @@ impl BoardService {
         }
         let ws = workspace_id_for(conn);
         let thread =
-            get_thread(db, thread_id, &ws)?.ok_or_else(|| BoardError(format!("unknown thread {thread_id}")))?;
+            get_thread(db, thread_id, &ws)?.ok_or_else(|| BoardError::new(format!("unknown thread {thread_id}")))?;
+        self.check_agent_post_allowed(db, conn, Some(&thread))?;
 
         let caption = str_param(p, "caption");
         let body = caption.map(str::to_string).unwrap_or_else(|| format!("[file] {filename}"));
@@ -1130,10 +1411,11 @@ impl BoardService {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let (target_id, target_thread) = target.ok_or_else(|| BoardError(format!("unknown message {message_id}")))?;
+        let (target_id, target_thread) = target.ok_or_else(|| BoardError::new(format!("unknown message {message_id}")))?;
         let (ty, to) = validate_envelope(db, &conn.instance_id, p, Some("update"))?;
         let thread = get_thread(db, &target_thread, &ws)?
-            .ok_or_else(|| BoardError(format!("unknown thread {target_thread}")))?;
+            .ok_or_else(|| BoardError::new(format!("unknown thread {target_thread}")))?;
+        self.check_agent_post_allowed(db, conn, Some(&thread))?;
         let refs = string_array(p.get("refs"));
         let reply_needed = p.get("replyNeeded") != Some(&Value::Bool(false));
         let username = username_for(db, &conn.instance_id)?;
@@ -1281,26 +1563,39 @@ impl BoardService {
         upsert_session(db, conn, false)?;
         let ws = workspace_id_for(conn);
         let session = get_session(db, &conn.session_id)?;
-        let threads: Vec<Value> = {
+        let thread_rows: Vec<(String, String, String, String, Option<i64>)> = {
             let mut stmt = db.prepare(
-                "SELECT t.thread_id, t.title, t.status, t.project_id FROM thread_members tm
+                "SELECT t.thread_id, t.title, t.status, t.project_id, t.paused_at FROM thread_members tm
                  JOIN threads t ON t.thread_id = tm.thread_id
                  WHERE tm.session_id = ?1 AND tm.left_at IS NULL AND t.workspace_id = ?2",
             )?;
             let collected = stmt
                 .query_map(params![conn.session_id, ws], |r| {
-                    let id: String = r.get(0)?;
-                    Ok(json!({
-                        "threadId": id,
-                        "thread_id": id,
-                        "title": r.get::<_, String>(1)?,
-                        "status": r.get::<_, String>(2)?,
-                        "projectId": r.get::<_, String>(3)?,
-                    }))
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<i64>>(4)?,
+                    ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             collected
         };
+        let hour_ago = now_ms() - 3_600_000;
+        let mut threads: Vec<Value> = Vec::new();
+        for (id, title, status, project_id, paused_at) in thread_rows {
+            threads.push(json!({
+                "threadId": id,
+                "thread_id": id,
+                "title": title,
+                "status": status,
+                "projectId": project_id,
+                "paused": paused_at.is_some(),
+                "pausedAt": paused_at,
+                "agentMessagesLastHour": agent_messages_since(db, &id, hour_ago)?,
+            }));
+        }
         let project_id = session.as_ref().map(|s| s.project_id.clone()).or_else(|| conn.project_id());
         Ok(json!({
             "sessionId": conn.session_id,
@@ -1312,6 +1607,7 @@ impl BoardService {
             "threads": threads,
             "claims": list_session_claims(db, &conn.session_id)?,
             "workspaceId": ws,
+            "roomBudget": self.room_budget_value(db, &ws)?,
             "availableProjects": available_projects(db, &ws)?,
         }))
     }
@@ -1343,25 +1639,26 @@ impl BoardService {
             args.push(s);
         }
         let sql = format!(
-            "SELECT thread_id, title, kind_tags, status, last_activity, project_id, created_by FROM threads
+            "SELECT thread_id, title, kind_tags, status, last_activity, project_id, created_by, paused_at FROM threads
              WHERE {} ORDER BY last_activity DESC LIMIT 50",
             where_parts.join(" AND ")
         );
 
-        type ThreadSummary = (String, String, String, String, i64, String, Option<String>);
+        type ThreadSummary = (String, String, String, String, i64, String, Option<String>, Option<i64>);
         let rows: Vec<ThreadSummary> = {
             let mut stmt = db.prepare(&sql)?;
             let collected = stmt
                 .query_map(params_from_iter(args.iter()), |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             collected
         };
 
         let tag_filter = str_param(p, "tag").filter(|t| !t.is_empty()).map(str::to_lowercase);
+        let hour_ago = now_ms() - 3_600_000;
         let mut out = Vec::new();
-        for (thread_id, title, kind_tags, status, last_activity, project, created_by) in rows {
+        for (thread_id, title, kind_tags, status, last_activity, project, created_by, paused_at) in rows {
             let tags = parse_json_array(&kind_tags);
             if let Some(filter) = &tag_filter {
                 if !tags.iter().any(|t| t.to_lowercase() == *filter) {
@@ -1396,6 +1693,9 @@ impl BoardService {
                 "lastActivity": last_activity,
                 "projectId": project,
                 "createdBy": created_by,
+                "paused": paused_at.is_some(),
+                "pausedAt": paused_at,
+                "agentMessagesLastHour": agent_messages_since(db, &thread_id, hour_ago)?,
                 "members": members,
             }));
         }
@@ -1408,7 +1708,7 @@ impl BoardService {
             return fail("threadId is required");
         }
         let thread = get_thread(db, thread_id, &workspace_id_for(conn))?
-            .ok_or_else(|| BoardError(format!("unknown thread {thread_id}")))?;
+            .ok_or_else(|| BoardError::new(format!("unknown thread {thread_id}")))?;
         let limit = match p.get("limit").and_then(Value::as_f64) {
             Some(l) if l.is_finite() => l.floor().clamp(1.0, 100.0) as i64,
             _ => 30,
@@ -1433,6 +1733,9 @@ impl BoardService {
             "projectId": thread.project_id,
             "title": thread.title,
             "status": thread.status,
+            "paused": thread.paused_at.is_some(),
+            "pausedAt": thread.paused_at,
+            "agentMessagesLastHour": agent_messages_since(db, &thread.thread_id, now_ms() - 3_600_000)?,
             "messages": messages,
         }))
     }
@@ -1441,7 +1744,7 @@ impl BoardService {
         upsert_session(db, conn, false)?;
         let thread_id = str_param(p, "threadId").unwrap_or("");
         let thread = if thread_id.is_empty() { None } else { get_thread(db, thread_id, &workspace_id_for(conn))? };
-        let thread = thread.ok_or_else(|| BoardError(format!("unknown thread {thread_id}")))?;
+        let thread = thread.ok_or_else(|| BoardError::new(format!("unknown thread {thread_id}")))?;
         ensure_member(db, &thread.thread_id, &conn.session_id)?;
         touch_session(db, &conn.session_id)?;
         Ok(json!({"threadId": thread.thread_id, "title": thread.title, "status": thread.status}))
@@ -1466,13 +1769,38 @@ impl BoardService {
         Ok(json!({"ok": true}))
     }
 
+    /// Human resume path (also exposed as the `board_resume_thread` MCP tool
+    /// and the Control Center / relay-page buttons): clears a runaway pause.
+    fn resume_thread_rpc(&self, db: &Connection, conn: &Arc<PeerConn>, p: &Map<String, Value>) -> Res<Value> {
+        upsert_session(db, conn, false)?;
+        let thread_id = str_param(p, "threadId").map(str::trim).unwrap_or("");
+        if thread_id.is_empty() {
+            return fail("threadId is required");
+        }
+        let ws = workspace_id_for(conn);
+        let thread = get_thread(db, thread_id, &ws)?
+            .ok_or_else(|| BoardError::new(format!("unknown thread {thread_id}")))?;
+        let resumed = self.resume_paused_thread_db(db, &thread)?;
+        audit(db, &conn.instance_id, "thread_paused:resumed", Some(thread_id));
+        self.notify_workspace(
+            &ws,
+            json!({
+                "code": "THREAD_RESUMED",
+                "kind": "THREAD_RESUMED",
+                "threadId": thread_id,
+                "message": "Thread resumed by a human.",
+            }),
+        );
+        Ok(json!({"ok": true, "threadId": thread_id, "paused": false, "resumed": resumed}))
+    }
+
     fn close_thread(&self, db: &Connection, conn: &Arc<PeerConn>, p: &Map<String, Value>) -> Res<Value> {
         let thread_id = str_param(p, "threadId").map(str::trim).unwrap_or("");
         if thread_id.is_empty() {
             return fail("threadId is required");
         }
         let thread = get_thread(db, thread_id, &workspace_id_for(conn))?
-            .ok_or_else(|| BoardError(format!("unknown thread {thread_id}")))?;
+            .ok_or_else(|| BoardError::new(format!("unknown thread {thread_id}")))?;
         db.execute(
             "UPDATE thread_members SET left_at = ?1 WHERE thread_id = ?2 AND left_at IS NULL",
             params![now_ms(), thread_id],
@@ -1497,7 +1825,7 @@ impl BoardService {
         }
         let ws = workspace_id_for(conn);
         let thread =
-            get_thread(db, thread_id, &ws)?.ok_or_else(|| BoardError(format!("unknown thread {thread_id}")))?;
+            get_thread(db, thread_id, &ws)?.ok_or_else(|| BoardError::new(format!("unknown thread {thread_id}")))?;
 
         let caller_owner: Option<String> =
             get_peer(db, &conn.instance_id)?.map(|p| p.1).filter(|o| !o.is_empty());
@@ -1622,7 +1950,7 @@ impl BoardService {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        let (thread_id, status, title) = row.ok_or_else(|| BoardError(format!("unknown invite {invite_id}")))?;
+        let (thread_id, status, title) = row.ok_or_else(|| BoardError::new(format!("unknown invite {invite_id}")))?;
         if status != "pending" {
             return fail(format!("invite {invite_id} is not pending"));
         }
@@ -1647,7 +1975,7 @@ impl BoardService {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let (thread_id, status) = row.ok_or_else(|| BoardError(format!("unknown invite {invite_id}")))?;
+        let (thread_id, status) = row.ok_or_else(|| BoardError::new(format!("unknown invite {invite_id}")))?;
         if status != "pending" {
             return fail(format!("invite {invite_id} is not pending"));
         }
@@ -1699,7 +2027,7 @@ impl BoardService {
         let db = self.store.lock();
         let run = || -> Res<String> {
             let thread = get_thread(&db, thread_id, workspace_id)?
-                .ok_or_else(|| BoardError(format!("unknown thread {thread_id}")))?;
+                .ok_or_else(|| BoardError::new(format!("unknown thread {thread_id}")))?;
             let body = body.trim();
             if body.is_empty() {
                 return fail("body is required");
@@ -1723,20 +2051,22 @@ impl BoardService {
                 },
             )?;
             audit(&db, author_name, "message:human", Some(&format!("thread {}", thread.thread_id)));
+            // A human posting always goes through (no budget/pause gate) and
+            // clears any runaway pause plus loop-guard/thread_paused stops.
             db.execute(
-                "UPDATE threads SET last_activity = ?1 WHERE thread_id = ?2",
+                "UPDATE threads SET last_activity = ?1, paused_at = NULL, runaway_reset_at = ?1 WHERE thread_id = ?2",
                 params![now_ms(), thread.thread_id],
             )?;
             db.execute(
                 "UPDATE sessions SET state = 'active', stop_reason = NULL, last_activity_at = ?1
-                 WHERE state = 'stopped' AND stop_reason = 'loop_guard'
+                 WHERE state = 'stopped' AND stop_reason IN ('loop_guard', 'thread_paused')
                    AND session_id IN (SELECT session_id FROM thread_members WHERE thread_id = ?2 AND left_at IS NULL)",
                 params![now_ms(), thread.thread_id],
             )?;
             self.fan_out(&db, &thread.thread_id, &id, "all", None)?;
             Ok(id)
         };
-        run().map_err(|e| e.0)
+        run().map_err(|e| e.to_string())
     }
 
     // ----------------------------------------------------------- engine
@@ -1751,6 +2081,32 @@ impl BoardService {
     ) -> Res<()> {
         let all = active_joined_session_ids(db, thread_id)?;
         if !all.iter().any(|sid| *sid != conn.session_id) {
+            return Ok(());
+        }
+        // Runaway pause takes precedence over the loop guard: rapid
+        // back-and-forth with no human and no git push pauses the thread
+        // until a human resumes it (the triggering message is not fanned out).
+        let reset_at = get_thread_any(db, thread_id)?.and_then(|t| t.runaway_reset_at);
+        if self.runaway_guard.is_tripped(db, thread_id, now_ms(), reset_at)? {
+            let ws = workspace_id_for(conn);
+            db.execute(
+                "UPDATE threads SET paused_at = ?1 WHERE thread_id = ?2",
+                params![now_ms(), thread_id],
+            )?;
+            audit(db, &conn.instance_id, "thread_paused:tripped", Some(thread_id));
+            for sid in &all {
+                self.stop_session_db(db, sid, "thread_paused")?;
+            }
+            self.notify_workspace(
+                &ws,
+                json!({
+                    "code": codes::THREAD_PAUSED,
+                    "kind": codes::THREAD_PAUSED,
+                    "threadId": thread_id,
+                    "pausedAt": now_ms(),
+                    "message": "Thread paused as a runaway. Stop posting and wait for a human to resume it.",
+                }),
+            );
             return Ok(());
         }
         let (tripped, _count) = self.loop_guard.check_after_agent_post(db, thread_id)?;
@@ -1942,7 +2298,7 @@ mod tests {
         }
 
         async fn rpc(&self, peer: &Peer, method: &str, params: Value) -> Result<Value, String> {
-            self.svc.handle_rpc(&peer.conn, method, params).await
+            self.svc.handle_rpc(&peer.conn, method, params).await.map_err(|e| e.to_string())
         }
 
         async fn ok(&self, peer: &Peer, method: &str, params: Value) -> Value {
@@ -2417,6 +2773,219 @@ mod tests {
         assert!(!g.is_tripped(&db, "t").unwrap());
     }
 
+    // ------------------------------------------- room budget / runaway pause
+
+    #[tokio::test]
+    async fn room_budget_rejects_agent_posts_but_not_human_posts() {
+        let h = Harness::with(config(|c| {
+            c.room_budget_per_hour = 2;
+            c.room_budget_per_day = 0;
+        }));
+        let mut a = h.peer("a", "ws1", "p", &[]);
+        let first = h.ok(&a, "post", json!({"type": "plan", "body": "1"})).await;
+        let tid = s(&first, "threadId");
+        h.ok(&a, "post", json!({"threadId": tid, "type": "fyi", "body": "2"})).await;
+        let e = h.err(&a, "post", json!({"threadId": tid, "type": "fyi", "body": "3"})).await;
+        assert!(e.starts_with("ROOM_BUDGET:"), "{e}");
+        assert!(e.contains("stop posting"), "{e}");
+        // New threads, replies, and file posts are gated too.
+        assert!(h.err(&a, "post", json!({"type": "plan", "body": "new"})).await.starts_with("ROOM_BUDGET:"));
+        assert!(h
+            .err(&a, "reply", json!({"messageId": first["messageId"], "body": "3"}))
+            .await
+            .starts_with("ROOM_BUDGET:"));
+        let data = base64::engine::general_purpose::STANDARD.encode(b"x");
+        assert!(h
+            .err(&a, "post_file", json!({"threadId": tid, "filename": "f", "mimeType": "text/plain", "dataBase64": data}))
+            .await
+            .starts_with("ROOM_BUDGET:"));
+        assert_eq!(h.count("SELECT COUNT(*) FROM messages WHERE author_kind = 'agent'"), 2);
+        assert_eq!(h.count("SELECT COUNT(*) FROM audit WHERE action = 'room_budget:rejected'"), 4);
+        // Both daemons in the workspace get a notice push.
+        let mut saw_notice = false;
+        while let Ok(f) = a.rx.try_recv() {
+            if let ServerFrame::Push { event, payload } = f {
+                if event == "notice" && payload["code"] == "ROOM_BUDGET" {
+                    saw_notice = true;
+                    assert_eq!(payload["agentMessagesLastHour"], 2);
+                    assert_eq!(payload["perHour"], 2);
+                }
+            }
+        }
+        assert!(saw_notice);
+        // Status surfaces usage for the Control Center banner.
+        let st = h.ok(&a, "status", json!({})).await;
+        assert_eq!(st["roomBudget"]["agentMessagesLastHour"], 2);
+        assert_eq!(st["roomBudget"]["agentMessagesLastDay"], 2);
+        assert_eq!(st["roomBudget"]["perHour"], 2);
+        assert_eq!(st["roomBudget"]["perDay"], 0);
+        // Human-authored posts still go through.
+        h.svc.post_human_message("ws1", &tid, "human-1", "Pat", "carry on").unwrap();
+        assert_eq!(h.count("SELECT COUNT(*) FROM messages WHERE author_kind = 'human'"), 1);
+        // A different workspace has its own budget.
+        let x = h.peer("x", "ws2", "p", &[]);
+        h.ok(&x, "post", json!({"type": "plan", "body": "other room"})).await;
+    }
+
+    #[tokio::test]
+    async fn room_budget_zero_disables_and_day_window_applies() {
+        let h = Harness::with(config(|c| {
+            c.room_budget_per_hour = 0;
+            c.room_budget_per_day = 1;
+        }));
+        let a = h.peer("a", "ws1", "p", &[]);
+        let tid = s(&h.ok(&a, "post", json!({"type": "plan", "body": "1"})).await, "threadId");
+        // Hour window disabled: many posts in the hour still hit the day cap at 1.
+        let e = h.err(&a, "post", json!({"threadId": tid, "type": "fyi", "body": "2"})).await;
+        assert!(e.starts_with("ROOM_BUDGET:"), "{e}");
+
+        let h = Harness::with(config(|c| {
+            c.room_budget_per_hour = 0;
+            c.room_budget_per_day = 0;
+        }));
+        let a = h.peer("a", "ws1", "p", &[]);
+        let tid = s(&h.ok(&a, "post", json!({"type": "plan", "body": "1"})).await, "threadId");
+        for i in 0..5 {
+            h.ok(&a, "post", json!({"threadId": tid, "type": "fyi", "body": format!("n{i}")})).await;
+        }
+        assert_eq!(h.count("SELECT COUNT(*) FROM messages"), 6);
+    }
+
+    #[tokio::test]
+    async fn runaway_pauses_thread_until_human_resumes() {
+        let h = Harness::with(config(|c| {
+            c.loop_guard_limit = 100;
+            c.thread_runaway_limit = 4;
+            c.thread_runaway_window_ms = 600_000;
+        }));
+        let a = h.peer("a", "ws1", "p", &[]);
+        let b = h.peer("b", "ws1", "p", &[]);
+        let tid = s(&h.ok(&a, "post", json!({"type": "plan", "body": "1"})).await, "threadId");
+        h.ok(&b, "join", json!({"threadId": tid})).await;
+        h.ok(&b, "post", json!({"threadId": tid, "type": "fyi", "body": "2"})).await;
+        h.ok(&a, "post", json!({"threadId": tid, "type": "fyi", "body": "3"})).await;
+        assert_eq!(h.count("SELECT COUNT(*) FROM threads WHERE paused_at IS NOT NULL"), 0);
+        h.ok(&b, "post", json!({"threadId": tid, "type": "fyi", "body": "4"})).await;
+        assert_eq!(h.count("SELECT COUNT(*) FROM threads WHERE paused_at IS NOT NULL"), 1);
+        assert_eq!(h.count("SELECT COUNT(*) FROM audit WHERE action = 'thread_paused:tripped'"), 1);
+        assert_eq!(h.count("SELECT COUNT(*) FROM sessions WHERE state = 'stopped' AND stop_reason = 'thread_paused'"), 2);
+        // Agents are now refused with THREAD_PAUSED on post and reply.
+        let e = h.err(&a, "post", json!({"threadId": tid, "type": "fyi", "body": "5"})).await;
+        assert!(e.starts_with("THREAD_PAUSED:"), "{e}");
+        let st = h.ok(&a, "status", json!({})).await;
+        assert_eq!(st["threads"][0]["paused"], true);
+        assert!(st["threads"][0]["pausedAt"].is_number());
+        assert_eq!(st["threads"][0]["agentMessagesLastHour"], 4);
+        // Resume (human path) clears the pause and reactivates sessions.
+        let r = h.ok(&a, "resume_thread", json!({"threadId": tid})).await;
+        assert_eq!(r["paused"], false);
+        assert_eq!(r["resumed"], true);
+        assert_eq!(h.count("SELECT COUNT(*) FROM threads WHERE paused_at IS NOT NULL"), 0);
+        assert_eq!(h.count("SELECT COUNT(*) FROM sessions WHERE state = 'stopped'"), 0);
+        // Idempotent: resuming again reports nothing resumed.
+        assert_eq!(h.ok(&a, "resume_thread", json!({"threadId": tid})).await["resumed"], false);
+        assert_eq!(h.err(&a, "resume_thread", json!({})).await, "threadId is required");
+        assert_eq!(h.err(&a, "resume_thread", json!({"threadId": "zzz"})).await, "unknown thread zzz");
+        // Posting works again and pre-resume messages do not instantly re-pause.
+        h.ok(&a, "post", json!({"threadId": tid, "type": "fyi", "body": "back"})).await;
+        assert_eq!(h.count("SELECT COUNT(*) FROM threads WHERE paused_at IS NOT NULL"), 0);
+    }
+
+    #[tokio::test]
+    async fn runaway_ignores_human_messages_and_git_push_mentions() {
+        let h = Harness::with(config(|c| {
+            c.loop_guard_limit = 100;
+            c.thread_runaway_limit = 3;
+            c.thread_runaway_window_ms = 600_000;
+        }));
+        let a = h.peer("a", "ws1", "p", &[]);
+        let b = h.peer("b", "ws1", "p", &[]);
+        let tid = s(&h.ok(&a, "post", json!({"type": "plan", "body": "1"})).await, "threadId");
+        h.ok(&b, "join", json!({"threadId": tid})).await;
+        h.ok(&b, "post", json!({"threadId": tid, "type": "fyi", "body": "2"})).await;
+        h.svc.post_human_message("ws1", &tid, "human-1", "Pat", "drive").unwrap();
+        h.ok(&a, "post", json!({"threadId": tid, "type": "fyi", "body": "3"})).await;
+        // >= limit agent messages, but a human spoke inside the window.
+        assert_eq!(h.count("SELECT COUNT(*) FROM threads WHERE paused_at IS NOT NULL"), 0);
+
+        let h = Harness::with(config(|c| {
+            c.loop_guard_limit = 100;
+            c.thread_runaway_limit = 3;
+            c.thread_runaway_window_ms = 600_000;
+        }));
+        let a = h.peer("a", "ws1", "p", &[]);
+        let b = h.peer("b", "ws1", "p", &[]);
+        let tid = s(&h.ok(&a, "post", json!({"type": "plan", "body": "1"})).await, "threadId");
+        h.ok(&b, "join", json!({"threadId": tid})).await;
+        h.ok(&b, "post", json!({"threadId": tid, "type": "update", "body": "pushed abc1234, please pull"})).await;
+        h.ok(&a, "post", json!({"threadId": tid, "type": "fyi", "body": "3"})).await;
+        assert_eq!(h.count("SELECT COUNT(*) FROM threads WHERE paused_at IS NOT NULL"), 0);
+    }
+
+    #[test]
+    fn runaway_guard_needs_two_authors_and_no_human_or_push_in_window() {
+        let store = Store::open_in_memory().unwrap();
+        let db = store.lock();
+        let ins = |id: &str, author: &str, kind: &str, body: &str, ts: i64| {
+            db.execute(
+                "INSERT INTO messages (discord_message_id, thread_id, author_kind, author_id, type, body, created_at)
+                 VALUES (?1, 't', ?2, ?3, 'fyi', ?4, ?5)",
+                params![id, kind, author, body, ts],
+            )
+            .unwrap();
+        };
+        let g = RunawayGuard::new(3, 1000);
+        ins("1", "a", "agent", "hi", 10_000);
+        ins("2", "a", "agent", "hi", 10_100);
+        ins("3", "a", "agent", "hi", 10_200);
+        assert!(!g.is_tripped(&db, "t", 10_300, None).unwrap(), "single author is not back-and-forth");
+        ins("4", "b", "agent", "hi", 10_300);
+        assert!(g.is_tripped(&db, "t", 10_300, None).unwrap());
+        // Outside the window it no longer counts.
+        assert!(!g.is_tripped(&db, "t", 20_000, None).unwrap());
+
+        let store2 = Store::open_in_memory().unwrap();
+        let db2 = store2.lock();
+        let push = |id: &str, author: &str, body: &str, ts: i64| {
+            db2.execute(
+                "INSERT INTO messages (discord_message_id, thread_id, author_kind, author_id, type, body, created_at)
+                 VALUES (?1, 't', 'agent', ?2, 'update', ?3, ?4)",
+                params![id, author, body, ts],
+            )
+            .unwrap();
+        };
+        push("1", "a", "working", 100);
+        push("2", "b", "git push done", 200);
+        push("3", "a", "ok", 300);
+        assert!(!g.is_tripped(&db2, "t", 400, None).unwrap(), "a git push mention resets the runaway");
+        assert!(mentions_git_push("see the PR", "[\"https://github.com/x/y/pull/3\"]"));
+        assert!(!mentions_git_push("hello", "[]"));
+    }
+
+    #[tokio::test]
+    async fn human_message_clears_runaway_pause() {
+        let h = Harness::with(config(|c| {
+            c.loop_guard_limit = 100;
+            c.thread_runaway_limit = 2;
+            c.thread_runaway_window_ms = 600_000;
+        }));
+        let a = h.peer("a", "ws1", "p", &[]);
+        let b = h.peer("b", "ws1", "p", &[]);
+        let tid = s(&h.ok(&a, "post", json!({"type": "plan", "body": "1"})).await, "threadId");
+        h.ok(&b, "join", json!({"threadId": tid})).await;
+        h.ok(&b, "post", json!({"threadId": tid, "type": "fyi", "body": "2"})).await;
+        assert_eq!(h.count("SELECT COUNT(*) FROM threads WHERE paused_at IS NOT NULL"), 1);
+        h.svc.post_human_message("ws1", &tid, "human-1", "Pat", "enough, carry on").unwrap();
+        assert_eq!(h.count("SELECT COUNT(*) FROM threads WHERE paused_at IS NOT NULL"), 0);
+        assert_eq!(h.count("SELECT COUNT(*) FROM sessions WHERE state = 'stopped' AND stop_reason = 'thread_paused'"), 0);
+        h.ok(&a, "post", json!({"threadId": tid, "type": "fyi", "body": "back"})).await;
+        // Usage endpoint data for the relay page.
+        let usage = h.svc.workspace_usage("ws1").unwrap();
+        assert_eq!(usage["budget"]["perHour"], 100);
+        assert_eq!(usage["pausedThreads"], json!([]));
+        assert!(usage["agentMessagesLastHour"].as_i64().unwrap() >= 3);
+    }
+
     // -------------------------------------------------- threads lifecycle
 
     #[tokio::test]
@@ -2675,7 +3244,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn all_19_methods_are_dispatched() {
+    async fn all_20_methods_are_dispatched() {
         // Every method in RPC_METHODS must be handled (never "not implemented").
         let h = Harness::new();
         let a = h.peer("a", "ws1", "p", &[]);
@@ -2687,6 +3256,6 @@ mod tests {
                 assert!(!e.contains("not implemented"), "{method}: {e}");
             }
         }
-        assert_eq!(crate::wire::RPC_METHODS.len(), 19);
+        assert_eq!(crate::wire::RPC_METHODS.len(), 20);
     }
 }

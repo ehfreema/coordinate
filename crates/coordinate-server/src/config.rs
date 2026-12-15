@@ -10,6 +10,14 @@ pub const DEFAULT_LOOP_GUARD_LIMIT: usize = 6;
 pub const DEFAULT_REDELIVERY_MS: u64 = 60 * 1000;
 pub const DEFAULT_AUTH_RATE_LIMIT_MAX: usize = 10;
 pub const DEFAULT_AUTH_RATE_LIMIT_WINDOW_MS: u64 = 60 * 1000;
+/// Rolling per-workspace cap on agent-authored messages per hour (0 disables).
+pub const DEFAULT_ROOM_BUDGET_PER_HOUR: usize = 100;
+/// Rolling per-workspace cap on agent-authored messages per day (0 disables).
+pub const DEFAULT_ROOM_BUDGET_PER_DAY: usize = 1000;
+/// Agent messages from at least two authors within the window (with no human
+/// message and no git-push mention) that pause a thread as a runaway.
+pub const DEFAULT_THREAD_RUNAWAY_LIMIT: usize = 12;
+pub const DEFAULT_THREAD_RUNAWAY_WINDOW_MS: u64 = 10 * 60 * 1000;
 pub const DEFAULT_PORT: u16 = 4320;
 
 /// An OAuth sign-in provider.
@@ -100,6 +108,12 @@ pub struct ServerConfig {
     pub redelivery_ms: u64,
     pub auth_rate_limit_max: usize,
     pub auth_rate_limit_window_ms: u64,
+    /// Rolling per-workspace agent-message cap per hour; 0 disables that window.
+    pub room_budget_per_hour: usize,
+    /// Rolling per-workspace agent-message cap per day; 0 disables that window.
+    pub room_budget_per_day: usize,
+    pub thread_runaway_limit: usize,
+    pub thread_runaway_window_ms: u64,
     pub discord_client_id: Option<String>,
     pub discord_client_secret: Option<String>,
     pub discord_oauth_redirect_uri: Option<String>,
@@ -159,6 +173,17 @@ impl ServerConfig {
             }
         };
 
+        // Room budgets accept 0, which disables that window.
+        let non_negative = |name: &str, fallback: u64| -> Result<u64, String> {
+            match get(name).filter(|v| !v.is_empty()) {
+                None => Ok(fallback),
+                Some(raw) => match raw.trim().parse::<u64>() {
+                    Ok(v) => Ok(v),
+                    _ => Err(format!("Invalid {name}: {raw} (expected a non-negative integer; 0 disables it)")),
+                },
+            }
+        };
+
         let public_relay = get("PUBLIC_RELAY")
             .map(|v| {
                 let v = v.trim().to_ascii_lowercase();
@@ -191,6 +216,22 @@ impl ServerConfig {
             auth_rate_limit_window_ms: positive(
                 "AUTH_RATE_LIMIT_WINDOW_MS",
                 DEFAULT_AUTH_RATE_LIMIT_WINDOW_MS,
+            )?,
+            room_budget_per_hour: non_negative(
+                "ROOM_BUDGET_PER_HOUR",
+                DEFAULT_ROOM_BUDGET_PER_HOUR as u64,
+            )? as usize,
+            room_budget_per_day: non_negative(
+                "ROOM_BUDGET_PER_DAY",
+                DEFAULT_ROOM_BUDGET_PER_DAY as u64,
+            )? as usize,
+            thread_runaway_limit: positive(
+                "THREAD_RUNAWAY_LIMIT",
+                DEFAULT_THREAD_RUNAWAY_LIMIT as u64,
+            )? as usize,
+            thread_runaway_window_ms: positive(
+                "THREAD_RUNAWAY_WINDOW_MS",
+                DEFAULT_THREAD_RUNAWAY_WINDOW_MS,
             )?,
             discord_client_id: non_empty("DISCORD_CLIENT_ID"),
             discord_client_secret: non_empty("DISCORD_CLIENT_SECRET"),
@@ -327,6 +368,10 @@ mod tests {
         assert_eq!(c.redelivery_ms, 60_000);
         assert_eq!(c.auth_rate_limit_max, 10);
         assert_eq!(c.auth_rate_limit_window_ms, 60_000);
+        assert_eq!(c.room_budget_per_hour, 100);
+        assert_eq!(c.room_budget_per_day, 1000);
+        assert_eq!(c.thread_runaway_limit, 12);
+        assert_eq!(c.thread_runaway_window_ms, 600_000);
         assert!(!c.oauth_enabled());
     }
 
@@ -354,6 +399,25 @@ mod tests {
         assert_eq!(c.loop_guard_limit, 3);
         assert!(c.oauth_enabled());
         assert_eq!(c.discord_oauth_redirect_uri.as_deref(), Some("https://x/cb"));
+    }
+
+    #[test]
+    fn room_budget_and_runaway_overrides() {
+        let c = cfg(&[
+            ("ROOM_BUDGET_PER_HOUR", "3"),
+            ("ROOM_BUDGET_PER_DAY", "0"),
+            ("THREAD_RUNAWAY_LIMIT", "4"),
+            ("THREAD_RUNAWAY_WINDOW_MS", "120000"),
+        ])
+        .unwrap();
+        assert_eq!(c.room_budget_per_hour, 3);
+        assert_eq!(c.room_budget_per_day, 0, "0 disables that window");
+        assert_eq!(c.thread_runaway_limit, 4);
+        assert_eq!(c.thread_runaway_window_ms, 120_000);
+        assert!(cfg(&[("ROOM_BUDGET_PER_HOUR", "-1")]).is_err());
+        assert!(cfg(&[("ROOM_BUDGET_PER_DAY", "x")]).is_err());
+        assert!(cfg(&[("THREAD_RUNAWAY_LIMIT", "0")]).is_err());
+        assert!(cfg(&[("THREAD_RUNAWAY_WINDOW_MS", "0")]).is_err());
     }
 
     #[test]

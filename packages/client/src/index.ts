@@ -25,6 +25,8 @@ async function main(): Promise<void> {
     const project = await detectProject({ override: projectIdOverride });
     const newAdapter = new PushWakeAdapter({
       wakeCmd: config.wakeCmd,
+      wakeMaxPerHour: () => config.wakeMaxPerHour,
+      ownInstanceId: () => link?.sessionInfo?.instanceId,
       notify: config.notify,
       onEvent: (frame) => mcp?.broadcastEvent(frame),
       mutedPeers: () => config.mutedPeers,
@@ -61,11 +63,13 @@ async function main(): Promise<void> {
     config,
     projectIdOverride: config.projectIdOverride,
     mutedStats,
+    getWakeStats: () => adapter?.wakeStats() ?? null,
     onConfigure: async (v) => {
       config.serverUrl = v.serverUrl;
       config.peerSecret = v.peerSecret;
       config.projectIdOverride = v.projectIdOverride;
       config.wakeCmd = v.wakeCmd;
+      config.wakeMaxPerHour = v.wakeMaxPerHour ?? config.wakeMaxPerHour;
       config.notify = v.notify ?? config.notify;
       if (v.mutedPeers !== undefined) config.mutedPeers = v.mutedPeers;
       await connectLink(v.serverUrl, v.peerSecret, v.projectIdOverride);

@@ -476,7 +476,7 @@ describe('e2e: link server auth', () => {
 });
 
 describe('e2e: MCP tools over real Link connections', () => {
-  test('tools/list returns all 19 board_* tools', async () => {
+  test('tools/list returns all 20 board_* tools', async () => {
     const resp = await mcpRequest(portA, 'tools/list', {});
     assert.equal(resp.error, undefined);
     const names = resp.result.tools.map((t) => t.name).sort();
@@ -497,6 +497,7 @@ describe('e2e: MCP tools over real Link connections', () => {
       'board_register',
       'board_release',
       'board_reply',
+      'board_resume_thread',
       'board_status',
       'board_threads',
       'board_wait',
@@ -676,8 +677,14 @@ describe('e2e: Web GUI & loopback API', () => {
     assert.match(htmlRes.headers.get('content-type') ?? '', /text\/html/);
     const html = await htmlRes.text();
     assert.match(html, /t3-board/);
+    assert.ok(html.includes('budgetBanner'));
+    assert.ok(html.includes('setWakeMaxPerHour'));
 
     const jsRes = await fetch(`http://127.0.0.1:${portA}/app.js`);
+    const jsText = await jsRes.text();
+    assert.ok(jsText.includes('/api/thread/resume'));
+    assert.ok(jsText.includes('wakes/h'));
+    assert.ok(jsText.includes('roomBudget'));
     assert.equal(jsRes.status, 200);
     assert.match(jsRes.headers.get('content-type') ?? '', /javascript/);
 
@@ -1010,6 +1017,26 @@ describe('e2e: per-call project routing (mock link)', () => {
       call = link.calls.at(-1);
       assert.equal(call.method, 'delete');
       assert.ok(!('force' in call.params));
+
+      // /api/thread/resume: 400 without a threadId, then forwards resume_thread.
+      before = link.calls.length;
+      res = await postJson('/api/thread/resume', {});
+      assert.equal(res.status, 400);
+      assert.deepEqual(await res.json(), { error: 'threadId is required' });
+      assert.equal(link.calls.length, before);
+
+      res = await postJson('/api/thread/resume', { threadId: 't-paused' });
+      assert.equal(res.status, 200);
+      await res.json();
+      call = link.calls.at(-1);
+      assert.equal(call.method, 'resume_thread');
+      assert.deepEqual(call.params, { threadId: 't-paused' });
+
+      // board_resume_thread MCP tool forwards the same RPC.
+      toolJson(await callTool(port, 'board_resume_thread', { threadId: 't-paused-2' }));
+      call = link.calls.at(-1);
+      assert.equal(call.method, 'resume_thread');
+      assert.deepEqual(call.params, { threadId: 't-paused-2' });
     });
   });
 });
@@ -1020,7 +1047,7 @@ describe('e2e: real-time push hub (SSE, messages, hook drain)', () => {
       const listResp = await mcpRequest(port, 'tools/list', {});
       const names = listResp.result.tools.map((t) => t.name);
       assert.ok(names.includes('board_messages'));
-      assert.equal(names.length, 19);
+      assert.equal(names.length, 20);
 
       const read = toolJson(
         await callTool(port, 'board_messages', { threadId: 't-read', limit: 5 }),
@@ -1251,6 +1278,7 @@ describe('e2e: real-time push hub (SSE, messages, hook drain)', () => {
         fakeConfig.peerSecret = v.peerSecret;
         fakeConfig.projectIdOverride = v.projectIdOverride;
         fakeConfig.wakeCmd = v.wakeCmd;
+        fakeConfig.wakeMaxPerHour = v.wakeMaxPerHour;
         fakeConfig.notify = v.notify ?? fakeConfig.notify;
       },
     });
@@ -1271,12 +1299,21 @@ describe('e2e: real-time push hub (SSE, messages, hook drain)', () => {
         serverUrl: 'ws://127.0.0.1:4320/link',
         peerSecret: 'secret-1',
         wakeCmd,
+        wakeMaxPerHour: 9,
         notify: true,
       });
       assert.equal(res.status, 200);
       assert.deepEqual(await res.json(), { ok: true });
       assert.equal(configured.wakeCmd, wakeCmd);
+      assert.equal(configured.wakeMaxPerHour, 9);
       assert.equal(configured.notify, true);
+      res = await postConfig({
+        serverUrl: 'ws://127.0.0.1:4320/link',
+        peerSecret: 'secret-1',
+        wakeMaxPerHour: -1,
+      });
+      assert.equal(res.status, 400);
+      await res.json();
 
       const envText = readFileSync(envFile, 'utf8');
       const { parse: parseDotenv } = await import('dotenv');
@@ -1286,9 +1323,11 @@ describe('e2e: real-time push hub (SSE, messages, hook drain)', () => {
         `env file must round-trip wakeCmd cleanly through dotenv:\n${envText}`,
       );
       assert.ok(envText.includes('BOARD_NOTIFY=1'));
+      assert.ok(envText.includes('BOARD_WAKE_MAX_PER_HOUR=9'));
 
       let state = await getState();
       assert.equal(state.wakeCmd, wakeCmd);
+      assert.equal(state.wakeMaxPerHour, 9);
       assert.equal(state.notify, true);
       assert.match(state.hookScriptPath, /cli[/\\]hook\.js$/);
 
@@ -1301,6 +1340,7 @@ describe('e2e: real-time push hub (SSE, messages, hook drain)', () => {
       assert.equal(res.status, 200);
       await res.json();
       assert.equal(configured.wakeCmd, wakeCmd);
+      assert.equal(configured.wakeMaxPerHour, 9, 'omitting wakeMaxPerHour preserves it');
       assert.equal(configured.notify, true);
       assert.ok(readFileSync(envFile, 'utf8').includes('BOARD_WAKE_CMD='));
 
@@ -1513,6 +1553,101 @@ describe('PushWakeAdapter + formatPushPrompt + formatHookOutput', () => {
     releaseFirst();
     await waitFor(() => started.includes('m-2'));
     adapter.stop();
+  });
+
+  test('throttles wakes per thread per hour and counts skipped wakes', async () => {
+    let now = 1_700_000_000_000;
+    const wakes = [];
+    const adapter = new PushWakeAdapter({
+      wakeCmd: 'wake',
+      wakeMaxPerHour: 2,
+      now: () => now,
+      runWake: async (cmd, env) => {
+        wakes.push(env.BOARD_MESSAGE_ID);
+      },
+    });
+    const push = (id, threadId) =>
+      adapter.onPush({
+        type: 'push',
+        event: 'message',
+        payload: {
+          id,
+          threadId,
+          from: { name: 'Alice', kind: 'agent', instanceId: 'inst_other' },
+          type: 'update',
+          body: `body ${id}`,
+          refs: [],
+        },
+      });
+    push('w-1', 't-throttle');
+    push('w-2', 't-throttle');
+    push('w-3', 't-throttle');
+    push('w-4', 't-other');
+    await waitFor(() => wakes.length === 3);
+    await sleep(20);
+    assert.deepEqual([...wakes].sort(), ['w-1', 'w-2', 'w-4']);
+    let stats = adapter.wakeStats();
+    assert.equal(stats.skipped, 1);
+    assert.equal(stats.byThread['t-throttle'].wakesLastHour, 2);
+    assert.equal(stats.byThread['t-throttle'].skipped, 1);
+    assert.equal(stats.byThread['t-other'].wakesLastHour, 1);
+    // After the rolling hour passes, the thread may wake again.
+    now += 3_600_001;
+    push('w-5', 't-throttle');
+    await waitFor(() => wakes.includes('w-5'));
+    stats = adapter.wakeStats();
+    assert.equal(stats.byThread['t-throttle'].wakesLastHour, 1);
+    assert.equal(stats.skipped, 1);
+    adapter.stop();
+  });
+
+  test('never wakes for own messages and wakeMaxPerHour 0 disables wakes', async () => {
+    const wakes = [];
+    const adapter = new PushWakeAdapter({
+      wakeCmd: 'wake',
+      ownInstanceId: () => 'inst_me',
+      runWake: async (cmd, env) => {
+        wakes.push(env.BOARD_MESSAGE_ID);
+      },
+    });
+    const push = (id, instanceId) =>
+      adapter.onPush({
+        type: 'push',
+        event: 'message',
+        payload: {
+          id,
+          threadId: 't-own',
+          from: { name: 'Me', kind: 'agent', instanceId },
+          type: 'update',
+          body: `body ${id}`,
+          refs: [],
+        },
+      });
+    push('own-1', 'inst_me');
+    push('theirs-1', 'inst_other');
+    await waitFor(() => wakes.length === 1);
+    await sleep(20);
+    assert.deepEqual(wakes, ['theirs-1']);
+    assert.equal(adapter.wakeStats().skipped, 1);
+    assert.equal(adapter.wakeStats().byThread['t-own'].skipped, 1);
+    adapter.stop();
+
+    const off = new PushWakeAdapter({
+      wakeCmd: 'wake',
+      wakeMaxPerHour: 0,
+      runWake: async () => {
+        wakes.push('off');
+      },
+    });
+    off.onPush({
+      type: 'push',
+      event: 'message',
+      payload: { id: 'off-1', threadId: 't-off', from: { name: 'A', kind: 'agent', instanceId: 'inst_o' }, type: 'update', body: 'x', refs: [] },
+    });
+    await sleep(20);
+    assert.deepEqual(wakes, ['theirs-1']);
+    assert.equal(off.wakeStats().skipped, 1);
+    off.stop();
   });
 
   test('invokes sendNotify only when notify is true, and onPush never throws', async () => {

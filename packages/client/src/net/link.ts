@@ -243,8 +243,16 @@ export class Link {
         if (!call) return;
         this.pending.delete(frame.id);
         clearTimeout(call.timer);
-        if (frame.error) call.reject(new Error(frame.error.message));
-        else call.resolve(frame.result);
+        if (frame.error) {
+          // Preserve coded failures (ROOM_BUDGET, THREAD_PAUSED, …) in the
+          // message agents see, instead of collapsing them to RPC_FAILED text.
+          const code = frame.error.code;
+          const err = new Error(
+            code && code !== 'RPC_FAILED' ? `${code}: ${frame.error.message}` : frame.error.message,
+          ) as Error & { code?: string };
+          err.code = code;
+          call.reject(err);
+        } else call.resolve(frame.result);
         return;
       }
       case 'push': {

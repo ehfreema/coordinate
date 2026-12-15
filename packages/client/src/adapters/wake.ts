@@ -7,6 +7,8 @@ import type { InboundAdapter } from './index.js';
 
 const PREVIEW_LENGTH = 120;
 const DEFAULT_WAKE_TIMEOUT_MS = 60_000;
+export const DEFAULT_WAKE_MAX_PER_HOUR = 6;
+const WAKE_WINDOW_MS = 3_600_000;
 
 export interface PushWakeAdapterOptions {
   wakeCmd?: string;
@@ -19,6 +21,21 @@ export interface PushWakeAdapterOptions {
   mutedPeers?: string[] | (() => string[]);
   /** Called when a muted peer's push is dropped (shared dropped counter). */
   onMutedDrop?: () => void;
+  /**
+   * Max wake-command runs per thread per rolling hour (default 6; 0 disables
+   * wakes). Excess pushes are skipped and counted. A function is re-read per push.
+   */
+  wakeMaxPerHour?: number | (() => number | undefined);
+  /** This daemon's own instance id; pushes authored by it never wake. */
+  ownInstanceId?: string | (() => string | undefined);
+  /** Clock override (tests). */
+  now?: () => number;
+}
+
+export interface WakeStats {
+  wakesLastHour: number;
+  skipped: number;
+  byThread: Record<string, { wakesLastHour: number; skipped: number }>;
 }
 
 const WOKEN_TTL_MS = 10 * 60_000;
@@ -265,10 +282,68 @@ export class PushWakeAdapter implements InboundAdapter {
   private readonly wakeChains = new Map<string, Promise<void>>();
   private readonly counts = { messages: 0, invites: 0, stopped: 0, other: 0 };
   private mutedCount = 0;
+  private readonly wakeTimesByThread = new Map<string, number[]>();
+  private readonly skippedByThread = new Map<string, number>();
 
   /** Muted-peer pushes dropped by this adapter. */
   get mutedDropped(): number {
     return this.mutedCount;
+  }
+
+  /** Wakes skipped by the per-thread throttle / self-authored guard. */
+  get skippedWakes(): number {
+    let total = 0;
+    for (const n of this.skippedByThread.values()) total += n;
+    return total;
+  }
+
+  private resolveWakeMaxPerHour(): number {
+    const v = this.options.wakeMaxPerHour;
+    const raw = typeof v === 'function' ? v() : v;
+    if (raw === undefined || !Number.isFinite(raw)) return DEFAULT_WAKE_MAX_PER_HOUR;
+    return Math.max(0, Math.floor(raw));
+  }
+
+  private resolveOwnInstanceId(): string | undefined {
+    try {
+      const v = this.options.ownInstanceId;
+      const raw = typeof v === 'function' ? v() : v;
+      return raw && raw.trim() ? raw : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private nowMs(): number {
+    try {
+      return this.options.now?.() ?? Date.now();
+    } catch {
+      return Date.now();
+    }
+  }
+
+  private pruneWakeTimes(key: string, now: number): number[] {
+    const times = (this.wakeTimesByThread.get(key) ?? []).filter((t) => now - t < WAKE_WINDOW_MS);
+    if (times.length > 0) this.wakeTimesByThread.set(key, times);
+    else this.wakeTimesByThread.delete(key);
+    return times;
+  }
+
+  private recordWakeSkip(key: string): void {
+    this.skippedByThread.set(key, (this.skippedByThread.get(key) ?? 0) + 1);
+  }
+
+  /** Per-thread wake counts for `/api/state` and the Control Center. */
+  wakeStats(): WakeStats {
+    const now = this.nowMs();
+    const byThread: WakeStats['byThread'] = {};
+    let wakesLastHour = 0;
+    for (const key of new Set([...this.wakeTimesByThread.keys(), ...this.skippedByThread.keys()])) {
+      const wakes = this.pruneWakeTimes(key, now).length;
+      wakesLastHour += wakes;
+      byThread[key] = { wakesLastHour: wakes, skipped: this.skippedByThread.get(key) ?? 0 };
+    }
+    return { wakesLastHour, skipped: this.skippedWakes, byThread };
   }
 
   private resolveMutedPeers(): string[] {
@@ -365,7 +440,31 @@ export class PushWakeAdapter implements InboundAdapter {
       const threadId =
         stringField(payload, 'threadId') ??
         (frame.event === 'invite' ? inviteParts(payload).threadId : undefined);
-      if (frame.event === 'message') markWoken(messageParts(payload).id);
+      const wakeKey = threadId ?? 'global';
+      // Never run the wake command for a message this agent itself authored,
+      // and cap runs per thread per rolling hour; skips are counted.
+      const ownId = this.resolveOwnInstanceId();
+      if (
+        frame.event === 'message' &&
+        ownId &&
+        messageParts(payload).fromInstanceId === ownId
+      ) {
+        this.recordWakeSkip(wakeKey);
+        console.error(`[push-wake] skipped wake for own message in thread ${wakeKey}`);
+        return;
+      }
+      const now = this.nowMs();
+      const wakeTimes = this.pruneWakeTimes(wakeKey, now);
+      if (wakeTimes.length >= this.resolveWakeMaxPerHour()) {
+        this.recordWakeSkip(wakeKey);
+        console.error(
+          `[push-wake] skipped wake over per-thread limit (${this.resolveWakeMaxPerHour()}/hour) for thread ${wakeKey}`,
+        );
+        return;
+      }
+      wakeTimes.push(now);
+      this.wakeTimesByThread.set(wakeKey, wakeTimes);
+      if (frame.event === 'message') markWoken(messageParts(payload).id, now);
       const env = buildWakeEnv(frame, payload, prompt);
       const stdinJson = JSON.stringify({ event: frame.event, payload: frame.payload, prompt });
       this.enqueueWake(threadId ?? 'global', wakeCmd, env, stdinJson);
@@ -381,7 +480,7 @@ export class PushWakeAdapter implements InboundAdapter {
     this.wakeChains.clear();
     const { messages, invites, stopped, other } = this.counts;
     console.error(
-      `[push-wake] stopped (saw ${messages} message(s), ${invites} invite(s), ${stopped} stopped, ${other} other, ${this.mutedCount} muted dropped)`,
+      `[push-wake] stopped (saw ${messages} message(s), ${invites} invite(s), ${stopped} stopped, ${other} other, ${this.mutedCount} muted dropped, ${this.skippedWakes} wakes skipped)`,
     );
   }
 

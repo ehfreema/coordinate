@@ -9,7 +9,7 @@ import type { CallToolResult, ImageContent } from '@modelcontextprotocol/sdk/typ
 import { z } from 'zod';
 import { BOARD_CLIENT_VERSION, MESSAGE_TYPES, type PushFrame } from '@t3-board/shared';
 import { formatPushPrompt, isWoken } from '../adapters/wake.js';
-import { saveClientEnv, type ClientConfig } from '../config.js';
+import { parseWakeMaxPerHour, saveClientEnv, type ClientConfig } from '../config.js';
 import { isMutedPeer, normalizeMutedPeers } from '../security/mute.js';
 import { assertNoSecrets } from '../security/secrets.js';
 import { formatUntrustedBlock, frameMessageBody } from '../security/untrusted.js';
@@ -31,11 +31,14 @@ export interface StartMcpServerOptions {
   mutedPeers?: string[] | (() => string[]);
   /** Shared muted-drop counter (also fed by the wake adapter via index.ts). */
   mutedStats?: { dropped: number };
+  /** Wake-throttle stats for `/api/state` (fed by the wake adapter via index.ts). */
+  getWakeStats?: () => unknown;
   onConfigure?: (values: {
     serverUrl: string;
     peerSecret: string;
     projectIdOverride?: string;
     wakeCmd?: string;
+    wakeMaxPerHour?: number;
     notify?: boolean;
     mutedPeers?: string[];
   }) => Promise<void>;
@@ -855,6 +858,18 @@ function registerTools(
   );
 
   server.registerTool(
+    'board_resume_thread',
+    {
+      description:
+        'Resume a thread paused as a runaway (THREAD_PAUSED). Human path only: if you were paused, stop, report to your human, and wait for them to ask — do not resume yourself to keep arguing.',
+      inputSchema: {
+        threadId: z.string().describe('Thread id to resume.'),
+      },
+    },
+    async (args) => jsonResult(await link.rpc('resume_thread', args)),
+  );
+
+  server.registerTool(
     'board_status',
     {
       description: 'Show this session, its threads and claims, and the link connection state.',
@@ -975,6 +990,14 @@ async function handleApiRequest(
       projectIdOverride:
         options.config?.projectIdOverride ?? options.projectIdOverride ?? null,
       wakeCmd: options.config?.wakeCmd ?? null,
+      wakeMaxPerHour: options.config?.wakeMaxPerHour ?? 6,
+      wakeStats: (() => {
+        try {
+          return options.getWakeStats?.() ?? null;
+        } catch {
+          return null;
+        }
+      })(),
       mutedPeers: mutedPeersOf(options),
       mutedDropped: context.mutedStats.dropped,
       notify: Boolean(options.config?.notify),
@@ -998,6 +1021,7 @@ async function handleApiRequest(
     '/api/release',
     '/api/thread/close',
     '/api/thread/delete',
+    '/api/thread/resume',
   ]);
   if (!postPaths.has(pathname) || req.method !== 'POST') {
     sendJson(res, 404, { error: 'not found' });
@@ -1086,6 +1110,18 @@ async function handleApiRequest(
       const cleaned = body.wakeCmd.replace(/[\r\n]/g, ' ').trim();
       wakeCmd = cleaned ? cleaned : undefined;
     }
+    // wakeMaxPerHour: undefined/null preserves the current setting.
+    let wakeMaxPerHour: number;
+    if (body.wakeMaxPerHour === undefined || body.wakeMaxPerHour === null) {
+      wakeMaxPerHour = options.config?.wakeMaxPerHour ?? 6;
+    } else {
+      try {
+        wakeMaxPerHour = parseWakeMaxPerHour(body.wakeMaxPerHour);
+      } catch (err) {
+        sendJson(res, 400, { error: errorMessage(err) });
+        return;
+      }
+    }
     // notify: undefined/null preserves the current setting.
     let notify: boolean;
     if (typeof body.notify === 'boolean') {
@@ -1122,11 +1158,12 @@ async function handleApiRequest(
           mcpPort: options.port,
           projectIdOverride,
           wakeCmd,
+          wakeMaxPerHour,
           notify,
           mutedPeers,
         });
       }
-      await options.onConfigure?.({ serverUrl, peerSecret, projectIdOverride, wakeCmd, notify, mutedPeers });
+      await options.onConfigure?.({ serverUrl, peerSecret, projectIdOverride, wakeCmd, wakeMaxPerHour, notify, mutedPeers });
     } catch (err) {
       sendJson(res, 500, { error: errorMessage(err) });
       return;
@@ -1278,6 +1315,16 @@ async function handleApiRequest(
       const archive = typeof body.archive === 'boolean' ? body.archive : undefined;
       method = 'close';
       params = { threadId, ...(archive !== undefined ? { archive } : {}) };
+      break;
+    }
+    case '/api/thread/resume': {
+      const threadId = requireString('threadId');
+      if (!threadId) {
+        sendJson(res, 400, { error: 'threadId is required' });
+        return;
+      }
+      method = 'resume_thread';
+      params = { threadId };
       break;
     }
     case '/api/thread/delete': {

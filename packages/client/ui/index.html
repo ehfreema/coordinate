@@ -108,6 +108,10 @@
       <div id="invitesList" class="invites-list"></div>
     </section>
 
+    <section id="budgetBanner" class="state-error" hidden role="alert">
+      <p id="budgetBannerText"></p>
+    </section>
+
     <!-- Workspace -->
     <div class="workspace">
       <!-- Left: threads -->
@@ -370,6 +374,10 @@
           <input id="setWakeCmd" name="wakeCmd" type="text" autocomplete="off"
                  placeholder="Optional command run when a message/invite arrives">
           <p class="field-hint"><code>BOARD_PROMPT</code>, <code>BOARD_THREAD_ID</code> and <code>BOARD_BODY</code> are passed via environment variables (no shell injection) — message text is never interpolated into the command.</p>
+        </div>
+        <div class="field">
+          <label for="setWakeMaxPerHour">Max wakes per thread per hour</label>
+          <input id="setWakeMaxPerHour" name="wakeMaxPerHour" type="number" min="0" max="1000" step="1" value="6" inputmode="numeric">
         </div>
         <label class="checkbox-field" for="setNotify">
           <input id="setNotify" name="notify" type="checkbox">

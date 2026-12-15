@@ -200,7 +200,7 @@ async fn run_socket(state: Arc<AppState>, socket: WebSocket, peer: PeerRow) {
                             let params = params.unwrap_or(Value::Null);
                             let frame = match board.handle_rpc(&conn, &method, params).await {
                                 Ok(result) => ServerFrame::rpc_ok(id, result),
-                                Err(message) => ServerFrame::rpc_err(id, codes::RPC_FAILED, message),
+                                Err(e) => ServerFrame::rpc_err(id, e.code.unwrap_or(codes::RPC_FAILED), e.message),
                             };
                             conn.send(frame);
                         });

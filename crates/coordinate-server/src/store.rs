@@ -77,7 +77,9 @@ CREATE TABLE IF NOT EXISTS threads (
   created_by     TEXT,
   created_at     INTEGER NOT NULL,
   last_activity  INTEGER NOT NULL,
-  workspace_id   TEXT NOT NULL DEFAULT 'default'
+  workspace_id   TEXT NOT NULL DEFAULT 'default',
+  paused_at      INTEGER,
+  runaway_reset_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_threads_project ON threads(project_id);
 
@@ -106,6 +108,7 @@ CREATE TABLE IF NOT EXISTS messages (
   created_at          INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id);
+CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at);
 
 CREATE TABLE IF NOT EXISTS deliveries (
   message_id    TEXT NOT NULL,
@@ -429,6 +432,8 @@ impl Store {
         for table in ["peers", "sessions", "threads", "claims"] {
             ensure_column(&conn, table, "workspace_id", "workspace_id TEXT NOT NULL DEFAULT 'default'")?;
         }
+        ensure_column(&conn, "threads", "paused_at", "paused_at INTEGER")?;
+        ensure_column(&conn, "threads", "runaway_reset_at", "runaway_reset_at INTEGER")?;
         ensure_column(&conn, "workspaces", "owner_discord_id", "owner_discord_id TEXT")?;
         ensure_column(&conn, "workspaces", "discord_guild_id", "discord_guild_id TEXT")?;
         ensure_column(&conn, "workspace_members", "last_attempt", "last_attempt INTEGER")?;
@@ -447,6 +452,7 @@ impl Store {
             CREATE INDEX IF NOT EXISTS idx_sessions_workspace ON sessions(workspace_id, project_id);
             CREATE INDEX IF NOT EXISTS idx_workspaces_owner ON workspaces(owner_discord_id);
             CREATE UNIQUE INDEX IF NOT EXISTS idx_workspaces_github_repo ON workspaces(github_repo_id);
+            CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at);
             "#,
         )?;
         migrate_claims_primary_key(&conn)?;
@@ -1104,6 +1110,7 @@ mod tests {
         assert!(columns(&db, "sessions").contains(&"roles".to_string()));
         assert!(columns(&db, "sessions").contains(&"stop_reason".to_string()));
         assert!(columns(&db, "sessions").contains(&"last_activity_at".to_string()));
+        assert!(columns(&db, "threads").contains(&"paused_at".to_string()), "threads.paused_at");
         for c in ["author_name", "body", "attachments", "envelope_version"] {
             assert!(columns(&db, "messages").contains(&c.to_string()), "messages.{c}");
         }

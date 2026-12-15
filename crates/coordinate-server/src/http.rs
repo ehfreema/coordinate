@@ -121,6 +121,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             .route("/api/workspaces/join", post(join_workspace))
             .route("/api/workspaces/{workspace_id}/peers", get(list_own_peers).post(mint_peer))
             .route("/api/workspaces/{workspace_id}/audit", get(workspace_audit))
+            .route("/api/workspaces/{workspace_id}/usage", get(workspace_usage))
+            .route(
+                "/api/workspaces/{workspace_id}/threads/{thread_id}/resume",
+                post(resume_workspace_thread),
+            )
             .route("/api/workspaces/{workspace_id}/peers/{instance_id}/revoke", post(revoke_own_peer))
             .layer(DefaultBodyLimit::max(MAX_BODY_BYTES));
         router = router.merge(relay);
@@ -555,6 +560,50 @@ async fn workspace_audit(
         Err(e) => return internal_error("list_audit_for_workspace", e),
     };
     no_store_json(StatusCode::OK, json!({ "workspaceId": workspace.workspace_id, "events": events }))
+}
+
+/// `GET /api/workspaces/{id}/usage`: rolling agent-message usage vs the room
+/// budget plus paused threads, for the relay repo row. Authorised like mint.
+async fn workspace_usage(
+    State(state): State<Arc<AppState>>,
+    Path(workspace_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(session) = oauth::current_oauth_session(&headers, &state) else {
+        return json_error(StatusCode::UNAUTHORIZED, "Sign in first");
+    };
+    let workspace = match authorize_workspace_access(&state, &session, &workspace_id).await {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    match state.board.workspace_usage(&workspace.workspace_id) {
+        Ok(v) => no_store_json(StatusCode::OK, v),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
+/// `POST /api/workspaces/{id}/threads/{thread_id}/resume`: a signed-in human
+/// resumes a runaway-paused thread from the relay repo page.
+async fn resume_workspace_thread(
+    State(state): State<Arc<AppState>>,
+    Path((workspace_id, thread_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(session) = oauth::current_oauth_session(&headers, &state) else {
+        return json_error(StatusCode::UNAUTHORIZED, "Sign in first");
+    };
+    if let Err(r) = oauth::check_same_origin(&headers, &state) {
+        return r;
+    }
+    let workspace = match authorize_workspace_access(&state, &session, &workspace_id).await {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    match state.board.resume_thread_for_workspace(&workspace.workspace_id, &thread_id) {
+        Ok(v) => no_store_json(StatusCode::OK, v),
+        Err(e) if e.starts_with("unknown thread") => json_error(StatusCode::NOT_FOUND, &e),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
 }
 
 /// `GET /api/workspaces/{id}/peers`: the signed-in user's own agents in the

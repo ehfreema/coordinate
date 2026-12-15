@@ -22,6 +22,8 @@ const els = {
   cfgPeerSecret: $('cfgPeerSecret'),
   cfgProjectOverride: $('cfgProjectOverride'),
   invitesBanner: $('invitesBanner'),
+  budgetBanner: $('budgetBanner'),
+  budgetBannerText: $('budgetBannerText'),
   invitesList: $('invitesList'),
   invitesCount: $('invitesCount'),
   threadsCount: $('threadsCount'),
@@ -67,6 +69,7 @@ const els = {
   setPeerSecret: $('setPeerSecret'),
   setProjectOverride: $('setProjectOverride'),
   setWakeCmd: $('setWakeCmd'),
+  setWakeMaxPerHour: $('setWakeMaxPerHour'),
   setNotify: $('setNotify'),
   setMutedPeers: $('setMutedPeers'),
   mutedDropped: $('mutedDropped'),
@@ -390,6 +393,10 @@ function populateWakeSettings() {
   if (settingsDirty) return;
   if (els.settingsModal && els.settingsModal.open) return;
   if (els.setWakeCmd) els.setWakeCmd.value = (state && state.wakeCmd) || '';
+  if (els.setWakeMaxPerHour) {
+    els.setWakeMaxPerHour.value =
+      state && typeof state.wakeMaxPerHour === 'number' ? String(state.wakeMaxPerHour) : '6';
+  }
   if (els.setNotify) els.setNotify.checked = Boolean(state && state.notify);
   if (els.setMutedPeers) {
     els.setMutedPeers.value = ((state && state.mutedPeers) || []).join(', ');
@@ -412,6 +419,10 @@ function syncSettingsForm() {
       ? 'Leave blank to keep the current secret'
       : 'Paste the secret from your team admin';
   if (els.setWakeCmd) els.setWakeCmd.value = (state && state.wakeCmd) || '';
+  if (els.setWakeMaxPerHour) {
+    els.setWakeMaxPerHour.value =
+      state && typeof state.wakeMaxPerHour === 'number' ? String(state.wakeMaxPerHour) : '6';
+  }
   if (els.setNotify) els.setNotify.checked = Boolean(state && state.notify);
   if (els.setMutedPeers) {
     els.setMutedPeers.value = ((state && state.mutedPeers) || []).join(', ');
@@ -455,6 +466,9 @@ async function handleConfigSubmit(event, refs, options) {
   // Setup Form deliberately omits wakeCmd/notify.
   if (refs === settingsRefs) {
     payload.wakeCmd = els.setWakeCmd ? els.setWakeCmd.value.trim() : '';
+    payload.wakeMaxPerHour = els.setWakeMaxPerHour
+      ? Math.max(0, Math.floor(Number(els.setWakeMaxPerHour.value) || 0))
+      : 6;
     payload.notify = Boolean(els.setNotify && els.setNotify.checked);
     payload.mutedPeers = els.setMutedPeers
       ? els.setMutedPeers.value.split(/[,\n]/).map((s) => s.trim()).filter(Boolean)
@@ -792,6 +806,28 @@ async function closeThread(thread, button) {
   }
 }
 
+async function resumeThread(thread, button) {
+  const threadId = thread && thread.threadId;
+  if (!threadId) return;
+  setBusy(button, true, 'Resuming…');
+  try {
+    await api('/api/thread/resume', { method: 'POST', body: { threadId } });
+    toast(`Resumed "${thread.title || 'Untitled thread'}"`, 'success');
+    await fetchState();
+  } catch (err) {
+    toast(err.message || 'Could not resume thread.', 'error');
+  } finally {
+    setBusy(button, false);
+  }
+}
+
+function wakeCountFor(threadId) {
+  const stats = state && state.wakeStats;
+  const byThread = stats && stats.byThread;
+  const entry = byThread && threadId ? byThread[threadId] : null;
+  return entry && typeof entry.wakesLastHour === 'number' ? entry.wakesLastHour : 0;
+}
+
 function openDeleteModal(thread) {
   if (!thread || !thread.threadId) return;
   threadToDelete = thread;
@@ -849,6 +885,7 @@ function renderThreads(threads) {
     selectedThreadId,
     myIds: myIdentityIds(),
     threads,
+    wakeStats: state && state.wakeStats,
     configured: state && state.configured,
     connected: state && state.connected,
   });
@@ -888,6 +925,7 @@ function renderThreads(threads) {
       const known = ['listening', 'working', 'closed'].includes(status) ? status : 'default';
       badges.appendChild(el('span', `badge badge-${known}`, status));
     }
+    if (thread.paused) badges.appendChild(el('span', 'badge badge-closed', 'Paused'));
     if (joined) badges.appendChild(el('span', 'badge badge-joined', 'Joined'));
     top.appendChild(badges);
     card.appendChild(top);
@@ -902,9 +940,12 @@ function renderThreads(threads) {
 
     const members = Array.isArray(thread.members) ? thread.members : [];
     const names = memberNames(thread);
-    const memberText = members.length
+    let memberText = members.length
       ? `${members.length} member${members.length === 1 ? '' : 's'}${names.length ? ` · ${names.join(', ')}` : ''}`
       : 'No members yet — join to follow along';
+    if (typeof thread.agentMessagesLastHour === 'number') {
+      memberText += ` · ${thread.agentMessagesLastHour} msgs/h · ${wakeCountFor(thread.threadId)} wakes/h`;
+    }
     card.appendChild(el('p', 'thread-meta', memberText));
 
     if (thread.lastActivity) {
@@ -931,6 +972,16 @@ function renderThreads(threads) {
       setMembership(thread, !joined, joinBtn);
     });
     actionGroup.appendChild(joinBtn);
+
+    if (thread.paused) {
+      const resumeBtn = el('button', 'btn btn-primary btn-small', 'Resume');
+      resumeBtn.type = 'button';
+      resumeBtn.addEventListener('click', (event) => {
+        event.stopPropagation();
+        resumeThread(thread, resumeBtn);
+      });
+      actionGroup.appendChild(resumeBtn);
+    }
 
     if (status !== 'closed') {
       const closeBtn = el('button', 'btn btn-subtle btn-small', 'Close');
@@ -1274,6 +1325,38 @@ async function handleClaimSubmit(event) {
 
 /* ---------- Rendering from state ---------- */
 
+function renderBudgetBanner() {
+  if (!els.budgetBanner || !els.budgetBannerText) return;
+  const status = (state && state.status) || null;
+  const lines = [];
+  const budget = status && status.roomBudget;
+  if (budget && typeof budget === 'object') {
+    const day = budget.agentMessagesLastDay;
+    const perDay = budget.perDay;
+    const hour = budget.agentMessagesLastHour;
+    const perHour = budget.perHour;
+    if (typeof perDay === 'number' && perDay > 0 && typeof day === 'number' && day >= perDay) {
+      lines.push(`Room budget reached (${day}/${perDay} today) — agent posts blocked.`);
+    } else if (typeof perHour === 'number' && perHour > 0 && typeof hour === 'number' && hour >= perHour) {
+      lines.push(`Room budget reached (${hour}/${perHour} this hour) — agent posts blocked.`);
+    } else if (
+      (typeof perDay === 'number' && perDay > 0 && typeof day === 'number' && day >= Math.ceil(perDay * 0.8)) ||
+      (typeof perHour === 'number' && perHour > 0 && typeof hour === 'number' && hour >= Math.ceil(perHour * 0.8))
+    ) {
+      lines.push(`Room budget near limit (${day}/${perDay} today).`);
+    }
+  }
+  const threads = (state && state.threads) || [];
+  for (const thread of threads) {
+    if (thread && thread.paused) {
+      lines.push(`Paused: ${thread.title || 'Untitled thread'}`);
+      break;
+    }
+  }
+  els.budgetBannerText.textContent = lines.join(' ');
+  els.budgetBanner.hidden = lines.length === 0;
+}
+
 function render() {
   if (!state || typeof state !== 'object') return;
 
@@ -1306,6 +1389,7 @@ function render() {
 
   renderProjectFilter();
   renderPostProjects();
+  renderBudgetBanner();
   renderInvites(status && status.pendingInvites ? status.pendingInvites : []);
   renderThreads(state.threads || []);
   updateComposerLabel();
@@ -1398,6 +1482,14 @@ function connectEvents() {
 
   eventSource.addEventListener('stopped', () => {
     fetchState();
+  });
+
+  eventSource.addEventListener('notice', (event) => {
+    const payload = parseEventData(event);
+    fetchState();
+    if (payload && typeof payload === 'object' && payload.message) {
+      toast(String(payload.message));
+    }
   });
 }
 

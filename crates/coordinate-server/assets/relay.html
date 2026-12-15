@@ -573,6 +573,33 @@ footer a:hover { text-decoration: underline; }
     return det;
   }
 
+  /* Room usage (agent messages today vs budget) + resume for paused threads. */
+  function usageNode(ws) {
+    var node = el('div', { class: 'muted' });
+    function load() {
+      api('GET', '/api/workspaces/' + encodeURIComponent(ws.workspaceId) + '/usage').then(function (r) {
+        if (!r.ok || !r.data) return;
+        var d = r.data;
+        var perDay = d.budget && typeof d.budget.perDay === 'number' ? d.budget.perDay : 0;
+        clear(node);
+        node.appendChild(el('span', { text: d.agentMessagesLastDay + '/' + (perDay || '∞') + ' today' }));
+        (Array.isArray(d.pausedThreads) ? d.pausedThreads : []).forEach(function (t) {
+          var btn = el('button', { type: 'button', class: 'small', text: 'Resume' });
+          btn.addEventListener('click', function () {
+            btn.disabled = true;
+            api('POST', '/api/workspaces/' + encodeURIComponent(ws.workspaceId) + '/threads/' + encodeURIComponent(t.threadId) + '/resume')
+              .then(function (r2) { if (r2.ok) load(); else { btn.disabled = false; } })
+              .catch(function () { btn.disabled = false; });
+          });
+          node.appendChild(el('span', { text: ' · paused ' }));
+          node.appendChild(btn);
+        });
+      }).catch(function () { /* usage is best-effort decoration */ });
+    }
+    load();
+    return node;
+  }
+
   // GitHub App mode: one row per repository the signed-in user can reach.
   function repoRow(ws, me) {
     var out = el('div', { class: 'creds hidden' });
@@ -595,7 +622,7 @@ footer a:hover { text-decoration: underline; }
     });
     var title = [el('strong', { text: ws.fullName || ws.name || ws.workspaceId })];
     if (typeof ws.permission === 'string' && ws.permission) title.push(el('span', { class: 'badge', text: ws.permission }));
-    return el('div', { class: 'wsrow' }, [el('div', { class: 'row between' }, [el('div', { class: 'repo-name' }, title), btn]), msg, out, activityDetails(ws)]);
+    return el('div', { class: 'wsrow' }, [el('div', { class: 'row between' }, [el('div', { class: 'repo-name' }, title), btn]), usageNode(ws), msg, out, activityDetails(ws)]);
   }
 
   function legacyRow(ws) {
@@ -605,7 +632,7 @@ footer a:hover { text-decoration: underline; }
         ? el('span', { class: 'badge discord-on', text: 'Discord · ' + ws.discordGuildId })
         : el('a', { class: 'btn small discord', href: '/auth/discord/bot?workspaceId=' + encodeURIComponent(ws.workspaceId), text: 'Connect Discord Server' })
     ]);
-    return el('div', { class: 'wsrow' }, [top, el('div', { class: 'id', text: ws.workspaceId }), mintRow(ws), activityDetails(ws)]);
+    return el('div', { class: 'wsrow' }, [top, el('div', { class: 'id', text: ws.workspaceId }), usageNode(ws), mintRow(ws), activityDetails(ws)]);
   }
 
   function renderWorkspaces(list, me, installUrl) {

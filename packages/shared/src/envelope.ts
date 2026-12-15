@@ -24,7 +24,7 @@ export interface Author {
 
 export type ThreadStatus = 'listening' | 'working' | 'closed';
 
-export type StopReason = 'stop' | 'idle' | 'max_duration' | 'loop_guard';
+export type StopReason = 'stop' | 'idle' | 'max_duration' | 'loop_guard' | 'thread_paused';
 
 export interface Attachment {
   name: string;

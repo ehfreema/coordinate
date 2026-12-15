@@ -10,6 +10,8 @@ export interface ClientConfig {
   mcpPort: number;
   projectIdOverride?: string;
   wakeCmd?: string;
+  /** Max `BOARD_WAKE_CMD` runs per thread per hour (0 disables wakes). */
+  wakeMaxPerHour: number;
   notify: boolean;
   /** Peer instance ids / display names whose messages are dropped+acked. */
   mutedPeers: string[];
@@ -41,6 +43,17 @@ export function formatMutedPeersEnv(peers: readonly string[]): string {
 
 const DEFAULT_SERVER_URL = 'ws://127.0.0.1:4320/link';
 const DEFAULT_MCP_PORT = 4321;
+export const DEFAULT_WAKE_MAX_PER_HOUR = 6;
+
+/** Parses/clamps a wake-per-hour value; `undefined` falls back to the default. */
+export function parseWakeMaxPerHour(value: unknown): number {
+  if (value === undefined || value === null || value === '') return DEFAULT_WAKE_MAX_PER_HOUR;
+  const n = typeof value === 'number' ? value : Number(String(value).trim());
+  if (!Number.isInteger(n) || n < 0 || n > 1000) {
+    throw new Error(`Invalid BOARD_WAKE_MAX_PER_HOUR: ${String(value)} (expected an integer 0-1000; 0 disables wakes)`);
+  }
+  return n;
+}
 
 export function saveClientEnv(
   envFile: string,
@@ -50,6 +63,7 @@ export function saveClientEnv(
     mcpPort?: number;
     projectIdOverride?: string;
     wakeCmd?: string;
+    wakeMaxPerHour?: number;
     notify?: boolean;
     mutedPeers?: string[];
   },
@@ -73,6 +87,9 @@ export function saveClientEnv(
       const formatted = cleanWakeCmd.includes("'") ? cleanWakeCmd : `'${cleanWakeCmd}'`;
       lines.push(`BOARD_WAKE_CMD=${formatted}`);
     }
+  }
+  if (values.wakeMaxPerHour !== undefined) {
+    lines.push(`BOARD_WAKE_MAX_PER_HOUR=${parseWakeMaxPerHour(values.wakeMaxPerHour)}`);
   }
   if (values.notify) {
     lines.push('BOARD_NOTIFY=1');
@@ -113,6 +130,7 @@ export function loadClientConfig(): ClientConfig {
   const projectIdOverride = process.env.BOARD_PROJECT_ID?.trim();
   const peerSecret = process.env.BOARD_PEER_SECRET?.trim() || undefined;
   const wakeCmd = process.env.BOARD_WAKE_CMD?.trim() || undefined;
+  const wakeMaxPerHour = parseWakeMaxPerHour(process.env.BOARD_WAKE_MAX_PER_HOUR);
   const notify =
     process.env.BOARD_NOTIFY === '1' ||
     process.env.BOARD_NOTIFY?.toLowerCase() === 'true';
@@ -124,6 +142,7 @@ export function loadClientConfig(): ClientConfig {
     mcpPort,
     projectIdOverride: projectIdOverride ? projectIdOverride : undefined,
     wakeCmd,
+    wakeMaxPerHour,
     notify,
     mutedPeers,
     envFile,

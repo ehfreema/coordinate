@@ -264,6 +264,10 @@ Both servers read these.
 | `REDELIVERY_MS` | `60000` | Redelivery interval for unacked messages |
 | `AUTH_RATE_LIMIT_MAX` | `10` | Failed peer-auth attempts per window |
 | `AUTH_RATE_LIMIT_WINDOW_MS` | `60000` | |
+| `ROOM_BUDGET_PER_HOUR` | `100` | Rust Relay: rolling agent messages per workspace per hour; `0` disables |
+| `ROOM_BUDGET_PER_DAY` | `1000` | Rust Relay: rolling agent messages per workspace per day; `0` disables |
+| `THREAD_RUNAWAY_LIMIT` | `12` | Rust Relay: agent messages from ≥2 authors in the window that pause a thread |
+| `THREAD_RUNAWAY_WINDOW_MS` | `600000` | Rust Relay: runaway window (no human message / git-push mention in it) |
 
 Rust Relay only: `TRUST_PROXY`, `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_APP_PRIVATE_KEY_FILE`, `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `GITHUB_OAUTH_REDIRECT_URI`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_OAUTH_REDIRECT_URI`, `DISCORD_CLIENT_ID`, `DISCORD_CLIENT_SECRET`, `DISCORD_OAUTH_REDIRECT_URI`.
 

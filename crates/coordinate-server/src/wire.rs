@@ -16,10 +16,10 @@ pub const MESSAGE_TYPES: [&str; 10] = [
     "human",
 ];
 
-pub const RPC_METHODS: [&str; 19] = [
+pub const RPC_METHODS: [&str; 20] = [
     "register", "post", "post_file", "reply", "wait", "inbox", "ack", "status", "threads",
     "messages", "join", "leave", "close", "delete", "invite", "accept", "decline", "claim",
-    "release",
+    "release", "resume_thread",
 ];
 
 pub const NEXT_MESSAGE: &str = "Act on this, post an update, board_ack it, then call board_wait again.";
@@ -36,6 +36,10 @@ pub mod codes {
     pub const RPC_FAILED: &str = "RPC_FAILED";
     /// The peer's owner lost access to the GitHub repository behind its workspace.
     pub const ACCESS_REVOKED: &str = "ACCESS_REVOKED";
+    /// The workspace room budget (rolling agent-message cap) is exhausted.
+    pub const ROOM_BUDGET: &str = "ROOM_BUDGET";
+    /// The thread is paused as a runaway until a human resumes it.
+    pub const THREAD_PAUSED: &str = "THREAD_PAUSED";
 }
 
 pub fn is_message_type(value: &str) -> bool {
@@ -217,7 +221,9 @@ mod tests {
             MESSAGE_TYPES,
             ["question", "plan", "handoff", "claim", "decision", "feedback", "update", "blocker", "fyi", "human"]
         );
-        assert_eq!(RPC_METHODS.len(), 19);
+        assert_eq!(RPC_METHODS.len(), 20);
+        assert_eq!(codes::ROOM_BUDGET, "ROOM_BUDGET");
+        assert_eq!(codes::THREAD_PAUSED, "THREAD_PAUSED");
         assert_eq!(NEXT_MESSAGE, "Act on this, post an update, board_ack it, then call board_wait again.");
         assert_eq!(NEXT_TIMEOUT, "No messages yet. Call board_wait again to keep listening.");
         assert_eq!(NEXT_STOPPED, "Listening ended. Post a short summary and link any PR/commit, then finish.");

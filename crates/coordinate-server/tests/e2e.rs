@@ -1515,6 +1515,66 @@ async fn workspace_audit_and_own_peer_revocation() {
 }
 
 #[tokio::test]
+async fn relay_usage_and_resume_endpoints() {
+    let (srv, _, _) = start_oauth(&["github"], |c| {
+        c.thread_runaway_limit = 2;
+        c.loop_guard_limit = 100;
+    })
+    .await;
+    let owner = seed_session(&srv, "github:42", "github");
+    let created: Value = owner
+        .send(owner.post(&srv.url("/api/workspaces")).json(&json!({"name": "W", "displayName": "first"})))
+        .await
+        .json()
+        .await
+        .unwrap();
+    let ws = created["workspaceId"].as_str().unwrap().to_string();
+    let secret1 = created["peerSecret"].as_str().unwrap().to_string();
+    let mint: Value = owner
+        .send(owner.post(&srv.url(&format!("/api/workspaces/{ws}/peers"))).json(&json!({"displayName": "second"})))
+        .await
+        .json()
+        .await
+        .unwrap();
+    let secret2 = mint["peerSecret"].as_str().unwrap().to_string();
+
+    let mut p1 = Peer::connect(srv.addr, &secret1).await;
+    p1.hello("p", &[]).await;
+    let posted = p1.ok("post", json!({"type": "plan", "body": "go"})).await;
+    let tid = posted["threadId"].as_str().unwrap().to_string();
+    let mut p2 = Peer::connect(srv.addr, &secret2).await;
+    p2.hello("p", &[]).await;
+    p2.ok("join", json!({"threadId": tid})).await;
+    p2.ok("post", json!({"threadId": tid, "type": "fyi", "body": "back at you"})).await;
+
+    let usage_url = srv.url(&format!("/api/workspaces/{ws}/usage"));
+    let usage: Value = owner.send(owner.get(&usage_url)).await.json().await.unwrap();
+    assert_eq!(usage["agentMessagesLastHour"], 2);
+    assert_eq!(usage["budget"]["perHour"], 100);
+    assert_eq!(usage["pausedThreads"].as_array().unwrap().len(), 1, "{usage}");
+    assert_eq!(usage["pausedThreads"][0]["threadId"], tid.as_str());
+    let anon = Browser::new(&srv);
+    assert_eq!(anon.send(anon.get(&usage_url)).await.status(), 401);
+    let other = seed_session(&srv, "github:99", "github");
+    assert_eq!(other.send(other.get(&usage_url)).await.status(), 403);
+
+    let resume_url = srv.url(&format!("/api/workspaces/{ws}/threads/{tid}/resume"));
+    let evil = owner.post_raw(&resume_url).header("origin", "https://evil.example");
+    assert_eq!(owner.send(evil).await.status(), 403, "cross-origin resume");
+    let res: Value = owner.send(owner.post(&resume_url)).await.json().await.unwrap();
+    assert_eq!(res["resumed"], true, "{res}");
+    let usage: Value = owner.send(owner.get(&usage_url)).await.json().await.unwrap();
+    assert_eq!(usage["pausedThreads"], json!([]));
+    let missing = srv.url(&format!("/api/workspaces/{ws}/threads/nope/resume"));
+    assert_eq!(owner.send(owner.post(&missing)).await.status(), 404);
+    // The relay page wires usage + resume into the workspace row.
+    let html = http().get(srv.url("/")).send().await.unwrap().text().await.unwrap();
+    for needle in ["/usage", "/resume", "today"] {
+        assert!(html.contains(needle), "relay page missing {needle}");
+    }
+}
+
+#[tokio::test]
 async fn cross_origin_cookie_posts_are_rejected() {
     let (srv, _, _) = start_oauth(&["github"], |_| {}).await;
     let owner = seed_session(&srv, "github:5", "github");
