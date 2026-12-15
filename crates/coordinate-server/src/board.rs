@@ -1,0 +1,2668 @@
+//! Board engine: the 19 RPC methods, real-time fan-out, wait/notify, loop guard.
+//!
+//! Behaviourally identical to `packages/server/src/core/board.ts` running in
+//! standalone mode (no Discord transport), with strict per-workspace isolation.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use base64::Engine;
+use rand::rngs::OsRng;
+use rand::RngCore;
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
+use serde_json::{json, Map, Value};
+use tokio::sync::{mpsc, Notify};
+
+use crate::config::ServerConfig;
+use crate::store::{audit, now_ms, Store};
+use crate::wire::{
+    addressed_to, is_message_type, is_valid_to, js_string, normalize_to, ServerFrame, ENVELOPE_VERSION,
+    NEXT_MESSAGE, NEXT_STOPPED, NEXT_TIMEOUT,
+};
+
+const MAX_WAIT_SECONDS: f64 = 50.0;
+const MAX_FILE_BYTES: usize = 10 * 1024 * 1024;
+
+const MESSAGE_COLUMNS: &str = r#"m.discord_message_id, m.thread_id, m.author_kind, m.author_id, m.author_name,
+  m.type, m."to" AS "to", m.body, m.refs, m.attachments, m.reply_needed, m.reply_to, m.envelope_version, m.created_at"#;
+
+// ------------------------------------------------------------------ errors
+
+/// RPC failure; the message is sent verbatim to the client as `RPC_FAILED`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardError(pub String);
+
+impl std::fmt::Display for BoardError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BoardError {}
+
+impl From<rusqlite::Error> for BoardError {
+    fn from(e: rusqlite::Error) -> Self {
+        BoardError(e.to_string())
+    }
+}
+
+type Res<T> = Result<T, BoardError>;
+
+fn fail<T>(msg: impl Into<String>) -> Res<T> {
+    Err(BoardError(msg.into()))
+}
+
+// -------------------------------------------------------------------- conn
+
+/// One authenticated WebSocket session. Mutable session identity lives behind `RwLock`s.
+pub struct PeerConn {
+    pub instance_id: String,
+    pub session_id: String,
+    pub workspace_id: String,
+    pub project_id: RwLock<Option<String>>,
+    pub branch: RwLock<Option<String>>,
+    pub head_commit: RwLock<Option<String>>,
+    pub roles: RwLock<Vec<String>>,
+    pub tx: mpsc::UnboundedSender<ServerFrame>,
+}
+
+fn read<T: Clone>(lock: &RwLock<T>) -> T {
+    lock.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn write<T>(lock: &RwLock<T>, value: T) {
+    *lock.write().unwrap_or_else(|e| e.into_inner()) = value;
+}
+
+impl PeerConn {
+    pub fn new(
+        instance_id: impl Into<String>,
+        session_id: impl Into<String>,
+        workspace_id: impl Into<String>,
+        project_id: Option<String>,
+        branch: Option<String>,
+        head_commit: Option<String>,
+        roles: Vec<String>,
+        tx: mpsc::UnboundedSender<ServerFrame>,
+    ) -> Self {
+        Self {
+            instance_id: instance_id.into(),
+            session_id: session_id.into(),
+            workspace_id: workspace_id.into(),
+            project_id: RwLock::new(project_id),
+            branch: RwLock::new(branch),
+            head_commit: RwLock::new(head_commit),
+            roles: RwLock::new(roles),
+            tx,
+        }
+    }
+
+    pub fn project_id(&self) -> Option<String> {
+        read(&self.project_id)
+    }
+    pub fn branch(&self) -> Option<String> {
+        read(&self.branch)
+    }
+    pub fn head_commit(&self) -> Option<String> {
+        read(&self.head_commit)
+    }
+    pub fn roles(&self) -> Vec<String> {
+        read(&self.roles)
+    }
+
+    /// Best-effort push; a closed receiver is ignored (the delivery row stays queued).
+    pub fn send(&self, frame: ServerFrame) {
+        let _ = self.tx.send(frame);
+    }
+}
+
+// --------------------------------------------------------------- loop guard
+
+/// Trips after `limit` consecutive agent-authored messages in a thread.
+#[derive(Debug, Clone, Copy)]
+pub struct LoopGuard {
+    pub limit: usize,
+}
+
+impl LoopGuard {
+    pub fn new(limit: usize) -> Self {
+        Self { limit }
+    }
+
+    pub fn consecutive_agent_count(&self, db: &Connection, thread_id: &str) -> Res<usize> {
+        let mut stmt = db.prepare(
+            "SELECT author_kind FROM messages WHERE thread_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT ?2",
+        )?;
+        let kinds = stmt
+            .query_map(params![thread_id, (self.limit + 1) as i64], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(kinds.iter().take_while(|k| k.as_str() == "agent").count())
+    }
+
+    pub fn is_tripped(&self, db: &Connection, thread_id: &str) -> Res<bool> {
+        Ok(self.consecutive_agent_count(db, thread_id)? >= self.limit)
+    }
+
+    pub fn check_after_agent_post(&self, db: &Connection, thread_id: &str) -> Res<(bool, usize)> {
+        let count = self.consecutive_agent_count(db, thread_id)?;
+        Ok((count >= self.limit, count))
+    }
+}
+
+// -------------------------------------------------------------------- rows
+
+#[derive(Debug, Clone)]
+struct ThreadRow {
+    thread_id: String,
+    project_id: String,
+    title: String,
+    status: String,
+    created_by: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct SessionRow {
+    instance_id: String,
+    project_id: String,
+    state: String,
+    stop_reason: Option<String>,
+    last_activity_at: i64,
+    created_at: i64,
+}
+
+#[derive(Debug, Clone)]
+struct MessageRow {
+    id: String,
+    thread_id: String,
+    author_kind: String,
+    author_id: String,
+    author_name: String,
+    msg_type: String,
+    to: String,
+    body: String,
+    refs: String,
+    attachments: String,
+    reply_needed: i64,
+    reply_to: Option<String>,
+    envelope_version: i64,
+    created_at: i64,
+}
+
+fn message_from_row(r: &Row<'_>) -> rusqlite::Result<MessageRow> {
+    Ok(MessageRow {
+        id: r.get(0)?,
+        thread_id: r.get(1)?,
+        author_kind: r.get(2)?,
+        author_id: r.get(3)?,
+        author_name: r.get(4)?,
+        msg_type: r.get(5)?,
+        to: r.get(6)?,
+        body: r.get(7)?,
+        refs: r.get(8)?,
+        attachments: r.get(9)?,
+        reply_needed: r.get(10)?,
+        reply_to: r.get(11)?,
+        envelope_version: r.get(12)?,
+        created_at: r.get(13)?,
+    })
+}
+
+struct NewMessage<'a> {
+    id: &'a str,
+    thread_id: &'a str,
+    author_kind: &'a str,
+    author_id: &'a str,
+    author_name: &'a str,
+    msg_type: &'a str,
+    to: &'a str,
+    body: &'a str,
+    refs: &'a [String],
+    reply_needed: bool,
+    reply_to: Option<&'a str>,
+    attachments: Value,
+}
+
+// ----------------------------------------------------------------- helpers
+
+fn random_id(prefix: &str, bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    OsRng.fill_bytes(&mut buf);
+    format!("{prefix}_{}", hex::encode(buf))
+}
+
+fn parse_json_array(raw: &str) -> Vec<String> {
+    match serde_json::from_str::<Value>(raw) {
+        Ok(Value::Array(items)) => items.into_iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn parse_attachments(raw: &str) -> Vec<Value> {
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(raw) else { return Vec::new() };
+    items
+        .into_iter()
+        .filter_map(|item| {
+            let rec = item.as_object()?;
+            let mut out = Map::new();
+            out.insert("name".into(), json!(rec.get("name").and_then(Value::as_str).unwrap_or("")));
+            out.insert(
+                "mimeType".into(),
+                json!(rec.get("mimeType").and_then(Value::as_str).unwrap_or("application/octet-stream")),
+            );
+            out.insert(
+                "size".into(),
+                match rec.get("size") {
+                    Some(n) if n.is_number() => n.clone(),
+                    _ => json!(0),
+                },
+            );
+            if let Some(url) = rec.get("url").and_then(Value::as_str) {
+                out.insert("url".into(), json!(url));
+            }
+            if let Some(data) = rec.get("dataBase64").and_then(Value::as_str) {
+                out.insert("dataBase64".into(), json!(data));
+            }
+            Some(Value::Object(out))
+        })
+        .collect()
+}
+
+fn string_array(value: Option<&Value>) -> Vec<String> {
+    match value {
+        Some(Value::Array(items)) => items.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn str_param<'a>(params: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    params.get(key).and_then(Value::as_str)
+}
+
+/// Node-style lenient base64 decode (either alphabet, whitespace/garbage ignored, padding optional).
+fn decode_base64_lenient(input: &str) -> Vec<u8> {
+    let mut cleaned: String = input
+        .chars()
+        .filter_map(|c| match c {
+            'A'..='Z' | 'a'..='z' | '0'..='9' | '+' | '/' => Some(c),
+            '-' => Some('+'),
+            '_' => Some('/'),
+            _ => None,
+        })
+        .collect();
+    if cleaned.len() % 4 == 1 {
+        cleaned.pop();
+    }
+    base64::engine::general_purpose::STANDARD_NO_PAD.decode(cleaned).unwrap_or_default()
+}
+
+fn thread_row(r: &Row<'_>) -> rusqlite::Result<ThreadRow> {
+    Ok(ThreadRow {
+        thread_id: r.get("thread_id")?,
+        project_id: r.get("project_id")?,
+        title: r.get("title")?,
+        status: r.get("status")?,
+        created_by: r.get("created_by")?,
+    })
+}
+
+fn get_thread(db: &Connection, thread_id: &str, workspace_id: &str) -> Res<Option<ThreadRow>> {
+    Ok(db
+        .query_row(
+            "SELECT * FROM threads WHERE thread_id = ?1 AND workspace_id = ?2",
+            params![thread_id, workspace_id],
+            thread_row,
+        )
+        .optional()?)
+}
+
+fn get_thread_any(db: &Connection, thread_id: &str) -> Res<Option<ThreadRow>> {
+    Ok(db.query_row("SELECT * FROM threads WHERE thread_id = ?1", [thread_id], thread_row).optional()?)
+}
+
+fn get_session(db: &Connection, session_id: &str) -> Res<Option<SessionRow>> {
+    Ok(db
+        .query_row("SELECT * FROM sessions WHERE session_id = ?1", [session_id], |r| {
+            Ok(SessionRow {
+                instance_id: r.get("instance_id")?,
+                project_id: r.get("project_id")?,
+                state: r.get("state")?,
+                stop_reason: r.get("stop_reason")?,
+                last_activity_at: r.get("last_activity_at")?,
+                created_at: r.get("created_at")?,
+            })
+        })
+        .optional()?)
+}
+
+/// `(display_name, owner_discord_id)` of a peer.
+fn get_peer(db: &Connection, instance_id: &str) -> Res<Option<(String, String)>> {
+    Ok(db
+        .query_row(
+            "SELECT display_name, owner_discord_id FROM peers WHERE instance_id = ?1",
+            [instance_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+}
+
+fn username_for(db: &Connection, instance_id: &str) -> Res<String> {
+    Ok(get_peer(db, instance_id)?.map(|p| p.0).unwrap_or_else(|| instance_id.to_string()))
+}
+
+fn touch_session(db: &Connection, session_id: &str) -> Res<()> {
+    db.execute("UPDATE sessions SET last_activity_at = ?1 WHERE session_id = ?2", params![now_ms(), session_id])?;
+    Ok(())
+}
+
+fn ensure_member(db: &Connection, thread_id: &str, session_id: &str) -> Res<()> {
+    db.execute(
+        "INSERT INTO thread_members (thread_id, session_id, joined_at, left_at) VALUES (?1, ?2, ?3, NULL)
+         ON CONFLICT(thread_id, session_id) DO UPDATE SET left_at = NULL, joined_at = excluded.joined_at",
+        params![thread_id, session_id, now_ms()],
+    )?;
+    Ok(())
+}
+
+fn sync_thread_status(db: &Connection, thread_id: &str, status: &str) -> Res<()> {
+    db.execute("UPDATE threads SET status = ?1 WHERE thread_id = ?2", params![status, thread_id])?;
+    Ok(())
+}
+
+fn count_active_members(db: &Connection, thread_id: &str) -> Res<i64> {
+    Ok(db.query_row(
+        "SELECT COUNT(*) FROM thread_members tm JOIN sessions s ON s.session_id = tm.session_id
+         WHERE tm.thread_id = ?1 AND tm.left_at IS NULL AND s.state = 'active'",
+        [thread_id],
+        |r| r.get(0),
+    )?)
+}
+
+fn active_joined_thread_ids(db: &Connection, session_id: &str) -> Res<Vec<String>> {
+    let mut stmt = db.prepare(
+        "SELECT tm.thread_id FROM thread_members tm JOIN sessions s ON s.session_id = tm.session_id
+         WHERE tm.session_id = ?1 AND tm.left_at IS NULL AND s.state = 'active' ORDER BY tm.joined_at ASC",
+    )?;
+    let rows = stmt.query_map([session_id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+    Ok(rows)
+}
+
+fn active_joined_session_ids(db: &Connection, thread_id: &str) -> Res<Vec<String>> {
+    let mut stmt = db.prepare(
+        "SELECT tm.session_id FROM thread_members tm JOIN sessions s ON s.session_id = tm.session_id
+         WHERE tm.thread_id = ?1 AND tm.left_at IS NULL AND s.state = 'active' ORDER BY tm.joined_at ASC",
+    )?;
+    let rows = stmt.query_map([thread_id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+    Ok(rows)
+}
+
+fn close_orphaned_threads(db: &Connection, thread_ids: &[String]) -> Res<()> {
+    for id in thread_ids {
+        if count_active_members(db, id)? == 0 {
+            sync_thread_status(db, id, "closed")?;
+        }
+    }
+    Ok(())
+}
+
+fn insert_message(db: &Connection, m: &NewMessage<'_>) -> Res<bool> {
+    let n = db.execute(
+        r#"INSERT OR IGNORE INTO messages
+             (discord_message_id, thread_id, author_kind, author_id, author_name, type, "to", body, refs, attachments,
+              reply_needed, reply_to, envelope_version, created_at)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"#,
+        params![
+            m.id,
+            m.thread_id,
+            m.author_kind,
+            m.author_id,
+            m.author_name,
+            m.msg_type,
+            m.to,
+            m.body,
+            serde_json::to_string(m.refs).unwrap_or_else(|_| "[]".into()),
+            m.attachments.to_string(),
+            m.reply_needed as i64,
+            m.reply_to,
+            ENVELOPE_VERSION,
+            now_ms(),
+        ],
+    )?;
+    Ok(n > 0)
+}
+
+fn upsert_session(db: &Connection, conn: &PeerConn, reset_stop: bool) -> Res<()> {
+    let now = now_ms();
+    let sql = if reset_stop {
+        "INSERT INTO sessions (session_id, instance_id, project_id, branch, head_commit, roles, state, stop_reason, last_seen, last_activity_at, created_at, workspace_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', NULL, ?7, ?8, ?9, ?10)
+         ON CONFLICT(session_id) DO UPDATE SET
+           instance_id = excluded.instance_id, project_id = excluded.project_id, branch = excluded.branch,
+           head_commit = excluded.head_commit, roles = excluded.roles, state = 'active', stop_reason = NULL,
+           last_seen = excluded.last_seen, last_activity_at = excluded.last_activity_at"
+    } else {
+        "INSERT INTO sessions (session_id, instance_id, project_id, branch, head_commit, roles, state, last_seen, last_activity_at, created_at, workspace_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7, ?8, ?9, ?10)
+         ON CONFLICT(session_id) DO UPDATE SET last_seen = excluded.last_seen"
+    };
+    db.execute(
+        sql,
+        params![
+            conn.session_id,
+            conn.instance_id,
+            conn.project_id().unwrap_or_else(|| "unknown".into()),
+            conn.branch(),
+            conn.head_commit(),
+            serde_json::to_string(&conn.roles()).unwrap_or_else(|_| "[]".into()),
+            now,
+            now,
+            now,
+            workspace_id_for(conn),
+        ],
+    )?;
+    Ok(())
+}
+
+fn workspace_id_for(conn: &PeerConn) -> String {
+    let ws = conn.workspace_id.trim();
+    if ws.is_empty() { "default".to_string() } else { ws.to_string() }
+}
+
+fn project_id_for(db: &Connection, conn: &PeerConn) -> Res<String> {
+    if let Some(p) = conn.project_id() {
+        return Ok(p);
+    }
+    Ok(get_session(db, &conn.session_id)?.map(|s| s.project_id).unwrap_or_else(|| "unknown".into()))
+}
+
+fn resolve_project_id(db: &Connection, conn: &PeerConn, params: &Map<String, Value>) -> Res<String> {
+    if let Some(p) = str_param(params, "projectId") {
+        if !p.trim().is_empty() {
+            return Ok(p.trim().to_string());
+        }
+    }
+    project_id_for(db, conn)
+}
+
+fn available_projects(db: &Connection, workspace_id: &str) -> Res<Value> {
+    let mut stmt = db.prepare(
+        "SELECT project_id FROM threads WHERE workspace_id = ?1
+         UNION
+         SELECT project_id FROM sessions WHERE workspace_id = ?1 AND project_id != 'unknown'
+         ORDER BY project_id",
+    )?;
+    let rows = stmt.query_map([workspace_id], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(Value::Array(rows.into_iter().map(|p| json!({"projectId": p, "forumChannelId": ""})).collect()))
+}
+
+/// Validates `type`, `to` and `envelopeVersion`; returns `(type, to)`.
+fn validate_envelope(
+    db: &Connection,
+    actor: &str,
+    params: &Map<String, Value>,
+    default_type: Option<&str>,
+) -> Res<(String, String)> {
+    let reject = |reason: String| -> Res<(String, String)> {
+        audit(db, actor, "envelope:rejected", Some(&reason));
+        fail(reason)
+    };
+    let raw_type = params.get("type");
+    let ty = match raw_type {
+        None => default_type,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => None,
+    };
+    let ty = match ty {
+        Some(t) if is_message_type(t) => t.to_string(),
+        _ => {
+            let shown = match raw_type {
+                None => default_type.map(str::to_string).unwrap_or_else(|| "undefined".into()),
+                other => js_string(other),
+            };
+            return reject(format!("invalid type: {shown} (type must be a valid board message type)"));
+        }
+    };
+    let to = normalize_to(str_param(params, "to"));
+    if !is_valid_to(&to) {
+        return reject(format!("invalid to: {to} (to must be a valid address)"));
+    }
+    if let Some(v) = params.get("envelopeVersion") {
+        if v.as_i64() != Some(ENVELOPE_VERSION as i64) {
+            return reject(format!(
+                "invalid envelopeVersion: {} (unsupported envelope version, expected {ENVELOPE_VERSION})",
+                js_string(Some(v))
+            ));
+        }
+    }
+    Ok((ty, to))
+}
+
+// ------------------------------------------------------------------ claims
+
+fn prune_expired_claims(db: &Connection, now: i64) -> Res<usize> {
+    Ok(db.execute("DELETE FROM claims WHERE expires_at <= ?1", [now])?)
+}
+
+fn acquire_claim(
+    db: &Connection,
+    workspace_id: &str,
+    project_id: &str,
+    session_id: &str,
+    instance_id: &str,
+    resource: &str,
+    ttl_minutes: Option<f64>,
+) -> Res<Value> {
+    let resource = resource.trim();
+    if resource.is_empty() {
+        return fail("resource is required");
+    }
+    let ttl = match ttl_minutes {
+        Some(t) if t.is_finite() => t.floor().clamp(1.0, 240.0) as i64,
+        _ => 30,
+    };
+    let now = now_ms();
+    let expires_at = now + ttl * 60 * 1000;
+
+    let tx = db.unchecked_transaction()?;
+    prune_expired_claims(&tx, now)?;
+    let existing: Option<(String, i64, Option<String>, Option<String>)> = tx
+        .query_row(
+            "SELECT c.session_id, c.expires_at, s.instance_id, p.display_name
+             FROM claims c
+             LEFT JOIN sessions s ON s.session_id = c.session_id
+             LEFT JOIN peers p ON p.instance_id = s.instance_id
+             WHERE c.workspace_id = ?1 AND c.resource = ?2 AND c.project_id = ?3",
+            params![workspace_id, resource, project_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    if let Some((holder_session, held_until, holder_instance, holder_name)) = existing {
+        if holder_session != session_id {
+            tx.commit()?;
+            let by = holder_name.or_else(|| holder_instance.clone()).unwrap_or_else(|| holder_session.clone());
+            return Ok(json!({
+                "status": "held",
+                "resource": resource,
+                "by": by,
+                "instanceId": holder_instance.unwrap_or_default(),
+                "sessionId": holder_session,
+                "expiresAt": held_until,
+            }));
+        }
+    }
+    tx.execute(
+        "INSERT INTO claims (workspace_id, resource, project_id, session_id, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(workspace_id, resource, project_id) DO UPDATE SET
+           session_id = excluded.session_id, expires_at = excluded.expires_at",
+        params![workspace_id, resource, project_id, session_id, expires_at],
+    )?;
+    audit(&tx, instance_id, "claim:acquired", Some(resource));
+    tx.commit()?;
+    Ok(json!({"status": "claimed", "resource": resource, "expiresAt": expires_at}))
+}
+
+fn list_session_claims(db: &Connection, session_id: &str) -> Res<Vec<Value>> {
+    prune_expired_claims(db, now_ms())?;
+    let mut stmt = db.prepare(
+        "SELECT resource, project_id, expires_at FROM claims WHERE session_id = ?1 ORDER BY expires_at ASC",
+    )?;
+    let rows = stmt
+        .query_map([session_id], |r| {
+            Ok(json!({"resource": r.get::<_, String>(0)?, "projectId": r.get::<_, String>(1)?, "expiresAt": r.get::<_, i64>(2)?}))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+// ----------------------------------------------------------------- invites
+
+struct CreatedInvite {
+    invite_id: String,
+    to_session_id: String,
+    to_instance_id: String,
+    to_name: String,
+    thread_id: String,
+    thread_title: String,
+    note: Option<String>,
+    created_at: i64,
+}
+
+impl CreatedInvite {
+    fn to_json(&self) -> Value {
+        json!({
+            "inviteId": self.invite_id,
+            "toSessionId": self.to_session_id,
+            "toInstanceId": self.to_instance_id,
+            "toName": self.to_name,
+            "threadId": self.thread_id,
+            "threadTitle": self.thread_title,
+            "note": self.note,
+            "createdAt": self.created_at,
+        })
+    }
+}
+
+fn create_invites(
+    db: &Connection,
+    conn: &PeerConn,
+    workspace_id: &str,
+    thread_id: Option<&str>,
+    note: Option<&str>,
+    to: Option<&str>,
+) -> Res<Vec<CreatedInvite>> {
+    let thread: (String, String, String) = if let Some(tid) = thread_id.filter(|t| !t.is_empty()) {
+        db.query_row(
+            "SELECT thread_id, title, project_id FROM threads WHERE thread_id = ?1 AND workspace_id = ?2",
+            params![tid, workspace_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .ok_or_else(|| BoardError(format!("unknown thread {tid}")))?
+    } else {
+        db.query_row(
+            "SELECT t.thread_id, t.title, t.project_id FROM thread_members tm
+             JOIN threads t ON t.thread_id = tm.thread_id
+             WHERE tm.session_id = ?1 AND tm.left_at IS NULL AND t.workspace_id = ?2
+             ORDER BY tm.joined_at DESC, t.last_activity DESC LIMIT 1",
+            params![conn.session_id, workspace_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .ok_or_else(|| BoardError("sender has no active joined thread".into()))?
+    };
+    let (thread_id, thread_title, thread_project) = thread;
+
+    let candidates: Vec<(String, String, String)> = {
+        let mut stmt = db.prepare(
+            "SELECT s.session_id, s.instance_id, p.display_name FROM sessions s
+             JOIN peers p ON p.instance_id = s.instance_id
+             WHERE s.project_id = ?1 AND s.state = 'active' AND s.session_id != ?2 AND s.workspace_id = ?3",
+        )?;
+        let rows = stmt
+            .query_map(params![thread_project, conn.session_id, workspace_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+
+    let mut created = Vec::new();
+    for (session_id, instance_id, display_name) in candidates {
+        if let Some(t) = to {
+            if !t.is_empty() && t != "all" && instance_id != t && session_id != t {
+                continue;
+            }
+        }
+        let member: bool = db
+            .query_row(
+                "SELECT 1 FROM thread_members WHERE thread_id = ?1 AND session_id = ?2 AND left_at IS NULL",
+                params![thread_id, session_id],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if member {
+            continue;
+        }
+        let pending: bool = db
+            .query_row(
+                "SELECT 1 FROM invites WHERE to_session = ?1 AND thread_id = ?2 AND status = 'pending'",
+                params![session_id, thread_id],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if pending {
+            continue;
+        }
+        let invite_id = random_id("inv", 6);
+        let created_at = now_ms();
+        db.execute(
+            "INSERT INTO invites (invite_id, from_session, to_session, thread_id, note, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6)",
+            params![invite_id, conn.session_id, session_id, thread_id, note, created_at],
+        )?;
+        audit(
+            db,
+            &conn.instance_id,
+            "invite:created",
+            Some(&format!("invite {invite_id} to {session_id} thread {thread_id}")),
+        );
+        created.push(CreatedInvite {
+            invite_id,
+            to_session_id: session_id,
+            to_instance_id: instance_id,
+            to_name: display_name,
+            thread_id: thread_id.clone(),
+            thread_title: thread_title.clone(),
+            note: note.map(str::to_string),
+            created_at,
+        });
+    }
+    Ok(created)
+}
+
+fn pending_invites(db: &Connection, session_id: &str, workspace_id: &str) -> Res<Vec<Value>> {
+    let mut stmt = db.prepare(
+        "SELECT i.invite_id, i.thread_id, t.title, i.from_session, s.instance_id, p.display_name,
+                s.branch, s.head_commit, i.note, i.created_at
+         FROM invites i
+         JOIN threads t ON t.thread_id = i.thread_id
+         JOIN sessions s ON s.session_id = i.from_session
+         JOIN peers p ON p.instance_id = s.instance_id
+         WHERE i.to_session = ?1 AND i.status = 'pending' AND t.workspace_id = ?2
+         ORDER BY i.created_at ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![session_id, workspace_id], |r| {
+            Ok(json!({
+                "inviteId": r.get::<_, String>(0)?,
+                "threadId": r.get::<_, String>(1)?,
+                "threadTitle": r.get::<_, String>(2)?,
+                "fromSessionId": r.get::<_, String>(3)?,
+                "fromInstanceId": r.get::<_, String>(4)?,
+                "fromName": r.get::<_, String>(5)?,
+                "fromBranch": r.get::<_, Option<String>>(6)?,
+                "fromHeadCommit": r.get::<_, Option<String>>(7)?,
+                "note": r.get::<_, Option<String>>(8)?,
+                "createdAt": r.get::<_, i64>(9)?,
+            }))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+// ----------------------------------------------------------- board service
+
+/// The board engine. Share as `Arc<BoardService>`.
+pub struct BoardService {
+    pub config: ServerConfig,
+    pub store: Arc<Store>,
+    pub loop_guard: LoopGuard,
+    pub active_connections: RwLock<HashMap<String, Arc<PeerConn>>>,
+    /// Per-session wakeups: `wait` parks on these instead of polling.
+    pub wait_notifiers: RwLock<HashMap<String, Arc<Notify>>>,
+}
+
+impl BoardService {
+    pub fn new(config: ServerConfig, store: Arc<Store>) -> Self {
+        let loop_guard = LoopGuard::new(config.loop_guard_limit);
+        Self {
+            config,
+            store,
+            loop_guard,
+            active_connections: RwLock::new(HashMap::new()),
+            wait_notifiers: RwLock::new(HashMap::new()),
+        }
+    }
+
+    // ------------------------------------------------------- notifiers
+
+    fn notifier(&self, session_id: &str) -> Arc<Notify> {
+        if let Some(n) = self.wait_notifiers.read().unwrap_or_else(|e| e.into_inner()).get(session_id) {
+            return n.clone();
+        }
+        self.wait_notifiers
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(session_id.to_string())
+            .or_insert_with(|| Arc::new(Notify::new()))
+            .clone()
+    }
+
+    fn wake(&self, session_id: &str) {
+        if let Some(n) = self.wait_notifiers.read().unwrap_or_else(|e| e.into_inner()).get(session_id) {
+            n.notify_one();
+        }
+    }
+
+    fn connection(&self, session_id: &str) -> Option<Arc<PeerConn>> {
+        self.active_connections.read().unwrap_or_else(|e| e.into_inner()).get(session_id).cloned()
+    }
+
+    // ------------------------------------------------------- lifecycle
+
+    pub fn on_connect(&self, conn: &Arc<PeerConn>) {
+        self.active_connections
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(conn.session_id.clone(), conn.clone());
+        self.notifier(&conn.session_id);
+        let db = self.store.lock();
+        if let Err(e) = upsert_session(&db, conn, true) {
+            tracing::warn!("on_connect: {e}");
+        }
+    }
+
+    /// Marks the session disconnected, wakes its waiters and closes threads left without active members.
+    pub fn on_disconnect(&self, conn: &Arc<PeerConn>) {
+        self.active_connections.write().unwrap_or_else(|e| e.into_inner()).remove(&conn.session_id);
+        {
+            let db = self.store.lock();
+            let result = (|| -> Res<()> {
+                db.execute(
+                    "UPDATE sessions SET state = 'disconnected', last_seen = ?1 WHERE session_id = ?2",
+                    params![now_ms(), conn.session_id],
+                )?;
+                let ids = joined_thread_ids(&db, &conn.session_id)?;
+                close_orphaned_threads(&db, &ids)
+            })();
+            if let Err(e) = result {
+                tracing::warn!("on_disconnect: {e}");
+            }
+        }
+        self.wake(&conn.session_id);
+        self.wait_notifiers.write().unwrap_or_else(|e| e.into_inner()).remove(&conn.session_id);
+    }
+
+    /// Stops a session (owner `stop`, idle, max duration, loop guard), pushing `stopped` and waking `wait`.
+    pub fn stop_session(&self, session_id: &str, reason: &str) {
+        let db = self.store.lock();
+        if let Err(e) = self.stop_session_db(&db, session_id, reason) {
+            tracing::warn!("stop_session: {e}");
+        }
+    }
+
+    fn stop_session_db(&self, db: &Connection, session_id: &str, reason: &str) -> Res<()> {
+        db.execute(
+            "UPDATE sessions SET state = 'stopped', stop_reason = ?1, last_seen = ?2 WHERE session_id = ?3",
+            params![reason, now_ms(), session_id],
+        )?;
+        if let Some(peer) = self.connection(session_id) {
+            peer.send(ServerFrame::push("stopped", json!({"reason": reason})));
+        }
+        self.wake(session_id);
+        let ids = joined_thread_ids(db, session_id)?;
+        close_orphaned_threads(db, &ids)
+    }
+
+    // -------------------------------------------------------- dispatch
+
+    /// Runs one RPC. On success, object results are augmented with `pendingInvites`.
+    pub async fn handle_rpc(&self, conn: &Arc<PeerConn>, method: &str, params: Value) -> Result<Value, String> {
+        let empty = Map::new();
+        let p = params.as_object().unwrap_or(&empty);
+        let result = if method == "wait" {
+            self.wait(conn, p).await.map_err(|e| e.0)?
+        } else {
+            let db = self.store.lock();
+            self.dispatch(&db, conn, method, p).map_err(|e| e.0)?
+        };
+        Ok(self.with_pending_invites(conn, result))
+    }
+
+    fn with_pending_invites(&self, conn: &PeerConn, result: Value) -> Value {
+        match result {
+            Value::Object(mut map) => {
+                let db = self.store.lock();
+                let invites = pending_invites(&db, &conn.session_id, &workspace_id_for(conn)).unwrap_or_default();
+                map.insert("pendingInvites".into(), Value::Array(invites));
+                Value::Object(map)
+            }
+            other => other,
+        }
+    }
+
+    fn dispatch(&self, db: &Connection, conn: &Arc<PeerConn>, method: &str, p: &Map<String, Value>) -> Res<Value> {
+        match method {
+            "register" => self.register(db, conn, p),
+            "post" => self.post(db, conn, p),
+            "post_file" => self.post_file(db, conn, p),
+            "reply" => self.reply(db, conn, p),
+            "inbox" => self.inbox(db, conn),
+            "ack" => self.ack(db, conn, p),
+            "status" => self.status(db, conn),
+            "threads" => self.threads(db, conn, p),
+            "messages" => self.messages(db, conn, p),
+            "join" => self.join(db, conn, p),
+            "leave" => self.leave(db, conn, p),
+            "close" => self.close_thread(db, conn, p),
+            "delete" => self.delete_thread(db, conn, p),
+            "invite" => self.invite(db, conn, p),
+            "accept" => self.accept(db, conn, p),
+            "decline" => self.decline(db, conn, p),
+            "claim" => self.claim(db, conn, p),
+            "release" => self.release(db, conn, p),
+            other => fail(format!("method {other} is not implemented yet")),
+        }
+    }
+
+    // ------------------------------------------------------------- rpc
+
+    fn register(&self, db: &Connection, conn: &Arc<PeerConn>, p: &Map<String, Value>) -> Res<Value> {
+        if let Some(v) = str_param(p, "projectId") {
+            write(&conn.project_id, Some(v.to_string()));
+        }
+        if let Some(v) = str_param(p, "branch") {
+            write(&conn.branch, Some(v.to_string()));
+        }
+        if let Some(v) = str_param(p, "headCommit") {
+            write(&conn.head_commit, Some(v.to_string()));
+        }
+        if let Some(Value::Array(_)) = p.get("roles") {
+            write(&conn.roles, string_array(p.get("roles")));
+        }
+        upsert_session(db, conn, true)?;
+        audit(db, &conn.instance_id, "board:register", Some(&conn.project_id().unwrap_or_else(|| "unknown".into())));
+        let ws = workspace_id_for(conn);
+        Ok(json!({
+            "sessionId": conn.session_id,
+            "instanceId": conn.instance_id,
+            "projectId": conn.project_id(),
+            "workspaceId": ws,
+            "availableProjects": available_projects(db, &ws)?,
+        }))
+    }
+
+    fn post(&self, db: &Connection, conn: &Arc<PeerConn>, p: &Map<String, Value>) -> Res<Value> {
+        upsert_session(db, conn, false)?;
+        let (ty, to) = validate_envelope(db, &conn.instance_id, p, None)?;
+        let body = str_param(p, "body").map(str::trim).unwrap_or("");
+        if body.is_empty() {
+            return fail("body is required");
+        }
+        let reply_to = match p.get("replyTo") {
+            None => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => return fail("replyTo must be a string"),
+        };
+        let refs = string_array(p.get("refs"));
+        let reply_needed = p.get("replyNeeded") != Some(&Value::Bool(false));
+        let tags = string_array(p.get("tags"));
+        let username = username_for(db, &conn.instance_id)?;
+        let ws = workspace_id_for(conn);
+        let message_id = random_id("msg", 8);
+
+        let thread_id: String;
+        if let Some(requested) = str_param(p, "threadId").filter(|t| !t.is_empty()) {
+            let thread = get_thread(db, requested, &ws)?
+                .ok_or_else(|| BoardError(format!("unknown thread {requested}")))?;
+            thread_id = thread.thread_id;
+            ensure_member(db, &thread_id, &conn.session_id)?;
+            sync_thread_status(db, &thread_id, "working")?;
+            db.execute("UPDATE threads SET last_activity = ?1 WHERE thread_id = ?2", params![now_ms(), thread_id])?;
+        } else {
+            let project_id = resolve_project_id(db, conn, p)?;
+            if project_id.trim().is_empty() {
+                return fail("projectId is required");
+            }
+            let title = match str_param(p, "title").map(str::trim) {
+                Some(t) if !t.is_empty() => t.to_string(),
+                _ => body.split('\n').next().unwrap_or("").chars().take(100).collect(),
+            };
+            thread_id = random_id("thr", 8);
+            let now = now_ms();
+            db.execute(
+                "INSERT INTO threads (thread_id, project_id, title, kind_tags, status, created_by, created_at, last_activity, workspace_id)
+                 VALUES (?1, ?2, ?3, ?4, 'working', ?5, ?6, ?7, ?8)",
+                params![
+                    thread_id,
+                    project_id,
+                    title,
+                    serde_json::to_string(&tags).unwrap_or_else(|_| "[]".into()),
+                    conn.session_id,
+                    now,
+                    now,
+                    ws
+                ],
+            )?;
+            ensure_member(db, &thread_id, &conn.session_id)?;
+        }
+
+        insert_message(
+            db,
+            &NewMessage {
+                id: &message_id,
+                thread_id: &thread_id,
+                author_kind: "agent",
+                author_id: &conn.instance_id,
+                author_name: &username,
+                msg_type: &ty,
+                to: &to,
+                body,
+                refs: &refs,
+                reply_needed,
+                reply_to,
+                attachments: json!([]),
+            },
+        )?;
+        touch_session(db, &conn.session_id)?;
+        self.after_agent_post(db, conn, &thread_id, &message_id, &to)?;
+        Ok(json!({"threadId": thread_id, "messageId": message_id}))
+    }
+
+    fn post_file(&self, db: &Connection, conn: &Arc<PeerConn>, p: &Map<String, Value>) -> Res<Value> {
+        upsert_session(db, conn, false)?;
+        let thread_id = str_param(p, "threadId").map(str::trim).unwrap_or("");
+        if thread_id.is_empty() {
+            return fail("threadId is required");
+        }
+        let filename = str_param(p, "filename").map(str::trim).unwrap_or("");
+        if filename.is_empty() {
+            return fail("filename is required");
+        }
+        let mime_type = str_param(p, "mimeType").map(str::trim).unwrap_or("");
+        if mime_type.is_empty() {
+            return fail("mimeType is required");
+        }
+        let data_b64 = str_param(p, "dataBase64").unwrap_or("");
+        if data_b64.is_empty() {
+            return fail("dataBase64 is required");
+        }
+        let data = decode_base64_lenient(data_b64);
+        if data.is_empty() || data.len() > MAX_FILE_BYTES {
+            return fail("file data must be non-empty and at most 10 MiB");
+        }
+        let ws = workspace_id_for(conn);
+        let thread =
+            get_thread(db, thread_id, &ws)?.ok_or_else(|| BoardError(format!("unknown thread {thread_id}")))?;
+
+        let caption = str_param(p, "caption");
+        let body = caption.map(str::to_string).unwrap_or_else(|| format!("[file] {filename}"));
+        let username = username_for(db, &conn.instance_id)?;
+        let message_id = random_id("msg", 8);
+        insert_message(
+            db,
+            &NewMessage {
+                id: &message_id,
+                thread_id: &thread.thread_id,
+                author_kind: "agent",
+                author_id: &conn.instance_id,
+                author_name: &username,
+                msg_type: "update",
+                to: "all",
+                body: &body,
+                refs: &[],
+                reply_needed: true,
+                reply_to: None,
+                attachments: json!([{"name": filename, "mimeType": mime_type, "size": data.len()}]),
+            },
+        )?;
+        sync_thread_status(db, &thread.thread_id, "working")?;
+        ensure_member(db, &thread.thread_id, &conn.session_id)?;
+        db.execute("UPDATE threads SET last_activity = ?1 WHERE thread_id = ?2", params![now_ms(), thread.thread_id])?;
+        touch_session(db, &conn.session_id)?;
+        self.after_agent_post(db, conn, &thread.thread_id, &message_id, "all")?;
+        Ok(json!({"threadId": thread.thread_id, "messageId": message_id}))
+    }
+
+    fn reply(&self, db: &Connection, conn: &Arc<PeerConn>, p: &Map<String, Value>) -> Res<Value> {
+        upsert_session(db, conn, false)?;
+        let message_id = str_param(p, "messageId").unwrap_or("");
+        if message_id.is_empty() {
+            return fail("messageId is required");
+        }
+        let body = str_param(p, "body").map(str::trim).unwrap_or("");
+        if body.is_empty() {
+            return fail("body is required");
+        }
+        let ws = workspace_id_for(conn);
+        let target: Option<(String, String)> = db
+            .query_row(
+                "SELECT m.discord_message_id, m.thread_id FROM messages m
+                 JOIN threads t ON t.thread_id = m.thread_id
+                 WHERE m.discord_message_id = ?1 AND t.workspace_id = ?2",
+                params![message_id, ws],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (target_id, target_thread) = target.ok_or_else(|| BoardError(format!("unknown message {message_id}")))?;
+        let (ty, to) = validate_envelope(db, &conn.instance_id, p, Some("update"))?;
+        let thread = get_thread(db, &target_thread, &ws)?
+            .ok_or_else(|| BoardError(format!("unknown thread {target_thread}")))?;
+        let refs = string_array(p.get("refs"));
+        let reply_needed = p.get("replyNeeded") != Some(&Value::Bool(false));
+        let username = username_for(db, &conn.instance_id)?;
+        let new_id = random_id("msg", 8);
+        insert_message(
+            db,
+            &NewMessage {
+                id: &new_id,
+                thread_id: &thread.thread_id,
+                author_kind: "agent",
+                author_id: &conn.instance_id,
+                author_name: &username,
+                msg_type: &ty,
+                to: &to,
+                body,
+                refs: &refs,
+                reply_needed,
+                reply_to: Some(&target_id),
+                attachments: json!([]),
+            },
+        )?;
+        sync_thread_status(db, &thread.thread_id, "working")?;
+        ensure_member(db, &thread.thread_id, &conn.session_id)?;
+        db.execute("UPDATE threads SET last_activity = ?1 WHERE thread_id = ?2", params![now_ms(), thread.thread_id])?;
+        touch_session(db, &conn.session_id)?;
+        self.after_agent_post(db, conn, &thread.thread_id, &new_id, &to)?;
+        Ok(json!({"threadId": thread.thread_id, "messageId": new_id}))
+    }
+
+    /// Long-poll: returns the next delivery, or `timeout`/`stopped`. Wakes instantly via `Notify`.
+    async fn wait(&self, conn: &Arc<PeerConn>, p: &Map<String, Value>) -> Res<Value> {
+        let notify = self.notifier(&conn.session_id);
+        {
+            let db = self.store.lock();
+            upsert_session(&db, conn, false)?;
+            for id in active_joined_thread_ids(&db, &conn.session_id)? {
+                let _ = sync_thread_status(&db, &id, "listening");
+            }
+        }
+        let raw_seconds = p.get("timeoutSeconds").and_then(Value::as_f64).unwrap_or(25.0);
+        let clamped = raw_seconds.clamp(1.0, MAX_WAIT_SECONDS);
+        let request_deadline = now_ms() + (clamped * 1000.0) as i64;
+        let max_session = self.config.max_session_ms as i64;
+        let idle_timeout = self.config.idle_timeout_ms as i64;
+
+        loop {
+            let remaining_ms = {
+                let db = self.store.lock();
+                let session = get_session(&db, &conn.session_id)?;
+                if let Some(reason) = session.as_ref().and_then(|s| s.stop_reason.clone()) {
+                    return Ok(json!({"status": "stopped", "reason": reason, "next": NEXT_STOPPED}));
+                }
+                let now = now_ms();
+                if let Some(s) = &session {
+                    if now - s.created_at >= max_session {
+                        self.stop_session_db(&db, &conn.session_id, "max_duration")?;
+                        return Ok(json!({"status": "stopped", "reason": "max_duration", "next": NEXT_STOPPED}));
+                    }
+                }
+                let last_act = match &session {
+                    Some(s) if s.last_activity_at > 0 => s.last_activity_at,
+                    Some(s) => s.created_at,
+                    None => now,
+                };
+                if now - last_act >= idle_timeout {
+                    self.stop_session_db(&db, &conn.session_id, "idle")?;
+                    return Ok(json!({"status": "stopped", "reason": "idle", "next": NEXT_STOPPED}));
+                }
+
+                if let Some(row) = self.take_next_delivery(&db, conn, now)? {
+                    touch_session(&db, &conn.session_id)?;
+                    sync_thread_status(&db, &row.thread_id, "working")?;
+                    let message = self.to_board_message(&db, &row, &conn.session_id)?;
+                    return Ok(json!({"status": "message", "message": message, "next": NEXT_MESSAGE}));
+                }
+
+                let created = session.as_ref().map(|s| s.created_at).unwrap_or(now);
+                let stop_deadline = request_deadline.min(created + max_session).min(last_act + idle_timeout);
+                let remaining = stop_deadline - now_ms();
+                if remaining <= 0 {
+                    if now_ms() >= request_deadline {
+                        return Ok(json!({"status": "timeout", "next": NEXT_TIMEOUT}));
+                    }
+                    continue;
+                }
+                remaining
+            };
+            let _ = tokio::time::timeout(Duration::from_millis(remaining_ms as u64), notify.notified()).await;
+        }
+    }
+
+    fn inbox(&self, db: &Connection, conn: &Arc<PeerConn>) -> Res<Value> {
+        upsert_session(db, conn, false)?;
+        let now = now_ms();
+        let cutoff = now - self.config.redelivery_ms as i64;
+        let ws = workspace_id_for(conn);
+        let rows: Vec<MessageRow> = {
+            let mut stmt = db.prepare(&format!(
+                "SELECT {MESSAGE_COLUMNS} FROM deliveries d
+                 JOIN messages m ON m.discord_message_id = d.message_id
+                 JOIN threads t ON t.thread_id = m.thread_id
+                 WHERE d.session_id = ?1 AND d.acked_at IS NULL AND (d.delivered_at IS NULL OR d.delivered_at <= ?2)
+                   AND t.workspace_id = ?3
+                 ORDER BY m.created_at ASC, m.rowid ASC"
+            ))?;
+            let collected = stmt
+                .query_map(params![conn.session_id, cutoff, ws], message_from_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            collected
+        };
+        for row in &rows {
+            db.execute(
+                "UPDATE deliveries SET delivered_at = ?1 WHERE message_id = ?2 AND session_id = ?3",
+                params![now, row.id, conn.session_id],
+            )?;
+        }
+        if !rows.is_empty() {
+            db.execute("UPDATE sessions SET last_activity_at = ?1 WHERE session_id = ?2", params![now, conn.session_id])?;
+        }
+        let messages = rows
+            .iter()
+            .map(|r| self.to_board_message(db, r, &conn.session_id))
+            .collect::<Res<Vec<_>>>()?;
+        Ok(json!({"messages": messages}))
+    }
+
+    fn ack(&self, db: &Connection, conn: &Arc<PeerConn>, p: &Map<String, Value>) -> Res<Value> {
+        let message_id = str_param(p, "messageId").unwrap_or("");
+        if message_id.is_empty() {
+            return fail("messageId is required");
+        }
+        let now = now_ms();
+        let changed = db.execute(
+            "UPDATE deliveries SET acked_at = ?1 WHERE message_id = ?2 AND session_id = ?3 AND acked_at IS NULL",
+            params![now, message_id, conn.session_id],
+        )?;
+        if changed == 0 {
+            return fail(format!("no delivered message {message_id} for this session"));
+        }
+        db.execute("UPDATE sessions SET last_activity_at = ?1 WHERE session_id = ?2", params![now, conn.session_id])?;
+        Ok(json!({"ok": true}))
+    }
+
+    fn status(&self, db: &Connection, conn: &Arc<PeerConn>) -> Res<Value> {
+        upsert_session(db, conn, false)?;
+        let ws = workspace_id_for(conn);
+        let session = get_session(db, &conn.session_id)?;
+        let threads: Vec<Value> = {
+            let mut stmt = db.prepare(
+                "SELECT t.thread_id, t.title, t.status, t.project_id FROM thread_members tm
+                 JOIN threads t ON t.thread_id = tm.thread_id
+                 WHERE tm.session_id = ?1 AND tm.left_at IS NULL AND t.workspace_id = ?2",
+            )?;
+            let collected = stmt
+                .query_map(params![conn.session_id, ws], |r| {
+                    let id: String = r.get(0)?;
+                    Ok(json!({
+                        "threadId": id,
+                        "thread_id": id,
+                        "title": r.get::<_, String>(1)?,
+                        "status": r.get::<_, String>(2)?,
+                        "projectId": r.get::<_, String>(3)?,
+                    }))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            collected
+        };
+        let project_id = session.as_ref().map(|s| s.project_id.clone()).or_else(|| conn.project_id());
+        Ok(json!({
+            "sessionId": conn.session_id,
+            "instanceId": conn.instance_id,
+            "projectId": project_id,
+            "state": session.as_ref().map(|s| s.state.clone()).unwrap_or_else(|| "active".into()),
+            "stopReason": session.as_ref().and_then(|s| s.stop_reason.clone()),
+            "connected": true,
+            "threads": threads,
+            "claims": list_session_claims(db, &conn.session_id)?,
+            "workspaceId": ws,
+            "availableProjects": available_projects(db, &ws)?,
+        }))
+    }
+
+    fn threads(&self, db: &Connection, conn: &Arc<PeerConn>, p: &Map<String, Value>) -> Res<Value> {
+        let all_projects = str_param(p, "projectId") == Some("all");
+        let project_id = if all_projects { None } else { Some(resolve_project_id(db, conn, p)?) };
+
+        let mut status_value: Option<String> = None;
+        let condition = match p.get("status") {
+            None => "status != 'closed'",
+            Some(Value::String(s)) if s == "all" => "1 = 1",
+            Some(Value::String(s)) if ["listening", "working", "closed"].contains(&s.as_str()) => {
+                status_value = Some(s.clone());
+                "status = ?"
+            }
+            other => return fail(format!("invalid status {}", js_string(other))),
+        };
+
+        let ws = workspace_id_for(conn);
+        let mut where_parts = vec!["workspace_id = ?".to_string()];
+        let mut args: Vec<String> = vec![ws.clone()];
+        if let Some(pid) = &project_id {
+            where_parts.push("project_id = ?".into());
+            args.push(pid.clone());
+        }
+        where_parts.push(condition.to_string());
+        if let Some(s) = status_value {
+            args.push(s);
+        }
+        let sql = format!(
+            "SELECT thread_id, title, kind_tags, status, last_activity, project_id, created_by FROM threads
+             WHERE {} ORDER BY last_activity DESC LIMIT 50",
+            where_parts.join(" AND ")
+        );
+
+        type ThreadSummary = (String, String, String, String, i64, String, Option<String>);
+        let rows: Vec<ThreadSummary> = {
+            let mut stmt = db.prepare(&sql)?;
+            let collected = stmt
+                .query_map(params_from_iter(args.iter()), |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            collected
+        };
+
+        let tag_filter = str_param(p, "tag").filter(|t| !t.is_empty()).map(str::to_lowercase);
+        let mut out = Vec::new();
+        for (thread_id, title, kind_tags, status, last_activity, project, created_by) in rows {
+            let tags = parse_json_array(&kind_tags);
+            if let Some(filter) = &tag_filter {
+                if !tags.iter().any(|t| t.to_lowercase() == *filter) {
+                    continue;
+                }
+            }
+            let mut stmt = db.prepare(
+                "SELECT tm.session_id, s.instance_id, p.display_name, s.branch
+                 FROM thread_members tm
+                 JOIN sessions s ON s.session_id = tm.session_id
+                 LEFT JOIN peers p ON p.instance_id = s.instance_id
+                 WHERE tm.thread_id = ?1 AND tm.left_at IS NULL AND s.state = 'active' AND s.workspace_id = ?2
+                 ORDER BY tm.joined_at ASC",
+            )?;
+            let members = stmt
+                .query_map(params![thread_id, ws], |r| {
+                    let instance_id: String = r.get(1)?;
+                    let display: Option<String> = r.get(2)?;
+                    Ok(json!({
+                        "sessionId": r.get::<_, String>(0)?,
+                        "displayName": display.unwrap_or_else(|| instance_id.clone()),
+                        "instanceId": instance_id,
+                        "branch": r.get::<_, Option<String>>(3)?,
+                    }))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            out.push(json!({
+                "threadId": thread_id,
+                "title": title,
+                "tags": tags,
+                "status": status,
+                "lastActivity": last_activity,
+                "projectId": project,
+                "createdBy": created_by,
+                "members": members,
+            }));
+        }
+        Ok(json!({"threads": out}))
+    }
+
+    fn messages(&self, db: &Connection, conn: &Arc<PeerConn>, p: &Map<String, Value>) -> Res<Value> {
+        let thread_id = str_param(p, "threadId").map(str::trim).unwrap_or("");
+        if thread_id.is_empty() {
+            return fail("threadId is required");
+        }
+        let thread = get_thread(db, thread_id, &workspace_id_for(conn))?
+            .ok_or_else(|| BoardError(format!("unknown thread {thread_id}")))?;
+        let limit = match p.get("limit").and_then(Value::as_f64) {
+            Some(l) if l.is_finite() => l.floor().clamp(1.0, 100.0) as i64,
+            _ => 30,
+        };
+        let mut rows: Vec<MessageRow> = {
+            let mut stmt = db.prepare(&format!(
+                "SELECT {MESSAGE_COLUMNS} FROM messages m WHERE m.thread_id = ?1
+                 ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?2"
+            ))?;
+            let collected = stmt
+                .query_map(params![thread_id, limit], message_from_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            collected
+        };
+        rows.reverse();
+        let messages = rows
+            .iter()
+            .map(|r| self.to_board_message(db, r, &conn.session_id))
+            .collect::<Res<Vec<_>>>()?;
+        Ok(json!({
+            "threadId": thread.thread_id,
+            "projectId": thread.project_id,
+            "title": thread.title,
+            "status": thread.status,
+            "messages": messages,
+        }))
+    }
+
+    fn join(&self, db: &Connection, conn: &Arc<PeerConn>, p: &Map<String, Value>) -> Res<Value> {
+        upsert_session(db, conn, false)?;
+        let thread_id = str_param(p, "threadId").unwrap_or("");
+        let thread = if thread_id.is_empty() { None } else { get_thread(db, thread_id, &workspace_id_for(conn))? };
+        let thread = thread.ok_or_else(|| BoardError(format!("unknown thread {thread_id}")))?;
+        ensure_member(db, &thread.thread_id, &conn.session_id)?;
+        touch_session(db, &conn.session_id)?;
+        Ok(json!({"threadId": thread.thread_id, "title": thread.title, "status": thread.status}))
+    }
+
+    fn leave(&self, db: &Connection, conn: &Arc<PeerConn>, p: &Map<String, Value>) -> Res<Value> {
+        let thread_id = str_param(p, "threadId").unwrap_or("");
+        if thread_id.is_empty() {
+            return fail("threadId is required");
+        }
+        if get_thread(db, thread_id, &workspace_id_for(conn))?.is_none() {
+            return fail(format!("unknown thread {thread_id}"));
+        }
+        db.execute(
+            "UPDATE thread_members SET left_at = ?1 WHERE thread_id = ?2 AND session_id = ?3 AND left_at IS NULL",
+            params![now_ms(), thread_id, conn.session_id],
+        )?;
+        touch_session(db, &conn.session_id)?;
+        if count_active_members(db, thread_id)? == 0 {
+            sync_thread_status(db, thread_id, "closed")?;
+        }
+        Ok(json!({"ok": true}))
+    }
+
+    fn close_thread(&self, db: &Connection, conn: &Arc<PeerConn>, p: &Map<String, Value>) -> Res<Value> {
+        let thread_id = str_param(p, "threadId").map(str::trim).unwrap_or("");
+        if thread_id.is_empty() {
+            return fail("threadId is required");
+        }
+        let thread = get_thread(db, thread_id, &workspace_id_for(conn))?
+            .ok_or_else(|| BoardError(format!("unknown thread {thread_id}")))?;
+        db.execute(
+            "UPDATE thread_members SET left_at = ?1 WHERE thread_id = ?2 AND left_at IS NULL",
+            params![now_ms(), thread_id],
+        )?;
+        sync_thread_status(db, thread_id, "closed")?;
+        let archive = p.get("archive") != Some(&Value::Bool(false));
+        touch_session(db, &conn.session_id)?;
+        audit(db, &conn.instance_id, "thread:closed", Some(&format!("{thread_id} ({})", thread.project_id)));
+        Ok(json!({
+            "ok": true,
+            "threadId": thread_id,
+            "projectId": thread.project_id,
+            "status": "closed",
+            "archived": archive,
+        }))
+    }
+
+    fn delete_thread(&self, db: &Connection, conn: &Arc<PeerConn>, p: &Map<String, Value>) -> Res<Value> {
+        let thread_id = str_param(p, "threadId").map(str::trim).unwrap_or("");
+        if thread_id.is_empty() {
+            return fail("threadId is required");
+        }
+        let ws = workspace_id_for(conn);
+        let thread =
+            get_thread(db, thread_id, &ws)?.ok_or_else(|| BoardError(format!("unknown thread {thread_id}")))?;
+
+        let caller_owner: Option<String> =
+            get_peer(db, &conn.instance_id)?.map(|p| p.1).filter(|o| !o.is_empty());
+
+        if let Some(created_by) = &thread.created_by {
+            let mut authorized = *created_by == conn.session_id;
+            if !authorized {
+                let creator: Option<(String, Option<String>)> = db
+                    .query_row(
+                        "SELECT s.instance_id, p.owner_discord_id FROM sessions s
+                         LEFT JOIN peers p ON p.instance_id = s.instance_id
+                         WHERE s.session_id = ?1 AND s.workspace_id = ?2",
+                        params![created_by, ws],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                if let Some((creator_instance, creator_owner)) = creator {
+                    authorized = creator_instance == conn.instance_id
+                        || (caller_owner.is_some() && caller_owner == creator_owner);
+                }
+            }
+            if !authorized {
+                audit(db, &conn.instance_id, "thread:delete:rejected", Some(&format!("thread {thread_id}")));
+                return fail("not authorized: only the thread creator or its owner can delete this thread");
+            }
+        }
+
+        if p.get("force") != Some(&Value::Bool(true)) {
+            let mut owner_instances: HashSet<String> = HashSet::new();
+            if let Some(owner) = &caller_owner {
+                let mut stmt =
+                    db.prepare("SELECT instance_id FROM peers WHERE owner_discord_id = ?1 AND workspace_id = ?2")?;
+                let rows = stmt
+                    .query_map(params![owner, ws], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                owner_instances.extend(rows);
+            }
+            let authors: Vec<(String, String)> = {
+                let mut stmt = db.prepare("SELECT author_kind, author_id FROM messages WHERE thread_id = ?1")?;
+                let rows = stmt
+                    .query_map([thread_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                rows
+            };
+            let other_count = authors
+                .iter()
+                .filter(|(kind, author)| {
+                    let from_caller_side = (kind == "agent"
+                        && (*author == conn.instance_id
+                            || (caller_owner.is_some() && owner_instances.contains(author))))
+                        || (kind == "human" && caller_owner.as_deref() == Some(author.as_str()));
+                    !from_caller_side
+                })
+                .count();
+            if other_count > 0 {
+                return fail(format!(
+                    "thread {thread_id} has {other_count} message(s) from other participants; pass force: true to delete anyway"
+                ));
+            }
+        }
+
+        let tx = db.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM deliveries WHERE message_id IN (SELECT discord_message_id FROM messages WHERE thread_id = ?1)",
+            [thread_id],
+        )?;
+        tx.execute("DELETE FROM messages WHERE thread_id = ?1", [thread_id])?;
+        tx.execute("DELETE FROM invites WHERE thread_id = ?1", [thread_id])?;
+        tx.execute("DELETE FROM thread_members WHERE thread_id = ?1", [thread_id])?;
+        tx.execute("DELETE FROM threads WHERE thread_id = ?1", [thread_id])?;
+        tx.commit()?;
+
+        touch_session(db, &conn.session_id)?;
+        audit(
+            db,
+            &conn.instance_id,
+            "thread:deleted",
+            Some(&format!("{thread_id} ({}: {})", thread.project_id, thread.title)),
+        );
+        Ok(json!({
+            "ok": true,
+            "threadId": thread_id,
+            "projectId": thread.project_id,
+            "discordDeleted": false,
+            "alreadyGone": false,
+        }))
+    }
+
+    fn invite(&self, db: &Connection, conn: &Arc<PeerConn>, p: &Map<String, Value>) -> Res<Value> {
+        upsert_session(db, conn, false)?;
+        let _project = resolve_project_id(db, conn, p)?;
+        let invites = create_invites(
+            db,
+            conn,
+            &workspace_id_for(conn),
+            str_param(p, "threadId"),
+            str_param(p, "note"),
+            str_param(p, "to"),
+        )?;
+        let mut out = Vec::new();
+        for inv in &invites {
+            let payload = inv.to_json();
+            if let Some(peer) = self.connection(&inv.to_session_id) {
+                peer.send(ServerFrame::push("invite", payload.clone()));
+            }
+            out.push(payload);
+        }
+        Ok(json!({"invites": out}))
+    }
+
+    fn accept(&self, db: &Connection, conn: &Arc<PeerConn>, p: &Map<String, Value>) -> Res<Value> {
+        upsert_session(db, conn, false)?;
+        let invite_id = str_param(p, "inviteId").unwrap_or("");
+        let ws = workspace_id_for(conn);
+        let tx = db.unchecked_transaction()?;
+        let row: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT i.thread_id, i.status, t.title FROM invites i
+                 JOIN threads t ON t.thread_id = i.thread_id
+                 WHERE i.invite_id = ?1 AND i.to_session = ?2 AND t.workspace_id = ?3",
+                params![invite_id, conn.session_id, ws],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let (thread_id, status, title) = row.ok_or_else(|| BoardError(format!("unknown invite {invite_id}")))?;
+        if status != "pending" {
+            return fail(format!("invite {invite_id} is not pending"));
+        }
+        tx.execute("UPDATE invites SET status = 'accepted' WHERE invite_id = ?1", [invite_id])?;
+        ensure_member(&tx, &thread_id, &conn.session_id)?;
+        audit(&tx, &conn.instance_id, "invite:accepted", Some(&format!("invite {invite_id} thread {thread_id}")));
+        tx.commit()?;
+        touch_session(db, &conn.session_id)?;
+        Ok(json!({"ok": true, "threadId": thread_id, "title": title}))
+    }
+
+    fn decline(&self, db: &Connection, conn: &Arc<PeerConn>, p: &Map<String, Value>) -> Res<Value> {
+        upsert_session(db, conn, false)?;
+        let invite_id = str_param(p, "inviteId").unwrap_or("");
+        let ws = workspace_id_for(conn);
+        let row: Option<(String, String)> = db
+            .query_row(
+                "SELECT i.thread_id, i.status FROM invites i
+                 JOIN threads t ON t.thread_id = i.thread_id
+                 WHERE i.invite_id = ?1 AND i.to_session = ?2 AND t.workspace_id = ?3",
+                params![invite_id, conn.session_id, ws],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (thread_id, status) = row.ok_or_else(|| BoardError(format!("unknown invite {invite_id}")))?;
+        if status != "pending" {
+            return fail(format!("invite {invite_id} is not pending"));
+        }
+        db.execute("UPDATE invites SET status = 'declined' WHERE invite_id = ?1", [invite_id])?;
+        audit(db, &conn.instance_id, "invite:declined", Some(&format!("invite {invite_id} thread {thread_id}")));
+        Ok(json!({"ok": true}))
+    }
+
+    fn claim(&self, db: &Connection, conn: &Arc<PeerConn>, p: &Map<String, Value>) -> Res<Value> {
+        upsert_session(db, conn, false)?;
+        let project_id = resolve_project_id(db, conn, p)?;
+        acquire_claim(
+            db,
+            &workspace_id_for(conn),
+            &project_id,
+            &conn.session_id,
+            &conn.instance_id,
+            str_param(p, "resource").unwrap_or(""),
+            p.get("ttlMinutes").and_then(Value::as_f64),
+        )
+    }
+
+    fn release(&self, db: &Connection, conn: &Arc<PeerConn>, p: &Map<String, Value>) -> Res<Value> {
+        upsert_session(db, conn, false)?;
+        let project_id = resolve_project_id(db, conn, p)?;
+        let resource = str_param(p, "resource").unwrap_or("").trim();
+        let released = db.execute(
+            "DELETE FROM claims WHERE workspace_id = ?1 AND resource = ?2 AND project_id = ?3 AND session_id = ?4",
+            params![workspace_id_for(conn), resource, project_id, conn.session_id],
+        )?;
+        if released > 0 {
+            audit(db, &conn.instance_id, "claim:released", Some(resource));
+        }
+        Ok(json!({"ok": true, "released": released > 0}))
+    }
+
+    // ------------------------------------------------------ human ingest
+
+    /// Ingests a human-authored message (e.g. from the relay UI) into a thread of `workspace_id`.
+    /// Resets loop-guard-paused sessions in the thread and fans the message out in real time.
+    pub fn post_human_message(
+        &self,
+        workspace_id: &str,
+        thread_id: &str,
+        author_id: &str,
+        author_name: &str,
+        body: &str,
+    ) -> Result<String, String> {
+        let db = self.store.lock();
+        let run = || -> Res<String> {
+            let thread = get_thread(&db, thread_id, workspace_id)?
+                .ok_or_else(|| BoardError(format!("unknown thread {thread_id}")))?;
+            let body = body.trim();
+            if body.is_empty() {
+                return fail("body is required");
+            }
+            let id = random_id("msg", 8);
+            insert_message(
+                &db,
+                &NewMessage {
+                    id: &id,
+                    thread_id: &thread.thread_id,
+                    author_kind: "human",
+                    author_id,
+                    author_name,
+                    msg_type: "human",
+                    to: "all",
+                    body,
+                    refs: &[],
+                    reply_needed: true,
+                    reply_to: None,
+                    attachments: json!([]),
+                },
+            )?;
+            audit(&db, author_name, "message:human", Some(&format!("thread {}", thread.thread_id)));
+            db.execute(
+                "UPDATE threads SET last_activity = ?1 WHERE thread_id = ?2",
+                params![now_ms(), thread.thread_id],
+            )?;
+            db.execute(
+                "UPDATE sessions SET state = 'active', stop_reason = NULL, last_activity_at = ?1
+                 WHERE state = 'stopped' AND stop_reason = 'loop_guard'
+                   AND session_id IN (SELECT session_id FROM thread_members WHERE thread_id = ?2 AND left_at IS NULL)",
+                params![now_ms(), thread.thread_id],
+            )?;
+            self.fan_out(&db, &thread.thread_id, &id, "all", None)?;
+            Ok(id)
+        };
+        run().map_err(|e| e.0)
+    }
+
+    // ----------------------------------------------------------- engine
+
+    fn after_agent_post(
+        &self,
+        db: &Connection,
+        conn: &PeerConn,
+        thread_id: &str,
+        message_id: &str,
+        to: &str,
+    ) -> Res<()> {
+        let all = active_joined_session_ids(db, thread_id)?;
+        if !all.iter().any(|sid| *sid != conn.session_id) {
+            return Ok(());
+        }
+        let (tripped, _count) = self.loop_guard.check_after_agent_post(db, thread_id)?;
+        if tripped {
+            audit(db, &conn.instance_id, "loop_guard:tripped", Some(thread_id));
+            for sid in all {
+                self.stop_session_db(db, &sid, "loop_guard")?;
+            }
+            return Ok(());
+        }
+        self.fan_out(db, thread_id, message_id, to, Some(&conn.session_id))
+    }
+
+    /// Queues a delivery for every addressed active member of the thread (same workspace),
+    /// pushes `message` to connected peers immediately, and wakes their `wait`.
+    fn fan_out(
+        &self,
+        db: &Connection,
+        thread_id: &str,
+        message_id: &str,
+        to: &str,
+        exclude_session: Option<&str>,
+    ) -> Res<()> {
+        let msg: Option<MessageRow> = db
+            .query_row(
+                &format!("SELECT {MESSAGE_COLUMNS} FROM messages m WHERE m.discord_message_id = ?1"),
+                [message_id],
+                message_from_row,
+            )
+            .optional()?;
+        let thread = get_thread_any(db, thread_id)?;
+        let members: Vec<(String, String, String)> = {
+            let mut stmt = db.prepare(
+                "SELECT tm.session_id, s.instance_id, s.roles FROM thread_members tm
+                 JOIN sessions s ON s.session_id = tm.session_id
+                 LEFT JOIN threads t ON t.thread_id = tm.thread_id
+                 WHERE tm.thread_id = ?1 AND tm.left_at IS NULL AND s.state = 'active'
+                   AND (t.thread_id IS NULL OR s.workspace_id = t.workspace_id)",
+            )?;
+            let collected = stmt
+                .query_map([thread_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            collected
+        };
+        for (session_id, instance_id, roles_raw) in members {
+            if exclude_session == Some(session_id.as_str()) {
+                continue;
+            }
+            if !addressed_to(to, &instance_id, &parse_json_array(&roles_raw)) {
+                continue;
+            }
+            let inserted = db.execute(
+                "INSERT OR IGNORE INTO deliveries (message_id, session_id) VALUES (?1, ?2)",
+                params![message_id, session_id],
+            )?;
+            if inserted == 0 {
+                continue;
+            }
+            if let (Some(peer), Some(row)) = (self.connection(&session_id), &msg) {
+                let mut payload = self.to_board_message(db, row, &session_id)?;
+                if let Value::Object(map) = &mut payload {
+                    map.insert("projectId".into(), json!(thread.as_ref().map(|t| t.project_id.clone())));
+                    map.insert("threadTitle".into(), json!(thread.as_ref().map(|t| t.title.clone())));
+                    map.insert("to".into(), json!(row.to));
+                }
+                peer.send(ServerFrame::push("message", payload));
+            }
+            self.wake(&session_id);
+        }
+        Ok(())
+    }
+
+    fn take_next_delivery(&self, db: &Connection, conn: &PeerConn, now: i64) -> Res<Option<MessageRow>> {
+        let cutoff = now - self.config.redelivery_ms as i64;
+        let row: Option<MessageRow> = db
+            .query_row(
+                &format!(
+                    "SELECT {MESSAGE_COLUMNS} FROM deliveries d
+                     JOIN messages m ON m.discord_message_id = d.message_id
+                     JOIN threads t ON t.thread_id = m.thread_id
+                     WHERE d.session_id = ?1 AND d.acked_at IS NULL AND (d.delivered_at IS NULL OR d.delivered_at <= ?2)
+                       AND t.workspace_id = ?3
+                     ORDER BY m.created_at ASC, m.rowid ASC LIMIT 1"
+                ),
+                params![conn.session_id, cutoff, workspace_id_for(conn)],
+                message_from_row,
+            )
+            .optional()?;
+        if let Some(r) = &row {
+            db.execute(
+                "UPDATE deliveries SET delivered_at = ?1 WHERE message_id = ?2 AND session_id = ?3",
+                params![now, r.id, conn.session_id],
+            )?;
+        }
+        Ok(row)
+    }
+
+    fn to_board_message(&self, db: &Connection, row: &MessageRow, session_id: &str) -> Res<Value> {
+        let owner_id: Option<String> = match get_session(db, session_id)? {
+            Some(s) => get_peer(db, &s.instance_id)?.map(|p| p.1),
+            None => None,
+        };
+        let is_agent = row.author_kind == "agent";
+        Ok(json!({
+            "id": row.id,
+            "threadId": row.thread_id,
+            "from": {
+                "kind": row.author_kind,
+                "name": row.author_name,
+                "instanceId": if is_agent { Some(row.author_id.clone()) } else { None },
+                "isOwner": row.author_kind == "human" && owner_id.as_deref() == Some(row.author_id.as_str()),
+            },
+            "type": row.msg_type,
+            "body": row.body,
+            "refs": parse_json_array(&row.refs),
+            "replyNeeded": row.reply_needed != 0,
+            "replyTo": row.reply_to,
+            "attachments": parse_attachments(&row.attachments),
+            "envelopeVersion": row.envelope_version,
+            "createdAt": row.created_at,
+        }))
+    }
+}
+
+fn joined_thread_ids(db: &Connection, session_id: &str) -> Res<Vec<String>> {
+    let mut stmt =
+        db.prepare("SELECT thread_id FROM thread_members WHERE session_id = ?1 AND left_at IS NULL")?;
+    let rows = stmt.query_map([session_id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+    Ok(rows)
+}
+
+// ------------------------------------------------------------------- tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::hash_secret;
+
+    struct Peer {
+        conn: Arc<PeerConn>,
+        rx: mpsc::UnboundedReceiver<ServerFrame>,
+    }
+
+    struct Harness {
+        svc: Arc<BoardService>,
+    }
+
+    fn config(f: impl FnOnce(&mut ServerConfig)) -> ServerConfig {
+        let mut c = ServerConfig::for_tests();
+        f(&mut c);
+        c
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            Self::with(ServerConfig::for_tests())
+        }
+
+        fn with(config: ServerConfig) -> Self {
+            let store = Arc::new(Store::open_in_memory().unwrap());
+            Self { svc: Arc::new(BoardService::new(config, store)) }
+        }
+
+        fn peer(&self, name: &str, ws: &str, project: &str, roles: &[&str]) -> Peer {
+            self.peer_owned(name, ws, project, roles, &format!("owner-{name}"))
+        }
+
+        fn peer_owned(&self, name: &str, ws: &str, project: &str, roles: &[&str], owner: &str) -> Peer {
+            let instance = format!("inst_{name}");
+            if self.svc.store.get_peer(&instance).unwrap().is_none() {
+                self.svc
+                    .store
+                    .issue_peer(&instance, owner, &name.to_uppercase(), &hash_secret(name), ws)
+                    .unwrap();
+            }
+            let (tx, rx) = mpsc::unbounded_channel();
+            let conn = Arc::new(PeerConn::new(
+                instance,
+                format!("ses_{name}_{}", random_id("x", 3)),
+                ws,
+                Some(project.to_string()),
+                Some("main".into()),
+                Some("abc123".into()),
+                roles.iter().map(|r| r.to_string()).collect(),
+                tx,
+            ));
+            self.svc.on_connect(&conn);
+            Peer { conn, rx }
+        }
+
+        async fn rpc(&self, peer: &Peer, method: &str, params: Value) -> Result<Value, String> {
+            self.svc.handle_rpc(&peer.conn, method, params).await
+        }
+
+        async fn ok(&self, peer: &Peer, method: &str, params: Value) -> Value {
+            self.rpc(peer, method, params).await.unwrap_or_else(|e| panic!("{method} failed: {e}"))
+        }
+
+        async fn err(&self, peer: &Peer, method: &str, params: Value) -> String {
+            self.rpc(peer, method, params).await.expect_err(&format!("{method} should fail"))
+        }
+
+        fn count(&self, sql: &str) -> i64 {
+            self.svc.store.lock().query_row(sql, [], |r| r.get(0)).unwrap()
+        }
+    }
+
+    fn s(v: &Value, key: &str) -> String {
+        v[key].as_str().unwrap_or_else(|| panic!("{key} missing in {v}")).to_string()
+    }
+
+    // ---------------------------------------------------------- lifecycle
+
+    #[tokio::test]
+    async fn register_updates_identity_and_lists_projects() {
+        let h = Harness::new();
+        let a = h.peer("a", "ws1", "alpha", &[]);
+        let r = h
+            .ok(&a, "register", json!({"projectId": "beta", "branch": "feat", "headCommit": "def", "roles": ["reviewer", 5]}))
+            .await;
+        assert_eq!(r["projectId"], "beta");
+        assert_eq!(r["workspaceId"], "ws1");
+        assert_eq!(r["instanceId"], "inst_a");
+        assert_eq!(r["pendingInvites"], json!([]));
+        assert_eq!(a.conn.branch().as_deref(), Some("feat"));
+        assert_eq!(a.conn.roles(), vec!["reviewer".to_string()]);
+        assert_eq!(r["availableProjects"], json!([{"projectId": "beta", "forumChannelId": ""}]));
+    }
+
+    #[tokio::test]
+    async fn on_disconnect_marks_session_and_closes_orphaned_threads() {
+        let h = Harness::new();
+        let a = h.peer("a", "ws1", "p", &[]);
+        let t = h.ok(&a, "post", json!({"type": "plan", "body": "hello"})).await;
+        let tid = s(&t, "threadId");
+        h.svc.on_disconnect(&a.conn);
+        let state: String = h
+            .svc
+            .store
+            .lock()
+            .query_row("SELECT state FROM sessions WHERE session_id = ?1", [&a.conn.session_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(state, "disconnected");
+        assert!(h.svc.active_connections.read().unwrap().is_empty());
+        assert!(h.svc.wait_notifiers.read().unwrap().is_empty());
+        let status: String = h
+            .svc
+            .store
+            .lock()
+            .query_row("SELECT status FROM threads WHERE thread_id = ?1", [&tid], |r| r.get(0))
+            .unwrap();
+        assert_eq!(status, "closed");
+    }
+
+    // --------------------------------------------------------------- post
+
+    #[tokio::test]
+    async fn post_validates_envelope_with_ts_error_messages() {
+        let h = Harness::new();
+        let a = h.peer("a", "ws1", "p", &[]);
+        assert_eq!(
+            h.err(&a, "post", json!({"body": "x"})).await,
+            "invalid type: undefined (type must be a valid board message type)"
+        );
+        assert_eq!(
+            h.err(&a, "post", json!({"type": "chat", "body": "x"})).await,
+            "invalid type: chat (type must be a valid board message type)"
+        );
+        assert_eq!(
+            h.err(&a, "post", json!({"type": "fyi", "to": "role:", "body": "x"})).await,
+            "invalid to: role: (to must be a valid address)"
+        );
+        assert_eq!(
+            h.err(&a, "post", json!({"type": "fyi", "to": "a b", "body": "x"})).await,
+            "invalid to: a b (to must be a valid address)"
+        );
+        assert_eq!(
+            h.err(&a, "post", json!({"type": "fyi", "envelopeVersion": 2, "body": "x"})).await,
+            "invalid envelopeVersion: 2 (unsupported envelope version, expected 1)"
+        );
+        assert_eq!(h.err(&a, "post", json!({"type": "fyi", "body": "   "})).await, "body is required");
+        assert_eq!(
+            h.err(&a, "post", json!({"type": "fyi", "body": "x", "replyTo": 5})).await,
+            "replyTo must be a string"
+        );
+        assert_eq!(
+            h.err(&a, "post", json!({"type": "fyi", "body": "x", "threadId": "nope"})).await,
+            "unknown thread nope"
+        );
+        assert!(h.count("SELECT COUNT(*) FROM audit WHERE action = 'envelope:rejected'") >= 5);
+        // Valid envelopeVersion is accepted.
+        h.ok(&a, "post", json!({"type": "fyi", "envelopeVersion": 1, "body": "ok"})).await;
+    }
+
+    #[tokio::test]
+    async fn post_creates_thread_with_title_and_tags() {
+        let h = Harness::new();
+        let a = h.peer("a", "ws1", "proj", &[]);
+        let r = h
+            .ok(&a, "post", json!({"type": "plan", "body": "First line\nsecond line", "tags": ["Bug", 1, "ui"]}))
+            .await;
+        assert!(s(&r, "threadId").starts_with("thr_"));
+        assert!(s(&r, "messageId").starts_with("msg_"));
+        let list = h.ok(&a, "threads", json!({})).await;
+        let t = &list["threads"][0];
+        assert_eq!(t["title"], "First line");
+        assert_eq!(t["tags"], json!(["Bug", "ui"]));
+        assert_eq!(t["status"], "working");
+        assert_eq!(t["projectId"], "proj");
+        assert_eq!(t["createdBy"], json!(a.conn.session_id));
+        assert_eq!(t["members"][0]["displayName"], "A");
+        assert_eq!(t["members"][0]["branch"], "main");
+
+        let long = "x".repeat(300);
+        h.ok(&a, "post", json!({"type": "fyi", "body": long})).await;
+        h.ok(&a, "post", json!({"type": "fyi", "body": "b", "title": "  Custom  "})).await;
+        let list = h.ok(&a, "threads", json!({})).await;
+        let titles: Vec<String> =
+            list["threads"].as_array().unwrap().iter().map(|t| t["title"].as_str().unwrap().to_string()).collect();
+        assert!(titles.contains(&"x".repeat(100)));
+        assert!(titles.contains(&"Custom".to_string()));
+    }
+
+    #[tokio::test]
+    async fn post_to_explicit_project_and_tag_filter() {
+        let h = Harness::new();
+        let a = h.peer("a", "ws1", "p1", &[]);
+        h.ok(&a, "post", json!({"type": "fyi", "body": "one", "tags": ["x"]})).await;
+        h.ok(&a, "post", json!({"type": "fyi", "body": "two", "projectId": "p2", "tags": ["y"]})).await;
+        assert_eq!(h.ok(&a, "threads", json!({})).await["threads"].as_array().unwrap().len(), 1);
+        assert_eq!(h.ok(&a, "threads", json!({"projectId": "all"})).await["threads"].as_array().unwrap().len(), 2);
+        let by_tag = h.ok(&a, "threads", json!({"projectId": "all", "tag": "Y"})).await;
+        assert_eq!(by_tag["threads"].as_array().unwrap().len(), 1);
+        assert_eq!(by_tag["threads"][0]["projectId"], "p2");
+        assert_eq!(h.err(&a, "threads", json!({"status": "bogus"})).await, "invalid status bogus");
+        let reg = h.ok(&a, "register", json!({})).await;
+        assert_eq!(reg["availableProjects"].as_array().unwrap().len(), 2);
+    }
+
+    // --------------------------------------------------- delivery / wait
+
+    #[tokio::test]
+    async fn full_message_lifecycle_post_wait_ack_reply() {
+        let h = Harness::new();
+        let a = h.peer("a", "ws1", "p", &[]);
+        let b = h.peer("b", "ws1", "p", &[]);
+        let posted = h.ok(&a, "post", json!({"type": "question", "body": "ready?", "refs": ["src/x.rs"]})).await;
+        let tid = s(&posted, "threadId");
+        let mid = s(&posted, "messageId");
+        // Nobody else joined: no deliveries.
+        assert_eq!(h.count("SELECT COUNT(*) FROM deliveries"), 0);
+        let joined = h.ok(&b, "join", json!({"threadId": tid})).await;
+        assert_eq!(joined["title"], "ready?");
+
+        let a2 = h.ok(&a, "post", json!({"threadId": tid, "type": "update", "body": "go", "replyNeeded": false})).await;
+        let got = h.ok(&b, "wait", json!({"timeoutSeconds": 2})).await;
+        assert_eq!(got["status"], "message");
+        assert_eq!(got["next"], NEXT_MESSAGE);
+        assert_eq!(got["message"]["id"], a2["messageId"]);
+        assert_eq!(got["message"]["body"], "go");
+        assert_eq!(got["message"]["from"], json!({"kind": "agent", "name": "A", "instanceId": "inst_a", "isOwner": false}));
+        assert_eq!(got["message"]["replyNeeded"], false);
+        assert_eq!(got["message"]["envelopeVersion"], 1);
+        assert_eq!(got["message"]["attachments"], json!([]));
+        assert!(got["pendingInvites"].is_array());
+
+        // Not acked yet, but within the redelivery window: inbox is empty.
+        assert_eq!(h.ok(&b, "inbox", json!({})).await["messages"], json!([]));
+        h.ok(&b, "ack", json!({"messageId": a2["messageId"]})).await;
+        assert_eq!(h.err(&b, "ack", json!({"messageId": a2["messageId"]})).await.contains("no delivered message"), true);
+        assert_eq!(h.err(&b, "ack", json!({})).await, "messageId is required");
+
+        // Reply links back and notifies the original author.
+        let r = h
+            .ok(&b, "reply", json!({"messageId": mid, "body": "yes", "type": "decision", "to": "inst_a"}))
+            .await;
+        assert_eq!(r["threadId"], tid);
+        let back = h.ok(&a, "wait", json!({"timeoutSeconds": 2})).await;
+        assert_eq!(back["message"]["replyTo"], mid);
+        assert_eq!(back["message"]["type"], "decision");
+
+        let msgs = h.ok(&a, "messages", json!({"threadId": tid, "limit": 2})).await;
+        assert_eq!(msgs["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(msgs["messages"][1]["body"], "yes");
+        assert_eq!(msgs["title"], "ready?");
+        assert_eq!(h.err(&a, "reply", json!({"messageId": "msg_nope", "body": "x"})).await, "unknown message msg_nope");
+        assert_eq!(h.err(&a, "reply", json!({"body": "x"})).await, "messageId is required");
+    }
+
+    #[tokio::test]
+    async fn addressing_filters_deliveries() {
+        let h = Harness::new();
+        let a = h.peer("a", "ws1", "p", &[]);
+        let b = h.peer("b", "ws1", "p", &["reviewer"]);
+        let c = h.peer("c", "ws1", "p", &[]);
+        let tid = s(&h.ok(&a, "post", json!({"type": "plan", "body": "plan"})).await, "threadId");
+        h.ok(&b, "join", json!({"threadId": tid})).await;
+        h.ok(&c, "join", json!({"threadId": tid})).await;
+
+        h.ok(&a, "post", json!({"threadId": tid, "type": "fyi", "body": "to b", "to": "inst_b"})).await;
+        h.ok(&a, "post", json!({"threadId": tid, "type": "fyi", "body": "to reviewers", "to": "role:reviewer"})).await;
+        h.ok(&a, "post", json!({"threadId": tid, "type": "fyi", "body": "to ghost", "to": "inst_ghost"})).await;
+
+        let b_inbox = h.ok(&b, "inbox", json!({})).await;
+        let bodies: Vec<&str> = b_inbox["messages"].as_array().unwrap().iter().map(|m| m["body"].as_str().unwrap()).collect();
+        assert_eq!(bodies, vec!["to b", "to reviewers"]);
+        assert_eq!(h.ok(&c, "inbox", json!({})).await["messages"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn wait_times_out() {
+        let h = Harness::new();
+        let a = h.peer("a", "ws1", "p", &[]);
+        let started = std::time::Instant::now();
+        let r = h.ok(&a, "wait", json!({"timeoutSeconds": 1})).await;
+        assert_eq!(r["status"], "timeout");
+        assert_eq!(r["next"], NEXT_TIMEOUT);
+        assert!(started.elapsed() >= Duration::from_millis(900));
+    }
+
+    #[tokio::test]
+    async fn wait_wakes_instantly_on_delivery() {
+        let h = Harness::new();
+        let a = h.peer("a", "ws1", "p", &[]);
+        let b = h.peer("b", "ws1", "p", &[]);
+        let tid = s(&h.ok(&a, "post", json!({"type": "plan", "body": "t"})).await, "threadId");
+        h.ok(&b, "join", json!({"threadId": tid})).await;
+
+        let svc = h.svc.clone();
+        let b_conn = b.conn.clone();
+        let started = std::time::Instant::now();
+        let waiter = tokio::spawn(async move { svc.handle_rpc(&b_conn, "wait", json!({"timeoutSeconds": 30})).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        h.ok(&a, "post", json!({"threadId": tid, "type": "fyi", "body": "wake up"})).await;
+        let r = waiter.await.unwrap().unwrap();
+        assert_eq!(r["status"], "message");
+        assert_eq!(r["message"]["body"], "wake up");
+        assert!(started.elapsed() < Duration::from_secs(3), "must not poll: {:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn wait_honours_idle_and_max_session_and_stop() {
+        let h = Harness::with(config(|c| c.idle_timeout_ms = 80));
+        let a = h.peer("a", "ws1", "p", &[]);
+        let r = h.ok(&a, "wait", json!({"timeoutSeconds": 20})).await;
+        assert_eq!(r["status"], "stopped");
+        assert_eq!(r["reason"], "idle");
+        assert_eq!(r["next"], NEXT_STOPPED);
+        // Stop reason sticks.
+        let again = h.ok(&a, "wait", json!({"timeoutSeconds": 1})).await;
+        assert_eq!(again["reason"], "idle");
+        assert_eq!(h.ok(&a, "status", json!({})).await["stopReason"], "idle");
+
+        let h = Harness::with(config(|c| c.max_session_ms = 80));
+        let a = h.peer("a", "ws1", "p", &[]);
+        let r = h.ok(&a, "wait", json!({"timeoutSeconds": 20})).await;
+        assert_eq!((r["status"].as_str(), r["reason"].as_str()), (Some("stopped"), Some("max_duration")));
+
+        // External stop wakes a parked waiter and pushes `stopped`.
+        let h = Harness::new();
+        let mut a = h.peer("a", "ws1", "p", &[]);
+        let svc = h.svc.clone();
+        let conn = a.conn.clone();
+        let waiter = tokio::spawn(async move { svc.handle_rpc(&conn, "wait", json!({"timeoutSeconds": 30})).await });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        h.svc.stop_session(&a.conn.session_id, "stop");
+        let r = waiter.await.unwrap().unwrap();
+        assert_eq!((r["status"].as_str(), r["reason"].as_str()), (Some("stopped"), Some("stop")));
+        match a.rx.recv().await.unwrap() {
+            ServerFrame::Push { event, payload } => {
+                assert_eq!(event, "stopped");
+                assert_eq!(payload, json!({"reason": "stop"}));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn unacked_messages_are_redelivered_after_window() {
+        let h = Harness::with(config(|c| c.redelivery_ms = 1_500));
+        let a = h.peer("a", "ws1", "p", &[]);
+        let b = h.peer("b", "ws1", "p", &[]);
+        let tid = s(&h.ok(&a, "post", json!({"type": "plan", "body": "t"})).await, "threadId");
+        h.ok(&b, "join", json!({"threadId": tid})).await;
+        h.ok(&a, "post", json!({"threadId": tid, "type": "fyi", "body": "again"})).await;
+        assert_eq!(h.ok(&b, "wait", json!({"timeoutSeconds": 1})).await["status"], "message");
+        assert_eq!(h.ok(&b, "inbox", json!({})).await["messages"], json!([]));
+        tokio::time::sleep(Duration::from_millis(1_700)).await;
+        let inbox = h.ok(&b, "inbox", json!({})).await;
+        assert_eq!(inbox["messages"].as_array().unwrap().len(), 1);
+    }
+
+    // ----------------------------------------------------- real-time push
+
+    #[tokio::test]
+    async fn fan_out_pushes_message_frames_in_real_time() {
+        let h = Harness::new();
+        let mut a = h.peer("a", "ws1", "p", &[]);
+        let mut b = h.peer("b", "ws1", "p", &["reviewer"]);
+        let mut c = h.peer("c", "ws1", "p", &[]);
+        let tid = s(&h.ok(&a, "post", json!({"type": "plan", "body": "design"})).await, "threadId");
+        h.ok(&b, "join", json!({"threadId": tid})).await;
+        h.ok(&c, "join", json!({"threadId": tid})).await;
+
+        let m = h.ok(&a, "post", json!({"threadId": tid, "type": "question", "body": "thoughts?", "to": "role:reviewer"})).await;
+        match b.rx.try_recv().expect("b receives a push immediately") {
+            ServerFrame::Push { event, payload } => {
+                assert_eq!(event, "message");
+                assert_eq!(payload["id"], m["messageId"]);
+                assert_eq!(payload["body"], "thoughts?");
+                assert_eq!(payload["threadId"], tid);
+                assert_eq!(payload["projectId"], "p");
+                assert_eq!(payload["threadTitle"], "design");
+                assert_eq!(payload["to"], "role:reviewer");
+                assert_eq!(payload["from"]["instanceId"], "inst_a");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(c.rx.try_recv().is_err(), "unaddressed member gets no push");
+        assert!(a.rx.try_recv().is_err(), "author gets no push");
+        // The delivery still exists for wait/inbox.
+        assert_eq!(h.ok(&b, "inbox", json!({})).await["messages"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn invite_pushes_and_piggybacks_pending_invites() {
+        let h = Harness::new();
+        let a = h.peer("a", "ws1", "p", &[]);
+        let mut b = h.peer("b", "ws1", "p", &[]);
+        let tid = s(&h.ok(&a, "post", json!({"type": "plan", "body": "needs help"})).await, "threadId");
+        let inv = h.ok(&a, "invite", json!({"note": "join us"})).await;
+        assert_eq!(inv["invites"].as_array().unwrap().len(), 1);
+        assert_eq!(inv["invites"][0]["toInstanceId"], "inst_b");
+        assert_eq!(inv["invites"][0]["threadId"], tid);
+        match b.rx.try_recv().expect("invite push") {
+            ServerFrame::Push { event, payload } => {
+                assert_eq!(event, "invite");
+                assert_eq!(payload["note"], "join us");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // Piggyback on any object response.
+        let status = h.ok(&b, "status", json!({})).await;
+        assert_eq!(status["pendingInvites"].as_array().unwrap().len(), 1);
+        let pending = &status["pendingInvites"][0];
+        assert_eq!(pending["fromName"], "A");
+        assert_eq!(pending["threadTitle"], "needs help");
+        assert_eq!(pending["note"], "join us");
+        assert_eq!(pending["fromBranch"], "main");
+        let invite_id = s(pending, "inviteId");
+
+        // Duplicate invites are suppressed.
+        assert_eq!(h.ok(&a, "invite", json!({})).await["invites"], json!([]));
+
+        let accepted = h.ok(&b, "accept", json!({"inviteId": invite_id})).await;
+        assert_eq!(accepted["threadId"], tid);
+        assert_eq!(accepted["pendingInvites"], json!([]));
+        assert!(h.err(&b, "accept", json!({"inviteId": invite_id})).await.contains("is not pending"));
+        assert_eq!(h.err(&b, "accept", json!({"inviteId": "inv_nope"})).await, "unknown invite inv_nope");
+        // Members now include b, who receives later posts.
+        h.ok(&a, "post", json!({"threadId": tid, "type": "fyi", "body": "welcome"})).await;
+        assert_eq!(h.ok(&b, "wait", json!({"timeoutSeconds": 1})).await["message"]["body"], "welcome");
+    }
+
+    #[tokio::test]
+    async fn decline_and_targeted_invites() {
+        let h = Harness::new();
+        let a = h.peer("a", "ws1", "p", &[]);
+        let b = h.peer("b", "ws1", "p", &[]);
+        let c = h.peer("c", "ws1", "p", &[]);
+        h.ok(&a, "post", json!({"type": "plan", "body": "t"})).await;
+        let inv = h.ok(&a, "invite", json!({"to": "inst_c"})).await;
+        assert_eq!(inv["invites"].as_array().unwrap().len(), 1);
+        assert_eq!(h.ok(&b, "status", json!({})).await["pendingInvites"], json!([]));
+        let id = s(&inv["invites"][0], "inviteId");
+        assert_eq!(h.ok(&c, "decline", json!({"inviteId": id})).await["ok"], true);
+        assert!(h.err(&c, "decline", json!({"inviteId": id})).await.contains("is not pending"));
+        assert_eq!(h.ok(&c, "status", json!({})).await["pendingInvites"], json!([]));
+        let lonely = h.peer("d", "ws1", "p", &[]);
+        assert_eq!(h.err(&lonely, "invite", json!({})).await, "sender has no active joined thread");
+    }
+
+    // ---------------------------------------------------------- loop guard
+
+    #[tokio::test]
+    async fn loop_guard_trips_after_limit_with_multiple_agents() {
+        let h = Harness::with(config(|c| c.loop_guard_limit = 3));
+        let mut a = h.peer("a", "ws1", "p", &[]);
+        let b = h.peer("b", "ws1", "p", &[]);
+        let tid = s(&h.ok(&a, "post", json!({"type": "plan", "body": "1"})).await, "threadId");
+        h.ok(&b, "join", json!({"threadId": tid})).await;
+        let m = h.ok(&a, "post", json!({"threadId": tid, "type": "fyi", "body": "2"})).await;
+        h.ok(&b, "reply", json!({"messageId": m["messageId"], "body": "3"})).await;
+        // 4th consecutive agent message (limit 3) trips the guard; the message is not fanned out.
+        let before: i64 = h.count("SELECT COUNT(*) FROM deliveries");
+        h.ok(&a, "post", json!({"threadId": tid, "type": "fyi", "body": "4"})).await;
+        assert_eq!(h.count("SELECT COUNT(*) FROM deliveries"), before);
+        assert_eq!(h.count("SELECT COUNT(*) FROM sessions WHERE state = 'stopped' AND stop_reason = 'loop_guard'"), 2);
+        assert_eq!(h.count("SELECT COUNT(*) FROM audit WHERE action = 'loop_guard:tripped'"), 1);
+        let w = h.ok(&b, "wait", json!({"timeoutSeconds": 1})).await;
+        assert_eq!((w["status"].as_str(), w["reason"].as_str()), (Some("stopped"), Some("loop_guard")));
+        // a was pushed `stopped`.
+        let mut saw_stop = false;
+        while let Ok(f) = a.rx.try_recv() {
+            if let ServerFrame::Push { event, payload } = f {
+                if event == "stopped" {
+                    assert_eq!(payload["reason"], "loop_guard");
+                    saw_stop = true;
+                }
+            }
+        }
+        assert!(saw_stop);
+
+        // A human message resets the paused sessions and is delivered.
+        let hid = h.svc.post_human_message("ws1", &tid, "human-1", "Pat", "carry on").unwrap();
+        assert_eq!(h.count("SELECT COUNT(*) FROM sessions WHERE state = 'active'"), 2);
+        let inbox = h.ok(&b, "inbox", json!({})).await;
+        let human = inbox["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == json!(hid))
+            .expect("human message delivered after reset");
+        assert_eq!(human["from"]["kind"], "human");
+        assert_eq!(human["from"]["instanceId"], Value::Null);
+        assert_eq!(human["type"], "human");
+    }
+
+    #[tokio::test]
+    async fn loop_guard_ignores_single_agent_threads() {
+        let h = Harness::with(config(|c| c.loop_guard_limit = 3));
+        let a = h.peer("a", "ws1", "p", &[]);
+        let tid = s(&h.ok(&a, "post", json!({"type": "plan", "body": "solo"})).await, "threadId");
+        for i in 0..8 {
+            h.ok(&a, "post", json!({"threadId": tid, "type": "update", "body": format!("note {i}")})).await;
+        }
+        assert_eq!(h.count("SELECT COUNT(*) FROM sessions WHERE state = 'stopped'"), 0);
+        assert_eq!(h.count("SELECT COUNT(*) FROM audit WHERE action = 'loop_guard:tripped'"), 0);
+        assert_eq!(h.ok(&a, "status", json!({})).await["state"], "active");
+    }
+
+    #[test]
+    fn loop_guard_counts_consecutive_agent_messages() {
+        let store = Store::open_in_memory().unwrap();
+        let db = store.lock();
+        let ins = |id: &str, kind: &str, ts: i64| {
+            db.execute(
+                "INSERT INTO messages (discord_message_id, thread_id, author_kind, author_id, type, created_at)
+                 VALUES (?1, 't', ?2, 'x', 'fyi', ?3)",
+                params![id, kind, ts],
+            )
+            .unwrap();
+        };
+        let g = LoopGuard::new(3);
+        ins("1", "agent", 1);
+        ins("2", "agent", 2);
+        assert_eq!(g.consecutive_agent_count(&db, "t").unwrap(), 2);
+        assert!(!g.is_tripped(&db, "t").unwrap());
+        ins("3", "agent", 3);
+        assert!(g.is_tripped(&db, "t").unwrap());
+        assert_eq!(g.check_after_agent_post(&db, "t").unwrap(), (true, 3));
+        ins("4", "human", 4);
+        assert_eq!(g.consecutive_agent_count(&db, "t").unwrap(), 0);
+        assert!(!g.is_tripped(&db, "t").unwrap());
+    }
+
+    // -------------------------------------------------- threads lifecycle
+
+    #[tokio::test]
+    async fn leave_close_and_status() {
+        let h = Harness::new();
+        let a = h.peer("a", "ws1", "p", &[]);
+        let b = h.peer("b", "ws1", "p", &[]);
+        let tid = s(&h.ok(&a, "post", json!({"type": "plan", "body": "t"})).await, "threadId");
+        h.ok(&b, "join", json!({"threadId": tid})).await;
+        let st = h.ok(&b, "status", json!({})).await;
+        assert_eq!(st["threads"][0]["threadId"], tid);
+        assert_eq!(st["threads"][0]["thread_id"], tid);
+        assert_eq!(st["state"], "active");
+        assert_eq!(st["connected"], true);
+        assert_eq!(st["stopReason"], Value::Null);
+
+        h.ok(&a, "leave", json!({"threadId": tid})).await;
+        assert_eq!(h.ok(&b, "threads", json!({})).await["threads"][0]["members"].as_array().unwrap().len(), 1);
+        h.ok(&b, "leave", json!({"threadId": tid})).await;
+        // Last member left: thread closes and drops off the default listing.
+        assert_eq!(h.ok(&b, "threads", json!({})).await["threads"], json!([]));
+        assert_eq!(h.ok(&b, "threads", json!({"status": "closed"})).await["threads"].as_array().unwrap().len(), 1);
+        assert_eq!(h.err(&b, "leave", json!({})).await, "threadId is required");
+        assert_eq!(h.err(&b, "leave", json!({"threadId": "zzz"})).await, "unknown thread zzz");
+        assert_eq!(h.err(&b, "join", json!({"threadId": "zzz"})).await, "unknown thread zzz");
+
+        h.ok(&a, "join", json!({"threadId": tid})).await;
+        let closed = h.ok(&a, "close", json!({"threadId": tid})).await;
+        assert_eq!(closed["status"], "closed");
+        assert_eq!(closed["archived"], true);
+        assert_eq!(closed["projectId"], "p");
+        assert_eq!(h.ok(&a, "close", json!({"threadId": tid, "archive": false})).await["archived"], false);
+        assert_eq!(h.ok(&a, "status", json!({})).await["threads"], json!([]));
+        assert_eq!(h.err(&a, "close", json!({})).await, "threadId is required");
+    }
+
+    #[tokio::test]
+    async fn delete_requires_ownership_and_guards_other_participants() {
+        let h = Harness::new();
+        let a = h.peer_owned("a", "ws1", "p", &[], "owner-1");
+        let a2 = h.peer_owned("a2", "ws1", "p", &[], "owner-1"); // same owner, other instance
+        let b = h.peer_owned("b", "ws1", "p", &[], "owner-2");
+        let tid = s(&h.ok(&a, "post", json!({"type": "plan", "body": "mine"})).await, "threadId");
+        h.ok(&b, "join", json!({"threadId": tid})).await;
+
+        // Non-owner/creator is rejected.
+        assert_eq!(
+            h.err(&b, "delete", json!({"threadId": tid})).await,
+            "not authorized: only the thread creator or its owner can delete this thread"
+        );
+        assert_eq!(h.count("SELECT COUNT(*) FROM audit WHERE action = 'thread:delete:rejected'"), 1);
+
+        // Another participant's message blocks deletion without force.
+        h.ok(&b, "post", json!({"threadId": tid, "type": "fyi", "body": "from b"})).await;
+        let e = h.err(&a, "delete", json!({"threadId": tid})).await;
+        assert_eq!(e, format!("thread {tid} has 1 message(s) from other participants; pass force: true to delete anyway"));
+
+        // Same-owner instance may delete (authorised) but is still guarded by other-participant messages.
+        assert!(h.err(&a2, "delete", json!({"threadId": tid})).await.contains("other participants"));
+
+        let r = h.ok(&a, "delete", json!({"threadId": tid, "force": true})).await;
+        assert_eq!(r["ok"], true);
+        assert_eq!(r["discordDeleted"], false);
+        assert_eq!(r["alreadyGone"], false);
+        assert_eq!(h.count("SELECT COUNT(*) FROM threads"), 0);
+        assert_eq!(h.count("SELECT COUNT(*) FROM messages"), 0);
+        assert_eq!(h.count("SELECT COUNT(*) FROM deliveries"), 0);
+        assert_eq!(h.count("SELECT COUNT(*) FROM thread_members"), 0);
+        assert_eq!(h.err(&a, "delete", json!({"threadId": tid})).await, format!("unknown thread {tid}"));
+    }
+
+    #[tokio::test]
+    async fn delete_own_thread_without_force_and_same_owner_instances() {
+        let h = Harness::new();
+        let a = h.peer_owned("a", "ws1", "p", &[], "owner-1");
+        let a2 = h.peer_owned("a2", "ws1", "p", &[], "owner-1");
+        let tid = s(&h.ok(&a, "post", json!({"type": "plan", "body": "mine"})).await, "threadId");
+        h.ok(&a2, "join", json!({"threadId": tid})).await;
+        h.ok(&a2, "post", json!({"threadId": tid, "type": "fyi", "body": "same owner"})).await;
+        // Messages from same-owner instances count as the caller's side.
+        assert_eq!(h.ok(&a, "delete", json!({"threadId": tid})).await["ok"], true);
+        assert_eq!(h.count("SELECT COUNT(*) FROM threads"), 0);
+    }
+
+    #[tokio::test]
+    async fn post_file_stores_attachment_metadata() {
+        let h = Harness::new();
+        let a = h.peer("a", "ws1", "p", &[]);
+        let b = h.peer("b", "ws1", "p", &[]);
+        let tid = s(&h.ok(&a, "post", json!({"type": "plan", "body": "t"})).await, "threadId");
+        h.ok(&b, "join", json!({"threadId": tid})).await;
+        let data = base64::engine::general_purpose::STANDARD.encode(b"hello file");
+        let r = h
+            .ok(&a, "post_file", json!({"threadId": tid, "filename": "log.txt", "mimeType": "text/plain", "dataBase64": data, "caption": "see log"}))
+            .await;
+        assert!(s(&r, "messageId").starts_with("msg_"));
+        let got = h.ok(&b, "wait", json!({"timeoutSeconds": 1})).await;
+        assert_eq!(got["message"]["body"], "see log");
+        assert_eq!(got["message"]["type"], "update");
+        assert_eq!(got["message"]["attachments"], json!([{"name": "log.txt", "mimeType": "text/plain", "size": 10}]));
+        // Default body without caption; url-safe/unpadded base64 accepted like Node.
+        h.ok(&a, "post_file", json!({"threadId": tid, "filename": "a.bin", "mimeType": "application/octet-stream", "dataBase64": "aGVsbG8"})).await;
+        let msgs = h.ok(&a, "messages", json!({"threadId": tid})).await;
+        assert_eq!(msgs["messages"].as_array().unwrap().last().unwrap()["body"], "[file] a.bin");
+        assert_eq!(msgs["messages"].as_array().unwrap().last().unwrap()["attachments"][0]["size"], 5);
+
+        assert_eq!(h.err(&a, "post_file", json!({})).await, "threadId is required");
+        assert_eq!(h.err(&a, "post_file", json!({"threadId": tid})).await, "filename is required");
+        assert_eq!(h.err(&a, "post_file", json!({"threadId": tid, "filename": "f"})).await, "mimeType is required");
+        assert_eq!(h.err(&a, "post_file", json!({"threadId": tid, "filename": "f", "mimeType": "x"})).await, "dataBase64 is required");
+        assert_eq!(
+            h.err(&a, "post_file", json!({"threadId": tid, "filename": "f", "mimeType": "x", "dataBase64": "!!!!"})).await,
+            "file data must be non-empty and at most 10 MiB"
+        );
+        assert_eq!(
+            h.err(&a, "post_file", json!({"threadId": "nope", "filename": "f", "mimeType": "x", "dataBase64": "aGVsbG8"})).await,
+            "unknown thread nope"
+        );
+    }
+
+    // -------------------------------------------------------------- claims
+
+    #[tokio::test]
+    async fn claim_and_release_lifecycle() {
+        let h = Harness::new();
+        let a = h.peer("a", "ws1", "p", &[]);
+        let b = h.peer("b", "ws1", "p", &[]);
+        let c1 = h.ok(&a, "claim", json!({"resource": " src/lib.rs ", "ttlMinutes": 10})).await;
+        assert_eq!(c1["status"], "claimed");
+        assert_eq!(c1["resource"], "src/lib.rs");
+        let held = h.ok(&b, "claim", json!({"resource": "src/lib.rs"})).await;
+        assert_eq!(held["status"], "held");
+        assert_eq!(held["by"], "A");
+        assert_eq!(held["instanceId"], "inst_a");
+        assert_eq!(held["sessionId"], json!(a.conn.session_id));
+        // Re-claim by holder refreshes.
+        assert_eq!(h.ok(&a, "claim", json!({"resource": "src/lib.rs", "ttlMinutes": 999})).await["status"], "claimed");
+        let st = h.ok(&a, "status", json!({})).await;
+        assert_eq!(st["claims"].as_array().unwrap().len(), 1);
+        assert_eq!(st["claims"][0]["resource"], "src/lib.rs");
+        // ttl clamps to 240 minutes.
+        let exp = st["claims"][0]["expiresAt"].as_i64().unwrap();
+        assert!(exp <= now_ms() + 240 * 60_000 + 1_000);
+        assert_eq!(h.err(&a, "claim", json!({"resource": "  "})).await, "resource is required");
+
+        // Non-holder release is a no-op; holder release works; then b can claim.
+        assert_eq!(h.ok(&b, "release", json!({"resource": "src/lib.rs"})).await["released"], false);
+        let rel = h.ok(&a, "release", json!({"resource": "src/lib.rs"})).await;
+        assert_eq!((rel["ok"].clone(), rel["released"].clone()), (json!(true), json!(true)));
+        assert_eq!(h.ok(&b, "claim", json!({"resource": "src/lib.rs"})).await["status"], "claimed");
+
+        // Expired claims are pruned and can be taken over.
+        h.svc.store.lock().execute("UPDATE claims SET expires_at = 1", []).unwrap();
+        assert_eq!(h.ok(&a, "claim", json!({"resource": "src/lib.rs"})).await["status"], "claimed");
+        // Claims are scoped per project.
+        assert_eq!(h.ok(&b, "claim", json!({"resource": "src/lib.rs", "projectId": "other"})).await["status"], "claimed");
+    }
+
+    // --------------------------------------------------- tenant isolation
+
+    #[tokio::test]
+    async fn strict_cross_workspace_isolation() {
+        let h = Harness::new();
+        let a = h.peer("a", "ws1", "shared", &[]);
+        let x = h.peer("x", "ws2", "shared", &[]); // same project id, different workspace
+        let mut x_rx = x;
+        let tid = s(&h.ok(&a, "post", json!({"type": "plan", "body": "ws1 secret"})).await, "threadId");
+        let mid = s(&h.ok(&a, "messages", json!({"threadId": tid})).await["messages"][0], "id");
+
+        // Reads / writes of a foreign thread fail as unknown.
+        for (method, params) in [
+            ("join", json!({"threadId": tid})),
+            ("messages", json!({"threadId": tid})),
+            ("leave", json!({"threadId": tid})),
+            ("close", json!({"threadId": tid})),
+            ("delete", json!({"threadId": tid, "force": true})),
+            ("post", json!({"threadId": tid, "type": "fyi", "body": "intrude"})),
+            ("post_file", json!({"threadId": tid, "filename": "f", "mimeType": "x", "dataBase64": "aGVsbG8"})),
+        ] {
+            let e = h.err(&x_rx, method, params).await;
+            assert_eq!(e, format!("unknown thread {tid}"), "{method} must not cross workspaces");
+        }
+        assert_eq!(h.err(&x_rx, "reply", json!({"messageId": mid, "body": "intrude"})).await, format!("unknown message {mid}"));
+        assert_eq!(h.err(&x_rx, "invite", json!({"threadId": tid})).await, format!("unknown thread {tid}"));
+
+        // Listings are workspace-scoped.
+        assert_eq!(h.ok(&x_rx, "threads", json!({"projectId": "all", "status": "all"})).await["threads"], json!([]));
+        assert_eq!(h.ok(&a, "threads", json!({})).await["threads"].as_array().unwrap().len(), 1);
+        let ax = h.ok(&x_rx, "register", json!({"projectId": "shared"})).await;
+        assert_eq!(ax["availableProjects"], json!([{"projectId": "shared", "forumChannelId": ""}]));
+        let ws1_only = h.peer("onlyws1", "ws1", "secret-project", &[]);
+        h.ok(&ws1_only, "register", json!({})).await;
+        let ax = h.ok(&x_rx, "status", json!({})).await;
+        assert_eq!(ax["availableProjects"], json!([{"projectId": "shared", "forumChannelId": ""}]), "other workspace projects must not leak");
+        assert_eq!(ax["workspaceId"], "ws2");
+
+        // Same project id in two workspaces => independent threads, no deliveries across.
+        let xt = s(&h.ok(&x_rx, "post", json!({"type": "plan", "body": "ws2 thing"})).await, "threadId");
+        assert_ne!(xt, tid);
+        assert_eq!(h.count("SELECT COUNT(*) FROM deliveries"), 0);
+        assert_eq!(h.ok(&a, "threads", json!({})).await["threads"].as_array().unwrap().len(), 1);
+
+        // Invites never reach other workspaces' sessions, even on the same project.
+        let inv = h.ok(&a, "invite", json!({})).await;
+        assert_eq!(inv["invites"], json!([]));
+        assert!(x_rx.rx.try_recv().is_err());
+
+        // Even a forged cross-workspace membership row receives no fan-out or wait result.
+        h.svc.store.lock().execute(
+            "INSERT INTO thread_members (thread_id, session_id, joined_at) VALUES (?1, ?2, 1)",
+            params![tid, x_rx.conn.session_id],
+        ).unwrap();
+        h.ok(&a, "post", json!({"threadId": tid, "type": "fyi", "body": "still private"})).await;
+        assert_eq!(h.count("SELECT COUNT(*) FROM deliveries"), 0);
+        assert!(x_rx.rx.try_recv().is_err());
+        assert_eq!(h.ok(&x_rx, "inbox", json!({})).await["messages"], json!([]));
+
+        // Claims are isolated per workspace.
+        assert_eq!(h.ok(&a, "claim", json!({"resource": "f", "projectId": "shared"})).await["status"], "claimed");
+        assert_eq!(h.ok(&x_rx, "claim", json!({"resource": "f", "projectId": "shared"})).await["status"], "claimed");
+        assert_eq!(h.count("SELECT COUNT(*) FROM claims"), 2);
+
+        // Human ingest cannot cross workspaces.
+        assert_eq!(h.svc.post_human_message("ws2", &tid, "h", "H", "x").unwrap_err(), format!("unknown thread {tid}"));
+
+        // Original thread untouched.
+        let msgs = h.ok(&a, "messages", json!({"threadId": tid})).await;
+        let bodies: Vec<&str> = msgs["messages"].as_array().unwrap().iter().map(|m| m["body"].as_str().unwrap()).collect();
+        assert_eq!(bodies, vec!["ws1 secret", "still private"]);
+    }
+
+    #[tokio::test]
+    async fn accept_cannot_cross_workspaces() {
+        let h = Harness::new();
+        let a = h.peer("a", "ws1", "p", &[]);
+        let x = h.peer("x", "ws2", "p", &[]);
+        let tid = s(&h.ok(&a, "post", json!({"type": "plan", "body": "t"})).await, "threadId");
+        // Forge an invite across workspaces directly in the DB.
+        h.svc.store.lock().execute(
+            "INSERT INTO invites (invite_id, from_session, to_session, thread_id, note, status, created_at)
+             VALUES ('inv_forged', ?1, ?2, ?3, NULL, 'pending', 1)",
+            params![a.conn.session_id, x.conn.session_id, tid],
+        ).unwrap();
+        assert_eq!(h.ok(&x, "status", json!({})).await["pendingInvites"], json!([]));
+        assert_eq!(h.err(&x, "accept", json!({"inviteId": "inv_forged"})).await, "unknown invite inv_forged");
+        assert_eq!(h.err(&x, "decline", json!({"inviteId": "inv_forged"})).await, "unknown invite inv_forged");
+    }
+
+    #[tokio::test]
+    async fn unknown_method_is_rejected() {
+        let h = Harness::new();
+        let a = h.peer("a", "ws1", "p", &[]);
+        assert_eq!(h.err(&a, "bogus", json!({})).await, "method bogus is not implemented yet");
+        // Non-object params are treated as empty.
+        assert_eq!(h.err(&a, "post", json!("nope")).await, "invalid type: undefined (type must be a valid board message type)");
+    }
+
+    #[tokio::test]
+    async fn all_19_methods_are_dispatched() {
+        // Every method in RPC_METHODS must be handled (never "not implemented").
+        let h = Harness::new();
+        let a = h.peer("a", "ws1", "p", &[]);
+        for method in crate::wire::RPC_METHODS {
+            if method == "wait" {
+                continue; // covered by the timing tests
+            }
+            if let Err(e) = h.rpc(&a, method, json!({})).await {
+                assert!(!e.contains("not implemented"), "{method}: {e}");
+            }
+        }
+        assert_eq!(crate::wire::RPC_METHODS.len(), 19);
+    }
+}

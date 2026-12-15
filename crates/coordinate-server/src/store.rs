@@ -1,0 +1,857 @@
+//! SQLite store. Schema is wire-compatible with `packages/server/src/db/store.ts`
+//! (an existing `board.db` upgrades in place) plus the OAuth tables and the
+//! `owner_discord_id` / `discord_guild_id` workspace columns.
+
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use serde::Serialize;
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS peers (
+  instance_id       TEXT PRIMARY KEY,
+  owner_discord_id  TEXT NOT NULL,
+  display_name      TEXT NOT NULL,
+  secret_hash       TEXT NOT NULL,
+  created_at        INTEGER NOT NULL,
+  revoked_at        INTEGER,
+  workspace_id      TEXT NOT NULL DEFAULT 'default'
+);
+CREATE INDEX IF NOT EXISTS idx_peers_secret ON peers(secret_hash);
+
+CREATE TABLE IF NOT EXISTS workspaces (
+  workspace_id      TEXT PRIMARY KEY,
+  name              TEXT NOT NULL,
+  invite_code_hash  TEXT NOT NULL UNIQUE,
+  owner_discord_id  TEXT,
+  discord_guild_id  TEXT,
+  created_at        INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_workspaces_invite ON workspaces(invite_code_hash);
+
+CREATE TABLE IF NOT EXISTS projects (
+  project_id        TEXT PRIMARY KEY,
+  forum_channel_id  TEXT NOT NULL,
+  webhook_id        TEXT,
+  webhook_token     TEXT,
+  created_at        INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  session_id        TEXT PRIMARY KEY,
+  instance_id       TEXT NOT NULL,
+  project_id        TEXT NOT NULL,
+  branch            TEXT,
+  head_commit       TEXT,
+  roles             TEXT NOT NULL DEFAULT '[]',
+  state             TEXT NOT NULL DEFAULT 'active',
+  stop_reason       TEXT,
+  last_seen         INTEGER NOT NULL,
+  last_activity_at  INTEGER NOT NULL DEFAULT 0,
+  created_at        INTEGER NOT NULL,
+  workspace_id      TEXT NOT NULL DEFAULT 'default'
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_instance ON sessions(instance_id);
+
+CREATE TABLE IF NOT EXISTS threads (
+  thread_id      TEXT PRIMARY KEY,
+  project_id     TEXT NOT NULL,
+  title          TEXT NOT NULL,
+  kind_tags      TEXT NOT NULL DEFAULT '[]',
+  status         TEXT NOT NULL DEFAULT 'listening',
+  created_by     TEXT,
+  created_at     INTEGER NOT NULL,
+  last_activity  INTEGER NOT NULL,
+  workspace_id   TEXT NOT NULL DEFAULT 'default'
+);
+CREATE INDEX IF NOT EXISTS idx_threads_project ON threads(project_id);
+
+CREATE TABLE IF NOT EXISTS thread_members (
+  thread_id   TEXT NOT NULL,
+  session_id  TEXT NOT NULL,
+  joined_at   INTEGER NOT NULL,
+  left_at     INTEGER,
+  PRIMARY KEY (thread_id, session_id)
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+  discord_message_id  TEXT PRIMARY KEY,
+  thread_id           TEXT NOT NULL,
+  author_kind         TEXT NOT NULL,
+  author_id           TEXT NOT NULL,
+  author_name         TEXT NOT NULL DEFAULT '',
+  type                TEXT NOT NULL,
+  "to"                TEXT NOT NULL DEFAULT 'all',
+  body                TEXT NOT NULL DEFAULT '',
+  refs                TEXT NOT NULL DEFAULT '[]',
+  attachments         TEXT NOT NULL DEFAULT '[]',
+  reply_needed        INTEGER NOT NULL DEFAULT 1,
+  reply_to            TEXT,
+  envelope_version    INTEGER NOT NULL DEFAULT 1,
+  created_at          INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id);
+
+CREATE TABLE IF NOT EXISTS deliveries (
+  message_id    TEXT NOT NULL,
+  session_id    TEXT NOT NULL,
+  delivered_at  INTEGER,
+  acked_at      INTEGER,
+  PRIMARY KEY (message_id, session_id)
+);
+CREATE INDEX IF NOT EXISTS idx_deliveries_session ON deliveries(session_id, acked_at);
+
+CREATE TABLE IF NOT EXISTS invites (
+  invite_id    TEXT PRIMARY KEY,
+  from_session TEXT NOT NULL,
+  to_session   TEXT NOT NULL,
+  thread_id    TEXT NOT NULL,
+  note         TEXT,
+  status       TEXT NOT NULL DEFAULT 'pending',
+  created_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_invites_to ON invites(to_session, status);
+
+CREATE TABLE IF NOT EXISTS claims (
+  workspace_id TEXT NOT NULL DEFAULT 'default',
+  resource    TEXT NOT NULL,
+  project_id  TEXT NOT NULL,
+  session_id  TEXT NOT NULL,
+  expires_at  INTEGER NOT NULL,
+  PRIMARY KEY (workspace_id, resource, project_id)
+);
+CREATE INDEX IF NOT EXISTS idx_claims_expires ON claims(expires_at);
+
+CREATE TABLE IF NOT EXISTS audit (
+  id      INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts      INTEGER NOT NULL,
+  actor   TEXT NOT NULL,
+  action  TEXT NOT NULL,
+  detail  TEXT
+);
+
+CREATE TABLE IF NOT EXISTS oauth_states (
+  state         TEXT PRIMARY KEY,
+  kind          TEXT NOT NULL,
+  workspace_id  TEXT,
+  expires_at    INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS oauth_sessions (
+  session_token_hash  TEXT PRIMARY KEY,
+  discord_user_id     TEXT NOT NULL,
+  username            TEXT NOT NULL,
+  display_name        TEXT NOT NULL,
+  avatar              TEXT,
+  created_at          INTEGER NOT NULL,
+  expires_at          INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_oauth_sessions_user ON oauth_sessions(discord_user_id);
+"#;
+
+pub fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PeerRow {
+    pub instance_id: String,
+    pub owner_discord_id: String,
+    pub display_name: String,
+    pub secret_hash: String,
+    pub created_at: i64,
+    pub revoked_at: Option<i64>,
+    pub workspace_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct WorkspaceRow {
+    pub workspace_id: String,
+    pub name: String,
+    pub invite_code_hash: String,
+    pub owner_discord_id: Option<String>,
+    pub discord_guild_id: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ProjectRow {
+    pub project_id: String,
+    pub forum_channel_id: String,
+    pub webhook_id: Option<String>,
+    pub webhook_token: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct OAuthStateRow {
+    pub state: String,
+    pub kind: String,
+    pub workspace_id: Option<String>,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct OAuthSessionRow {
+    pub session_token_hash: String,
+    pub discord_user_id: String,
+    pub username: String,
+    pub display_name: String,
+    pub avatar: Option<String>,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AuditRow {
+    pub id: i64,
+    pub ts: i64,
+    pub actor: String,
+    pub action: String,
+    pub detail: Option<String>,
+}
+
+fn peer_from_row(r: &Row<'_>) -> rusqlite::Result<PeerRow> {
+    Ok(PeerRow {
+        instance_id: r.get("instance_id")?,
+        owner_discord_id: r.get("owner_discord_id")?,
+        display_name: r.get("display_name")?,
+        secret_hash: r.get("secret_hash")?,
+        created_at: r.get("created_at")?,
+        revoked_at: r.get("revoked_at")?,
+        workspace_id: r.get("workspace_id")?,
+    })
+}
+
+fn workspace_from_row(r: &Row<'_>) -> rusqlite::Result<WorkspaceRow> {
+    Ok(WorkspaceRow {
+        workspace_id: r.get("workspace_id")?,
+        name: r.get("name")?,
+        invite_code_hash: r.get("invite_code_hash")?,
+        owner_discord_id: r.get("owner_discord_id")?,
+        discord_guild_id: r.get("discord_guild_id")?,
+        created_at: r.get("created_at")?,
+    })
+}
+
+/// Adds `column` to `table` when missing (`ddl` is the full column definition).
+pub fn ensure_column(db: &Connection, table: &str, column: &str, ddl: &str) -> rusqlite::Result<()> {
+    let mut stmt = db.prepare(&format!("PRAGMA table_info({table})"))?;
+    let exists = stmt
+        .query_map([], |r| r.get::<_, String>("name"))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .iter()
+        .any(|name| name == column);
+    drop(stmt);
+    if !exists {
+        db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {ddl}"))?;
+    }
+    Ok(())
+}
+
+/// Legacy DBs have `PRIMARY KEY (resource, project_id)` on claims, which would collide
+/// across workspaces. Rebuild the table with the workspace-scoped key.
+fn migrate_claims_primary_key(db: &Connection) -> rusqlite::Result<()> {
+    let mut stmt = db.prepare("PRAGMA table_info(claims)")?;
+    let pk_cols: Vec<String> = stmt
+        .query_map([], |r| Ok((r.get::<_, String>("name")?, r.get::<_, i64>("pk")?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|(_, pk)| *pk > 0)
+        .map(|(n, _)| n)
+        .collect();
+    drop(stmt);
+    if pk_cols.iter().any(|c| c == "workspace_id") {
+        return Ok(());
+    }
+    db.execute_batch(
+        r#"
+        BEGIN;
+        CREATE TABLE claims_v2 (
+          workspace_id TEXT NOT NULL DEFAULT 'default',
+          resource    TEXT NOT NULL,
+          project_id  TEXT NOT NULL,
+          session_id  TEXT NOT NULL,
+          expires_at  INTEGER NOT NULL,
+          PRIMARY KEY (workspace_id, resource, project_id)
+        );
+        INSERT INTO claims_v2 (workspace_id, resource, project_id, session_id, expires_at)
+          SELECT workspace_id, resource, project_id, session_id, expires_at FROM claims;
+        DROP TABLE claims;
+        ALTER TABLE claims_v2 RENAME TO claims;
+        CREATE INDEX IF NOT EXISTS idx_claims_expires ON claims(expires_at);
+        COMMIT;
+        "#,
+    )
+}
+
+/// Best-effort audit write on an open connection.
+pub fn audit(db: &Connection, actor: &str, action: &str, detail: Option<&str>) {
+    let _ = db.execute(
+        "INSERT INTO audit (ts, actor, action, detail) VALUES (?1, ?2, ?3, ?4)",
+        params![now_ms(), actor, action, detail],
+    );
+}
+
+/// Thread-safe SQLite store.
+pub struct Store {
+    conn: Mutex<Connection>,
+}
+
+impl Store {
+    pub fn open(path: &str) -> rusqlite::Result<Self> {
+        if path != ":memory:" {
+            if let Some(dir) = Path::new(path).parent() {
+                if !dir.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+            }
+        }
+        let conn = Connection::open(path)?;
+        // journal_mode returns a row; query it instead of executing.
+        let _mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;")?;
+        conn.execute_batch(SCHEMA)?;
+
+        ensure_column(&conn, "messages", "author_name", "author_name TEXT NOT NULL DEFAULT ''")?;
+        ensure_column(&conn, "messages", "body", "body TEXT NOT NULL DEFAULT ''")?;
+        ensure_column(&conn, "messages", "attachments", "attachments TEXT NOT NULL DEFAULT '[]'")?;
+        ensure_column(&conn, "messages", "envelope_version", "envelope_version INTEGER NOT NULL DEFAULT 1")?;
+        ensure_column(&conn, "sessions", "roles", "roles TEXT NOT NULL DEFAULT '[]'")?;
+        ensure_column(&conn, "sessions", "stop_reason", "stop_reason TEXT")?;
+        ensure_column(&conn, "sessions", "last_activity_at", "last_activity_at INTEGER NOT NULL DEFAULT 0")?;
+        for table in ["peers", "sessions", "threads", "claims"] {
+            ensure_column(&conn, table, "workspace_id", "workspace_id TEXT NOT NULL DEFAULT 'default'")?;
+        }
+        ensure_column(&conn, "workspaces", "owner_discord_id", "owner_discord_id TEXT")?;
+        ensure_column(&conn, "workspaces", "discord_guild_id", "discord_guild_id TEXT")?;
+        conn.execute_batch(
+            r#"
+            CREATE INDEX IF NOT EXISTS idx_peers_workspace ON peers(workspace_id);
+            CREATE INDEX IF NOT EXISTS idx_threads_workspace ON threads(workspace_id, project_id);
+            CREATE INDEX IF NOT EXISTS idx_sessions_workspace ON sessions(workspace_id, project_id);
+            CREATE INDEX IF NOT EXISTS idx_workspaces_owner ON workspaces(owner_discord_id);
+            "#,
+        )?;
+        migrate_claims_primary_key(&conn)?;
+        Ok(Self { conn: Mutex::new(conn) })
+    }
+
+    pub fn open_in_memory() -> rusqlite::Result<Self> {
+        Self::open(":memory:")
+    }
+
+    /// Exclusive access to the connection. Never hold the guard across an `.await`.
+    pub fn lock(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    // ------------------------------------------------------------- audit
+
+    pub fn audit(&self, actor: &str, action: &str, detail: Option<&str>) {
+        audit(&self.lock(), actor, action, detail);
+    }
+
+    pub fn list_audit(&self, limit: usize) -> rusqlite::Result<Vec<AuditRow>> {
+        let db = self.lock();
+        let mut stmt = db.prepare("SELECT id, ts, actor, action, detail FROM audit ORDER BY id DESC LIMIT ?1")?;
+        let rows = stmt
+            .query_map([limit as i64], |r| {
+                Ok(AuditRow {
+                    id: r.get(0)?,
+                    ts: r.get(1)?,
+                    actor: r.get(2)?,
+                    action: r.get(3)?,
+                    detail: r.get(4)?,
+                })
+            })?
+            .collect();
+        rows
+    }
+
+    // ---------------------------------------------------------- projects
+
+    pub fn upsert_project(&self, project_id: &str, forum_channel_id: &str) -> rusqlite::Result<()> {
+        self.lock().execute(
+            "INSERT INTO projects (project_id, forum_channel_id, created_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(project_id) DO UPDATE SET forum_channel_id = excluded.forum_channel_id",
+            params![project_id, forum_channel_id, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_project(&self, project_id: &str) -> rusqlite::Result<Option<ProjectRow>> {
+        self.lock()
+            .query_row(
+                "SELECT project_id, forum_channel_id, webhook_id, webhook_token FROM projects WHERE project_id = ?1",
+                [project_id],
+                |r| {
+                    Ok(ProjectRow {
+                        project_id: r.get(0)?,
+                        forum_channel_id: r.get(1)?,
+                        webhook_id: r.get(2)?,
+                        webhook_token: r.get(3)?,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    pub fn save_webhook(&self, project_id: &str, webhook_id: &str, webhook_token: &str) -> rusqlite::Result<()> {
+        self.lock().execute(
+            "UPDATE projects SET webhook_id = ?1, webhook_token = ?2 WHERE project_id = ?3",
+            params![webhook_id, webhook_token, project_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_projects(&self) -> rusqlite::Result<Vec<(String, String)>> {
+        let db = self.lock();
+        let mut stmt = db.prepare("SELECT project_id, forum_channel_id FROM projects ORDER BY project_id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect();
+        rows
+    }
+
+    // ------------------------------------------------------------- peers
+
+    pub fn issue_peer(
+        &self,
+        instance_id: &str,
+        owner_discord_id: &str,
+        display_name: &str,
+        secret_hash: &str,
+        workspace_id: &str,
+    ) -> rusqlite::Result<()> {
+        self.lock().execute(
+            "INSERT INTO peers (instance_id, owner_discord_id, display_name, secret_hash, created_at, workspace_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![instance_id, owner_discord_id, display_name, secret_hash, now_ms(), workspace_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn find_peer_by_secret_hash(&self, secret_hash: &str) -> rusqlite::Result<Option<PeerRow>> {
+        self.lock()
+            .query_row(
+                "SELECT * FROM peers WHERE secret_hash = ?1 AND revoked_at IS NULL",
+                [secret_hash],
+                peer_from_row,
+            )
+            .optional()
+    }
+
+    pub fn get_peer(&self, instance_id: &str) -> rusqlite::Result<Option<PeerRow>> {
+        self.lock()
+            .query_row("SELECT * FROM peers WHERE instance_id = ?1", [instance_id], peer_from_row)
+            .optional()
+    }
+
+    pub fn revoke_peer(&self, instance_id: &str) -> rusqlite::Result<bool> {
+        let n = self.lock().execute(
+            "UPDATE peers SET revoked_at = ?1 WHERE instance_id = ?2 AND revoked_at IS NULL",
+            params![now_ms(), instance_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn list_peers(&self) -> rusqlite::Result<Vec<PeerRow>> {
+        let db = self.lock();
+        let mut stmt = db.prepare("SELECT * FROM peers ORDER BY created_at")?;
+        let rows = stmt.query_map([], peer_from_row)?.collect();
+        rows
+    }
+
+    pub fn list_peers_for_workspace(&self, workspace_id: &str) -> rusqlite::Result<Vec<PeerRow>> {
+        let db = self.lock();
+        let mut stmt = db.prepare("SELECT * FROM peers WHERE workspace_id = ?1 ORDER BY created_at")?;
+        let rows = stmt.query_map([workspace_id], peer_from_row)?.collect();
+        rows
+    }
+
+    // -------------------------------------------------------- workspaces
+
+    pub fn create_workspace(
+        &self,
+        workspace_id: &str,
+        name: &str,
+        invite_code_hash: &str,
+        owner_discord_id: Option<&str>,
+    ) -> rusqlite::Result<WorkspaceRow> {
+        let created_at = now_ms();
+        self.lock().execute(
+            "INSERT INTO workspaces (workspace_id, name, invite_code_hash, owner_discord_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![workspace_id, name, invite_code_hash, owner_discord_id, created_at],
+        )?;
+        Ok(WorkspaceRow {
+            workspace_id: workspace_id.to_string(),
+            name: name.to_string(),
+            invite_code_hash: invite_code_hash.to_string(),
+            owner_discord_id: owner_discord_id.map(str::to_string),
+            discord_guild_id: None,
+            created_at,
+        })
+    }
+
+    pub fn find_workspace_by_invite_code_hash(&self, hash: &str) -> rusqlite::Result<Option<WorkspaceRow>> {
+        self.lock()
+            .query_row("SELECT * FROM workspaces WHERE invite_code_hash = ?1", [hash], workspace_from_row)
+            .optional()
+    }
+
+    pub fn get_workspace(&self, workspace_id: &str) -> rusqlite::Result<Option<WorkspaceRow>> {
+        self.lock()
+            .query_row("SELECT * FROM workspaces WHERE workspace_id = ?1", [workspace_id], workspace_from_row)
+            .optional()
+    }
+
+    pub fn list_workspaces_for_owner(&self, discord_user_id: &str) -> rusqlite::Result<Vec<WorkspaceRow>> {
+        let db = self.lock();
+        let mut stmt = db.prepare(
+            "SELECT * FROM workspaces WHERE owner_discord_id = ?1 ORDER BY created_at, workspace_id",
+        )?;
+        let rows = stmt.query_map([discord_user_id], workspace_from_row)?.collect();
+        rows
+    }
+
+    /// Binds a workspace to a Discord guild. Returns `false` if the workspace does not exist.
+    pub fn set_workspace_discord_guild(&self, workspace_id: &str, guild_id: &str) -> rusqlite::Result<bool> {
+        let n = self.lock().execute(
+            "UPDATE workspaces SET discord_guild_id = ?1 WHERE workspace_id = ?2",
+            params![guild_id, workspace_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn set_workspace_owner(&self, workspace_id: &str, owner_discord_id: &str) -> rusqlite::Result<bool> {
+        let n = self.lock().execute(
+            "UPDATE workspaces SET owner_discord_id = ?1 WHERE workspace_id = ?2",
+            params![owner_discord_id, workspace_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn rotate_workspace_invite(&self, workspace_id: &str, invite_code_hash: &str) -> rusqlite::Result<bool> {
+        let n = self.lock().execute(
+            "UPDATE workspaces SET invite_code_hash = ?1 WHERE workspace_id = ?2",
+            params![invite_code_hash, workspace_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    // ------------------------------------------------------------- oauth
+
+    pub fn create_oauth_state(
+        &self,
+        state: &str,
+        kind: &str,
+        workspace_id: Option<&str>,
+        expires_at: i64,
+    ) -> rusqlite::Result<()> {
+        self.lock().execute(
+            "INSERT INTO oauth_states (state, kind, workspace_id, expires_at) VALUES (?1, ?2, ?3, ?4)",
+            params![state, kind, workspace_id, expires_at],
+        )?;
+        Ok(())
+    }
+
+    /// One-shot: deletes the state and returns it only if it had not expired at `now`.
+    pub fn consume_oauth_state(&self, state: &str, now: i64) -> rusqlite::Result<Option<OAuthStateRow>> {
+        let db = self.lock();
+        let row = db
+            .query_row(
+                "SELECT state, kind, workspace_id, expires_at FROM oauth_states WHERE state = ?1",
+                [state],
+                |r| {
+                    Ok(OAuthStateRow {
+                        state: r.get(0)?,
+                        kind: r.get(1)?,
+                        workspace_id: r.get(2)?,
+                        expires_at: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+        if row.is_some() {
+            db.execute("DELETE FROM oauth_states WHERE state = ?1", [state])?;
+        }
+        Ok(row.filter(|s| s.expires_at > now))
+    }
+
+    pub fn purge_expired_oauth_states(&self, now: i64) -> rusqlite::Result<usize> {
+        self.lock().execute("DELETE FROM oauth_states WHERE expires_at <= ?1", [now])
+    }
+
+    pub fn create_oauth_session(
+        &self,
+        session_token_hash: &str,
+        discord_user_id: &str,
+        username: &str,
+        display_name: &str,
+        avatar: Option<&str>,
+        expires_at: i64,
+    ) -> rusqlite::Result<()> {
+        self.lock().execute(
+            "INSERT INTO oauth_sessions
+               (session_token_hash, discord_user_id, username, display_name, avatar, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![session_token_hash, discord_user_id, username, display_name, avatar, now_ms(), expires_at],
+        )?;
+        Ok(())
+    }
+
+    /// Returns the session only if it has not expired at `now`.
+    pub fn get_oauth_session(&self, session_token_hash: &str, now: i64) -> rusqlite::Result<Option<OAuthSessionRow>> {
+        self.lock()
+            .query_row(
+                "SELECT session_token_hash, discord_user_id, username, display_name, avatar, created_at, expires_at
+                 FROM oauth_sessions WHERE session_token_hash = ?1 AND expires_at > ?2",
+                params![session_token_hash, now],
+                |r| {
+                    Ok(OAuthSessionRow {
+                        session_token_hash: r.get(0)?,
+                        discord_user_id: r.get(1)?,
+                        username: r.get(2)?,
+                        display_name: r.get(3)?,
+                        avatar: r.get(4)?,
+                        created_at: r.get(5)?,
+                        expires_at: r.get(6)?,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    pub fn delete_oauth_session(&self, session_token_hash: &str) -> rusqlite::Result<bool> {
+        let n = self
+            .lock()
+            .execute("DELETE FROM oauth_sessions WHERE session_token_hash = ?1", [session_token_hash])?;
+        Ok(n > 0)
+    }
+
+    pub fn purge_expired_oauth_sessions(&self, now: i64) -> rusqlite::Result<usize> {
+        self.lock().execute("DELETE FROM oauth_sessions WHERE expires_at <= ?1", [now])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tables(store: &Store) -> Vec<String> {
+        let db = store.lock();
+        let mut stmt = db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").unwrap();
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        rows
+    }
+
+    fn columns(db: &Connection, table: &str) -> Vec<String> {
+        let mut stmt = db.prepare(&format!("PRAGMA table_info({table})")).unwrap();
+        let rows = stmt.query_map([], |r| r.get::<_, String>("name")).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        rows
+    }
+
+    #[test]
+    fn schema_has_all_tables_and_columns() {
+        let store = Store::open_in_memory().unwrap();
+        let names = tables(&store);
+        for t in [
+            "workspaces", "peers", "projects", "sessions", "threads", "thread_members", "messages",
+            "deliveries", "invites", "claims", "audit", "oauth_states", "oauth_sessions",
+        ] {
+            assert!(names.iter().any(|n| n == t), "missing table {t}");
+        }
+        let db = store.lock();
+        assert_eq!(
+            columns(&db, "workspaces"),
+            ["workspace_id", "name", "invite_code_hash", "owner_discord_id", "discord_guild_id", "created_at"]
+        );
+        assert_eq!(
+            columns(&db, "oauth_sessions"),
+            ["session_token_hash", "discord_user_id", "username", "display_name", "avatar", "created_at", "expires_at"]
+        );
+        assert_eq!(columns(&db, "oauth_states"), ["state", "kind", "workspace_id", "expires_at"]);
+        assert!(columns(&db, "messages").contains(&"to".to_string()));
+        assert!(columns(&db, "messages").contains(&"discord_message_id".to_string()));
+    }
+
+    #[test]
+    fn claims_primary_key_is_workspace_scoped() {
+        let store = Store::open_in_memory().unwrap();
+        let db = store.lock();
+        let ins = |ws: &str| {
+            db.execute(
+                "INSERT INTO claims (workspace_id, resource, project_id, session_id, expires_at) VALUES (?1,'r','p','s',1)",
+                [ws],
+            )
+        };
+        assert!(ins("a").is_ok());
+        assert!(ins("b").is_ok());
+        assert!(ins("a").is_err());
+    }
+
+    #[test]
+    fn wal_and_pragmas_on_file_db() {
+        let dir = tempdir();
+        let path = dir.join("nested").join("board.db");
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+        let db = store.lock();
+        let mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        assert_eq!(mode, "wal");
+        let timeout: i64 = db.query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
+        assert_eq!(timeout, 5000);
+        let fk: i64 = db.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
+        assert_eq!(fk, 1);
+    }
+
+    fn tempdir() -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("coordinate-store-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn legacy_database_upgrades_in_place() {
+        let dir = tempdir();
+        let path = dir.join("legacy.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                r#"
+                CREATE TABLE workspaces (workspace_id TEXT PRIMARY KEY, name TEXT NOT NULL,
+                  invite_code_hash TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL);
+                INSERT INTO workspaces VALUES ('ws_old','Old','h1',5);
+                CREATE TABLE peers (instance_id TEXT PRIMARY KEY, owner_discord_id TEXT NOT NULL,
+                  display_name TEXT NOT NULL, secret_hash TEXT NOT NULL, created_at INTEGER NOT NULL, revoked_at INTEGER);
+                INSERT INTO peers VALUES ('inst_1','u1','Ann','sh',1,NULL);
+                CREATE TABLE sessions (session_id TEXT PRIMARY KEY, instance_id TEXT NOT NULL, project_id TEXT NOT NULL,
+                  branch TEXT, head_commit TEXT, state TEXT NOT NULL DEFAULT 'active', last_seen INTEGER NOT NULL, created_at INTEGER NOT NULL);
+                CREATE TABLE messages (discord_message_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, author_kind TEXT NOT NULL,
+                  author_id TEXT NOT NULL, type TEXT NOT NULL, "to" TEXT NOT NULL DEFAULT 'all', refs TEXT NOT NULL DEFAULT '[]',
+                  reply_needed INTEGER NOT NULL DEFAULT 1, reply_to TEXT, created_at INTEGER NOT NULL);
+                CREATE TABLE claims (resource TEXT NOT NULL, project_id TEXT NOT NULL, session_id TEXT NOT NULL,
+                  expires_at INTEGER NOT NULL, PRIMARY KEY (resource, project_id));
+                INSERT INTO claims VALUES ('file.rs','p','s1',999);
+                "#,
+            )
+            .unwrap();
+        }
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+        let db = store.lock();
+        assert!(columns(&db, "workspaces").contains(&"owner_discord_id".to_string()));
+        assert!(columns(&db, "workspaces").contains(&"discord_guild_id".to_string()));
+        assert!(columns(&db, "peers").contains(&"workspace_id".to_string()));
+        assert!(columns(&db, "sessions").contains(&"roles".to_string()));
+        assert!(columns(&db, "sessions").contains(&"stop_reason".to_string()));
+        assert!(columns(&db, "sessions").contains(&"last_activity_at".to_string()));
+        for c in ["author_name", "body", "attachments", "envelope_version"] {
+            assert!(columns(&db, "messages").contains(&c.to_string()), "messages.{c}");
+        }
+        // Existing rows are preserved and defaulted.
+        let ws: String = db.query_row("SELECT name FROM workspaces WHERE workspace_id='ws_old'", [], |r| r.get(0)).unwrap();
+        assert_eq!(ws, "Old");
+        let peer_ws: String = db.query_row("SELECT workspace_id FROM peers WHERE instance_id='inst_1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(peer_ws, "default");
+        // Claims rebuilt with the workspace-scoped key, rows kept.
+        let (cws, exp): (String, i64) = db
+            .query_row("SELECT workspace_id, expires_at FROM claims WHERE resource='file.rs'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!((cws.as_str(), exp), ("default", 999));
+        db.execute("INSERT INTO claims VALUES ('other','file.rs','p','s2',1)", []).unwrap();
+        drop(db);
+        // Re-opening is idempotent.
+        drop(store);
+        Store::open(path.to_str().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn peers_and_workspaces_crud() {
+        let store = Store::open_in_memory().unwrap();
+        let ws = store.create_workspace("ws_1", "Acme", "invhash", Some("user-1")).unwrap();
+        assert_eq!(ws.owner_discord_id.as_deref(), Some("user-1"));
+        assert!(store.create_workspace("ws_2", "Dup", "invhash", None).is_err(), "invite hash is unique");
+        store.create_workspace("ws_2", "Other", "inv2", Some("user-2")).unwrap();
+        store.create_workspace("ws_3", "Anon", "inv3", None).unwrap();
+
+        assert_eq!(store.get_workspace("ws_1").unwrap().unwrap().name, "Acme");
+        assert_eq!(store.find_workspace_by_invite_code_hash("inv2").unwrap().unwrap().workspace_id, "ws_2");
+        assert!(store.get_workspace("nope").unwrap().is_none());
+
+        let mine = store.list_workspaces_for_owner("user-1").unwrap();
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].workspace_id, "ws_1");
+        assert!(store.list_workspaces_for_owner("ghost").unwrap().is_empty());
+
+        assert!(store.set_workspace_discord_guild("ws_1", "guild-9").unwrap());
+        assert!(!store.set_workspace_discord_guild("missing", "g").unwrap());
+        assert_eq!(store.get_workspace("ws_1").unwrap().unwrap().discord_guild_id.as_deref(), Some("guild-9"));
+
+        store.issue_peer("inst_a", "user-1", "Ann", "hash_a", "ws_1").unwrap();
+        assert_eq!(store.find_peer_by_secret_hash("hash_a").unwrap().unwrap().instance_id, "inst_a");
+        assert!(store.find_peer_by_secret_hash("zzz").unwrap().is_none());
+        assert_eq!(store.get_peer("inst_a").unwrap().unwrap().workspace_id, "ws_1");
+        assert_eq!(store.list_peers().unwrap().len(), 1);
+        assert_eq!(store.list_peers_for_workspace("ws_2").unwrap().len(), 0);
+        assert!(store.revoke_peer("inst_a").unwrap());
+        assert!(!store.revoke_peer("inst_a").unwrap());
+        assert!(store.find_peer_by_secret_hash("hash_a").unwrap().is_none(), "revoked peers cannot authenticate");
+    }
+
+    #[test]
+    fn oauth_states_are_single_use_and_expire() {
+        let store = Store::open_in_memory().unwrap();
+        store.create_oauth_state("s1", "login", None, 2_000).unwrap();
+        store.create_oauth_state("s2", "bind", Some("ws_1"), 2_000).unwrap();
+        store.create_oauth_state("s3", "login", None, 500).unwrap();
+
+        let s2 = store.consume_oauth_state("s2", 1_000).unwrap().unwrap();
+        assert_eq!((s2.kind.as_str(), s2.workspace_id.as_deref()), ("bind", Some("ws_1")));
+        assert!(store.consume_oauth_state("s2", 1_000).unwrap().is_none(), "single use");
+        assert!(store.consume_oauth_state("s3", 1_000).unwrap().is_none(), "expired");
+        assert!(store.consume_oauth_state("s3", 1_000).unwrap().is_none(), "expired state is also deleted");
+        assert!(store.consume_oauth_state("unknown", 1_000).unwrap().is_none());
+        assert_eq!(store.purge_expired_oauth_states(3_000).unwrap(), 1);
+    }
+
+    #[test]
+    fn oauth_sessions_lifecycle() {
+        let store = Store::open_in_memory().unwrap();
+        store.create_oauth_session("h1", "u1", "ann", "Ann A", Some("av"), now_ms() + 60_000).unwrap();
+        store.create_oauth_session("h2", "u2", "bob", "Bob", None, now_ms() - 1).unwrap();
+        let s = store.get_oauth_session("h1", now_ms()).unwrap().unwrap();
+        assert_eq!((s.discord_user_id.as_str(), s.username.as_str(), s.avatar.as_deref()), ("u1", "ann", Some("av")));
+        assert!(store.get_oauth_session("h2", now_ms()).unwrap().is_none(), "expired");
+        assert!(store.get_oauth_session("nope", now_ms()).unwrap().is_none());
+        assert_eq!(store.purge_expired_oauth_sessions(now_ms()).unwrap(), 1);
+        assert!(store.delete_oauth_session("h1").unwrap());
+        assert!(!store.delete_oauth_session("h1").unwrap());
+    }
+
+    #[test]
+    fn projects_and_audit() {
+        let store = Store::open_in_memory().unwrap();
+        store.upsert_project("p1", "c1").unwrap();
+        store.upsert_project("p1", "c2").unwrap();
+        store.save_webhook("p1", "w", "t").unwrap();
+        let p = store.get_project("p1").unwrap().unwrap();
+        assert_eq!((p.forum_channel_id.as_str(), p.webhook_id.as_deref()), ("c2", Some("w")));
+        assert_eq!(store.list_projects().unwrap(), vec![("p1".to_string(), "c2".to_string())]);
+        store.audit("actor", "did:thing", Some("detail"));
+        store.audit("actor", "did:other", None);
+        let rows = store.list_audit(10).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].action, "did:other");
+        assert_eq!(rows[1].detail.as_deref(), Some("detail"));
+    }
+
+    #[test]
+    fn ensure_column_is_idempotent() {
+        let store = Store::open_in_memory().unwrap();
+        let db = store.lock();
+        ensure_column(&db, "peers", "extra", "extra TEXT").unwrap();
+        ensure_column(&db, "peers", "extra", "extra TEXT").unwrap();
+        assert!(columns(&db, "peers").contains(&"extra".to_string()));
+    }
+}

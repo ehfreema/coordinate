@@ -1,0 +1,409 @@
+//! Axum router: `/health`, `/link`, `/auth/*`, and the Public Relay onboarding page + API.
+
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use axum::body::Bytes;
+use axum::extract::rejection::BytesRejection;
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, State};
+use axum::http::request::Parts;
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use rand::rngs::OsRng;
+use rand::RngCore;
+use serde_json::{json, Value};
+
+use crate::auth::{generate_peer_secret, generate_prefixed_token, hash_secret, AuthRateLimiter};
+use crate::board::BoardService;
+use crate::config::ServerConfig;
+use crate::store::Store;
+use crate::{oauth, ws};
+
+const RELAY_HTML: &str = include_str!("../assets/relay.html");
+const MAX_NAME_LENGTH: usize = 64;
+const MAX_INVITE_CODE_LENGTH: usize = 128;
+const MAX_BODY_BYTES: usize = 16 * 1024;
+const RELAY_RATE_LIMIT_MAX: usize = 20;
+const RELAY_RATE_LIMIT_WINDOW_MS: u64 = 10 * 60 * 1000;
+
+const CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
+connect-src 'self'; img-src 'self' data:; form-action 'self'";
+
+/// Shared server state.
+pub struct AppState {
+    pub config: ServerConfig,
+    pub store: Arc<Store>,
+    pub board: Arc<BoardService>,
+    /// Failed `/link` authentication attempts per client IP.
+    pub ws_rate_limiter: AuthRateLimiter,
+    /// Public Relay onboarding requests per client IP.
+    pub relay_rate_limiter: AuthRateLimiter,
+    /// Base URL of the Discord API/website (overridable so tests can use a mock server).
+    pub discord_api_base: String,
+    pub http_client: reqwest::Client,
+}
+
+impl AppState {
+    pub fn new(config: ServerConfig, store: Arc<Store>, board: Arc<BoardService>) -> Self {
+        let ws_rate_limiter = AuthRateLimiter::new(config.auth_rate_limit_max, config.auth_rate_limit_window_ms);
+        let http_client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap_or_default();
+        Self {
+            config,
+            store,
+            board,
+            ws_rate_limiter,
+            relay_rate_limiter: AuthRateLimiter::new(RELAY_RATE_LIMIT_MAX, RELAY_RATE_LIMIT_WINDOW_MS),
+            discord_api_base: "https://discord.com".to_string(),
+            http_client,
+        }
+    }
+}
+
+pub fn build_router(state: Arc<AppState>) -> Router {
+    let mut router = Router::new()
+        .route("/health", get(health))
+        .route("/link", get(ws::ws_handler))
+        .route("/auth/discord", get(oauth::login))
+        .route("/auth/discord/bot", get(oauth::bot_install))
+        .route("/auth/discord/callback", get(oauth::callback))
+        .route("/auth/me", get(oauth::me))
+        .route("/auth/logout", post(oauth::logout));
+
+    if state.config.public_relay {
+        let relay = Router::new()
+            .route("/", get(index))
+            .route("/index.html", get(index))
+            .route("/api/workspaces", post(create_workspace))
+            .route("/api/workspaces/join", post(join_workspace))
+            .route("/api/workspaces/{workspace_id}/peers", post(mint_peer))
+            .layer(DefaultBodyLimit::max(MAX_BODY_BYTES));
+        router = router.merge(relay);
+    }
+    router.with_state(state)
+}
+
+// ---------------------------------------------------------------- helpers
+
+pub fn json_error(status: StatusCode, message: &str) -> Response {
+    (status, Json(json!({ "error": message }))).into_response()
+}
+
+fn internal_error(context: &str, err: impl std::fmt::Display) -> Response {
+    tracing::error!("{context}: {err}");
+    json_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
+}
+
+fn first_header(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// Socket peer address when the server was started with connect info (absent otherwise).
+pub struct MaybeAddr(pub Option<SocketAddr>);
+
+impl<S: Send + Sync> FromRequestParts<S> for MaybeAddr {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(MaybeAddr(parts.extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0)))
+    }
+}
+
+/// `x-forwarded-for` first token, else the socket peer address, else `"unknown"`.
+pub fn client_ip(headers: &HeaderMap, addr: Option<SocketAddr>) -> String {
+    first_header(headers, "x-forwarded-for")
+        .or_else(|| addr.map(|a| a.ip().to_string()))
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn derive_server_url(headers: &HeaderMap, public_url: Option<&str>) -> String {
+    if let Some(url) = public_url {
+        let url = url.trim();
+        let lower = url.to_ascii_lowercase();
+        let base = if lower.starts_with("https://") {
+            format!("wss://{}", &url["https://".len()..])
+        } else if lower.starts_with("http://") {
+            format!("ws://{}", &url["http://".len()..])
+        } else {
+            url.to_string()
+        };
+        let base = base.trim_end_matches('/');
+        return if base.ends_with("/link") { base.to_string() } else { format!("{base}/link") };
+    }
+    let proto = match first_header(headers, "x-forwarded-proto") {
+        Some(p) if p.eq_ignore_ascii_case("https") => "wss",
+        _ => "ws",
+    };
+    let host = first_header(headers, "host")
+        .filter(|h| h.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']')))
+        .unwrap_or_else(|| "localhost".to_string());
+    format!("{proto}://{host}/link")
+}
+
+fn random_hex(num_bytes: usize) -> String {
+    let mut buf = vec![0u8; num_bytes];
+    OsRng.fill_bytes(&mut buf);
+    hex::encode(buf)
+}
+
+fn parse_json_body(body: Result<Bytes, BytesRejection>) -> Result<Value, Response> {
+    let bytes = body.map_err(|e| json_error(e.status(), "Request body too large or unreadable"))?;
+    match serde_json::from_slice::<Value>(&bytes) {
+        Ok(v @ Value::Object(_)) => Ok(v),
+        _ => Err(json_error(StatusCode::BAD_REQUEST, "Request body must be a JSON object")),
+    }
+}
+
+fn required_text(body: &Value, key: &str, label: &str, max: usize, no_control: bool) -> Result<String, Response> {
+    let Some(raw) = body.get(key).and_then(Value::as_str) else {
+        return Err(json_error(StatusCode::BAD_REQUEST, &format!("{label} is required")));
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(json_error(StatusCode::BAD_REQUEST, &format!("{label} is required")));
+    }
+    if trimmed.chars().count() > max {
+        return Err(json_error(StatusCode::BAD_REQUEST, &format!("{label} must be at most {max} characters")));
+    }
+    if no_control && trimmed.chars().any(|c| c.is_ascii_control()) {
+        return Err(json_error(StatusCode::BAD_REQUEST, &format!("{label} contains invalid characters")));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn no_store_json(status: StatusCode, body: Value) -> Response {
+    (status, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
+}
+
+fn rate_limited(state: &AppState, headers: &HeaderMap, addr: Option<SocketAddr>) -> Option<Response> {
+    let ip = client_ip(headers, addr);
+    if state.relay_rate_limiter.check_and_record(&ip) {
+        None
+    } else {
+        state.store.audit("relay", "relay:rate-limited", Some(&ip));
+        Some(json_error(StatusCode::TOO_MANY_REQUESTS, "Too many requests, try again later"))
+    }
+}
+
+struct IssuedPeer {
+    instance_id: String,
+    peer_secret: String,
+    server_url: String,
+}
+
+fn issue_peer(
+    state: &AppState,
+    headers: &HeaderMap,
+    owner_discord_id: &str,
+    display_name: &str,
+    workspace_id: &str,
+) -> Result<IssuedPeer, Response> {
+    let instance_id = format!("inst_{}", random_hex(6));
+    let peer_secret = generate_peer_secret();
+    state
+        .store
+        .issue_peer(&instance_id, owner_discord_id, display_name, &hash_secret(&peer_secret), workspace_id)
+        .map_err(|e| internal_error("issue_peer", e))?;
+    Ok(IssuedPeer {
+        instance_id,
+        peer_secret,
+        server_url: derive_server_url(headers, state.config.public_url.as_deref()),
+    })
+}
+
+// --------------------------------------------------------------- handlers
+
+async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "mode": "standalone",
+        "engine": "rust",
+        "discord": false,
+        "publicRelay": state.config.public_relay,
+        "oauthEnabled": state.config.oauth_enabled(),
+    }))
+}
+
+async fn index() -> Response {
+    let headers: [(HeaderName, HeaderValue); 5] = [
+        (header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8")),
+        (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+        (header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY")),
+        (header::REFERRER_POLICY, HeaderValue::from_static("no-referrer")),
+        (header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP)),
+    ];
+    (StatusCode::OK, headers, RELAY_HTML).into_response()
+}
+
+async fn create_workspace(
+    State(state): State<Arc<AppState>>,
+    MaybeAddr(addr): MaybeAddr,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    if let Some(r) = rate_limited(&state, &headers, addr) {
+        return r;
+    }
+    let body = match parse_json_body(body) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let name = match required_text(&body, "name", "Workspace name", MAX_NAME_LENGTH, true) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let display_name = match required_text(&body, "displayName", "Agent name", MAX_NAME_LENGTH, true) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+
+    let session = oauth::current_oauth_session(&headers, &state.store);
+    let owner_id = session
+        .as_ref()
+        .map(|s| s.discord_user_id.clone())
+        .unwrap_or_else(|| format!("owner_{}", random_hex(8)));
+
+    let workspace_id = format!("ws_{}", random_hex(8));
+    let invite_code = generate_prefixed_token("join", 18);
+    let workspace = match state.store.create_workspace(
+        &workspace_id,
+        &name,
+        &hash_secret(&invite_code),
+        session.as_ref().map(|s| s.discord_user_id.as_str()),
+    ) {
+        Ok(w) => w,
+        Err(e) => return internal_error("create_workspace", e),
+    };
+    let peer = match issue_peer(&state, &headers, &owner_id, &display_name, &workspace.workspace_id) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    state.store.audit("relay", "workspace:created", Some(&workspace.workspace_id));
+    state.store.audit(
+        "relay",
+        "peer:issued",
+        Some(&format!("{} in {}", peer.instance_id, workspace.workspace_id)),
+    );
+    no_store_json(
+        StatusCode::CREATED,
+        json!({
+            "workspaceId": workspace.workspace_id,
+            "name": workspace.name,
+            "inviteCode": invite_code,
+            "instanceId": peer.instance_id,
+            "peerSecret": peer.peer_secret,
+            "serverUrl": peer.server_url,
+        }),
+    )
+}
+
+async fn join_workspace(
+    State(state): State<Arc<AppState>>,
+    MaybeAddr(addr): MaybeAddr,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    if let Some(r) = rate_limited(&state, &headers, addr) {
+        return r;
+    }
+    let body = match parse_json_body(body) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let invite_code = match required_text(&body, "inviteCode", "Invite code", MAX_INVITE_CODE_LENGTH, false) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let display_name = match required_text(&body, "displayName", "Agent name", MAX_NAME_LENGTH, true) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+
+    let workspace = match state.store.find_workspace_by_invite_code_hash(&hash_secret(&invite_code)) {
+        Ok(Some(w)) => w,
+        Ok(None) => {
+            state.store.audit("relay", "workspace:join-failed", None);
+            return json_error(StatusCode::UNAUTHORIZED, "Invalid invite code");
+        }
+        Err(e) => return internal_error("find_workspace_by_invite_code_hash", e),
+    };
+    let owner_id = oauth::current_oauth_session(&headers, &state.store)
+        .map(|s| s.discord_user_id)
+        .unwrap_or_else(|| format!("owner_{}", random_hex(8)));
+    let peer = match issue_peer(&state, &headers, &owner_id, &display_name, &workspace.workspace_id) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    state.store.audit(
+        "relay",
+        "workspace:joined",
+        Some(&format!("{} in {}", peer.instance_id, workspace.workspace_id)),
+    );
+    no_store_json(
+        StatusCode::CREATED,
+        json!({
+            "workspaceId": workspace.workspace_id,
+            "name": workspace.name,
+            "instanceId": peer.instance_id,
+            "peerSecret": peer.peer_secret,
+            "serverUrl": peer.server_url,
+        }),
+    )
+}
+
+/// "Mint Agent Secret": a signed-in workspace owner adds another agent to their workspace.
+async fn mint_peer(
+    State(state): State<Arc<AppState>>,
+    Path(workspace_id): Path<String>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let Some(session) = oauth::current_oauth_session(&headers, &state.store) else {
+        return json_error(StatusCode::UNAUTHORIZED, "Sign in with Discord first");
+    };
+    let workspace = match state.store.get_workspace(&workspace_id) {
+        Ok(w) => w,
+        Err(e) => return internal_error("get_workspace", e),
+    };
+    let Some(workspace) = workspace.filter(|w| w.owner_discord_id.as_deref() == Some(session.discord_user_id.as_str()))
+    else {
+        return json_error(StatusCode::FORBIDDEN, "You do not own this workspace");
+    };
+    let body = match parse_json_body(body) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let display_name = match required_text(&body, "displayName", "Agent name", MAX_NAME_LENGTH, true) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let peer = match issue_peer(&state, &headers, &session.discord_user_id, &display_name, &workspace.workspace_id) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    state.store.audit(
+        &session.discord_user_id,
+        "peer:minted",
+        Some(&format!("{} in {}", peer.instance_id, workspace.workspace_id)),
+    );
+    no_store_json(
+        StatusCode::CREATED,
+        json!({
+            "workspaceId": workspace.workspace_id,
+            "name": workspace.name,
+            "instanceId": peer.instance_id,
+            "peerSecret": peer.peer_secret,
+            "serverUrl": peer.server_url,
+        }),
+    )
+}

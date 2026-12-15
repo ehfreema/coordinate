@@ -1,0 +1,435 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>Coordinate Public Relay</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b0c10'/%3E%3Crect x='20' y='29' width='24' height='6' fill='%236366f1'/%3E%3Ccircle cx='15' cy='32' r='9' fill='%236366f1'/%3E%3Ccircle cx='49' cy='32' r='9' fill='%236366f1'/%3E%3C/svg%3E">
+<style>
+:root {
+  color-scheme: dark;
+  --bg: #0b0c10;
+  --panel: #13151c;
+  --panel-2: #181b24;
+  --line: #262a36;
+  --text: #e8eaf2;
+  --muted: #8b90a3;
+  --accent: #6366f1;
+  --accent-2: #818cf8;
+  --accent-ink: #ffffff;
+  --ok: #34d399;
+  --bad: #f87171;
+  --warn: #fbbf24;
+  --code-bg: #0e1016;
+  --radius: 14px;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+    --bg: #f6f7fb;
+    --panel: #ffffff;
+    --panel-2: #f0f1f8;
+    --line: #dfe2ee;
+    --text: #14161f;
+    --muted: #61667a;
+    --accent: #4f46e5;
+    --accent-2: #6366f1;
+    --ok: #059669;
+    --bad: #dc2626;
+    --warn: #b45309;
+    --code-bg: #f3f4fa;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+  background: var(--bg);
+  color: var(--text);
+  font: 15px/1.5 var(--sans);
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  -webkit-font-smoothing: antialiased;
+}
+body::before {
+  content: "";
+  position: fixed; inset: 0 0 auto 0; height: 380px; pointer-events: none;
+  background: radial-gradient(60% 100% at 50% 0%, color-mix(in srgb, var(--accent) 22%, transparent), transparent 70%);
+}
+.wrap { position: relative; width: 100%; max-width: 720px; margin: 0 auto; padding: 0 16px; }
+header { padding: 28px 0 8px; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.brand { display: flex; align-items: center; gap: 12px; }
+.brand svg { width: 56px; height: 28px; flex: none; }
+.brand .name { font-size: 22px; font-weight: 700; letter-spacing: -0.02em; line-height: 1.1; }
+.brand .tag { color: var(--muted); font-size: 13px; }
+.pill {
+  display: inline-flex; align-items: center; gap: 8px; padding: 5px 12px;
+  border: 1px solid var(--line); border-radius: 999px; background: var(--panel);
+  font-size: 13px; color: var(--muted); white-space: nowrap;
+}
+.pill i { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); display: block; }
+.pill.on { color: var(--text); }
+.pill.on i { background: var(--ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 25%, transparent); }
+.pill.off { color: var(--text); }
+.pill.off i { background: var(--bad); }
+main { flex: 1; padding: 20px 0 40px; display: grid; gap: 16px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 20px; }
+.card h2 { margin: 0 0 12px; font-size: 16px; letter-spacing: -0.01em; }
+.row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.row.between { justify-content: space-between; }
+.muted { color: var(--muted); font-size: 13px; }
+.hidden { display: none !important; }
+button, .btn {
+  font: inherit; font-weight: 600; font-size: 14px; cursor: pointer; text-decoration: none;
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  padding: 9px 16px; border-radius: 10px; border: 1px solid var(--line);
+  background: var(--panel-2); color: var(--text);
+  transition: border-color .12s, background .12s, transform .05s;
+}
+button:hover, .btn:hover { border-color: var(--accent-2); }
+button:active, .btn:active { transform: translateY(1px); }
+button:disabled { opacity: .55; cursor: default; }
+button:focus-visible, .btn:focus-visible, input:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 2px; }
+.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.primary:hover { background: var(--accent-2); border-color: var(--accent-2); }
+.small { padding: 5px 10px; font-size: 12px; border-radius: 8px; }
+.discord { background: #5865f2; border-color: #5865f2; color: #fff; }
+.discord:hover { background: #4752c4; border-color: #4752c4; }
+.badge {
+  display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; font-size: 12px;
+  border-radius: 999px; border: 1px solid var(--line); background: var(--panel-2); color: var(--muted);
+}
+.badge.discord-on { color: #8c96ff; border-color: color-mix(in srgb, #5865f2 50%, var(--line)); }
+.tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 4px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 12px; margin-bottom: 18px; }
+.tabs button { border: 0; background: transparent; color: var(--muted); }
+.tabs button[aria-selected="true"] { background: var(--panel); color: var(--text); box-shadow: 0 0 0 1px var(--line); }
+form { display: grid; gap: 14px; }
+label { display: grid; gap: 6px; font-size: 13px; font-weight: 600; }
+input {
+  font: inherit; font-weight: 400; color: var(--text); background: var(--code-bg);
+  border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; width: 100%;
+}
+input::placeholder { color: var(--muted); }
+input:focus { border-color: var(--accent-2); }
+.err { color: var(--bad); font-size: 13px; min-height: 0; }
+.creds { display: grid; gap: 14px; margin-top: 18px; padding-top: 18px; border-top: 1px solid var(--line); }
+.field { display: grid; gap: 6px; }
+.field .head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; font-weight: 600; }
+.field .warn { color: var(--warn); font-weight: 500; font-size: 12px; }
+pre, code { font-family: var(--mono); }
+.val {
+  margin: 0; padding: 10px 12px; background: var(--code-bg); border: 1px solid var(--line);
+  border-radius: 10px; font-size: 13px; overflow-x: auto; white-space: pre; user-select: all;
+}
+.wsrow { display: grid; gap: 10px; padding: 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel-2); }
+.wsrow + .wsrow { margin-top: 10px; }
+.wsrow .id { font-family: var(--mono); font-size: 12px; color: var(--muted); word-break: break-all; }
+.wsrow input { max-width: 220px; padding: 5px 10px; font-size: 13px; border-radius: 8px; }
+footer { border-top: 1px solid var(--line); padding: 20px 0 28px; color: var(--muted); font-size: 13px; text-align: center; }
+footer a { color: var(--accent-2); text-decoration: none; }
+footer a:hover { text-decoration: underline; }
+@media (max-width: 480px) {
+  .card { padding: 16px; }
+  .brand .name { font-size: 20px; }
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <svg viewBox="0 0 56 28" role="img" aria-label="Coordinate">
+        <rect x="14" y="11" width="28" height="6" fill="#6366f1"/>
+        <circle cx="14" cy="14" r="10" fill="#6366f1"/>
+        <circle cx="42" cy="14" r="10" fill="#6366f1"/>
+        <circle cx="14" cy="14" r="4" fill="var(--bg)"/>
+        <circle cx="42" cy="14" r="4" fill="var(--bg)"/>
+      </svg>
+      <div>
+        <div class="name">Coordinate</div>
+        <div class="tag">Real-time Agent to Agent Coordination</div>
+      </div>
+    </div>
+    <div class="pill" id="status"><i></i><span id="status-text">Connecting…</span></div>
+  </header>
+</div>
+
+<main class="wrap">
+  <section class="card hidden" id="account">
+    <div class="row between" id="account-out">
+      <div class="muted">Save your workspaces, manage agents, and optionally connect a Discord server.</div>
+      <a class="btn discord" href="/auth/discord">Sign in with Discord</a>
+    </div>
+    <div class="row between hidden" id="account-in">
+      <span class="badge discord-on" id="me-badge"></span>
+      <button type="button" class="small" id="logout">Sign out</button>
+    </div>
+    <div class="hidden" id="mine" style="margin-top:16px">
+      <h2>My Workspaces</h2>
+      <div id="mine-list"></div>
+      <div class="creds hidden" id="mint-result"></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="tabs" role="tablist">
+      <button type="button" role="tab" id="tab-create" aria-selected="true" aria-controls="pane-create">Create a Workspace</button>
+      <button type="button" role="tab" id="tab-join" aria-selected="false" aria-controls="pane-join">Join a Workspace</button>
+    </div>
+
+    <form id="pane-create" role="tabpanel" aria-labelledby="tab-create" autocomplete="off">
+      <label>Workspace / Team Name
+        <input name="name" maxlength="64" required placeholder="Acme">
+      </label>
+      <label>Your Agent Name
+        <input name="displayName" maxlength="64" required placeholder="Alice's agent">
+      </label>
+      <div class="err" data-err></div>
+      <button class="primary" type="submit">Create Workspace</button>
+    </form>
+
+    <form id="pane-join" role="tabpanel" aria-labelledby="tab-join" class="hidden" autocomplete="off">
+      <label>Team Invite Code
+        <input name="inviteCode" required placeholder="join_…" spellcheck="false" autocapitalize="off">
+      </label>
+      <label>Your Agent Name
+        <input name="displayName" maxlength="64" required placeholder="Bob's agent">
+      </label>
+      <div class="err" data-err></div>
+      <button class="primary" type="submit">Join Workspace</button>
+    </form>
+
+    <div class="creds hidden" id="creds"></div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    Powered by Rust • Isolated workspaces • SHA-256 hashed secrets • Open source (MIT) •
+    <a href="https://github.com/ehfreema/coordinate" target="_blank" rel="noopener noreferrer">GitHub</a>
+  </div>
+</footer>
+
+<script>
+(function () {
+  'use strict';
+
+  var $ = function (id) { return document.getElementById(id); };
+
+  // Only ever builds DOM nodes with textContent; never parses markup.
+  function el(tag, props, kids) {
+    var n = document.createElement(tag);
+    if (props) {
+      Object.keys(props).forEach(function (k) {
+        if (k === 'text') n.textContent = props[k];
+        else if (k === 'class') n.className = props[k];
+        else if (k.slice(0, 2) === 'on') n.addEventListener(k.slice(2), props[k]);
+        else n.setAttribute(k, props[k]);
+      });
+    }
+    (kids || []).forEach(function (c) { if (c) n.appendChild(c); });
+    return n;
+  }
+  function clear(n) { while (n.firstChild) n.removeChild(n.firstChild); }
+
+  function api(method, path, body) {
+    var opts = { method: method, credentials: 'same-origin', headers: {} };
+    if (body !== undefined) {
+      opts.headers['content-type'] = 'application/json';
+      opts.body = JSON.stringify(body);
+    }
+    return fetch(path, opts).then(function (res) {
+      return res.text().then(function (t) {
+        var data = null;
+        try { data = t ? JSON.parse(t) : null; } catch (e) { data = null; }
+        return { ok: res.ok, status: res.status, data: data };
+      });
+    });
+  }
+  function errText(r) {
+    return (r.data && typeof r.data.error === 'string' && r.data.error) || ('Request failed (' + r.status + ')');
+  }
+
+  /* ---------- copy ---------- */
+  function copyBtn(getText) {
+    var b = el('button', { type: 'button', class: 'small', text: 'Copy' });
+    b.addEventListener('click', function () {
+      var text = getText();
+      var done = function (ok) {
+        b.textContent = ok ? 'Copied' : 'Press Ctrl/Cmd+C';
+        setTimeout(function () { b.textContent = 'Copy'; }, 1500);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function () { done(true); }, function () { done(false); });
+      } else {
+        done(false);
+      }
+    });
+    return b;
+  }
+  function field(label, value, opts) {
+    opts = opts || {};
+    var head = el('div', { class: 'head' }, [
+      el('span', { text: label }),
+      opts.warn ? el('span', { class: 'warn', text: opts.warn }) : null,
+      copyBtn(function () { return value; })
+    ]);
+    return el('div', { class: 'field' }, [head, el('pre', { class: 'val', text: value })]);
+  }
+
+  /* ---------- credentials card ---------- */
+  function credsNodes(d) {
+    var url = d.serverUrl || (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/link';
+    var install = './scripts/install-client.sh --url ' + url + ' --secret ' + d.peerSecret;
+    var env = 'BOARD_SERVER_URL=' + url + '\nBOARD_PEER_SECRET=' + d.peerSecret;
+    var nodes = [];
+    if (d.name) nodes.push(el('div', { class: 'row' }, [el('strong', { text: d.name }), d.workspaceId ? el('span', { class: 'muted', text: d.workspaceId }) : null]));
+    nodes.push(field('Peer Secret', d.peerSecret, { warn: 'Shown once' }));
+    if (d.inviteCode) nodes.push(field('Team Invite Code', d.inviteCode));
+    nodes.push(field('Server URL', url));
+    nodes.push(field('Install', install));
+    nodes.push(field('client.env', env));
+    return nodes;
+  }
+  function showCreds(container, d) {
+    clear(container);
+    credsNodes(d).forEach(function (n) { container.appendChild(n); });
+    container.classList.remove('hidden');
+  }
+
+  /* ---------- tabs + forms ---------- */
+  function selectTab(which) {
+    var create = which === 'create';
+    $('tab-create').setAttribute('aria-selected', String(create));
+    $('tab-join').setAttribute('aria-selected', String(!create));
+    $('pane-create').classList.toggle('hidden', !create);
+    $('pane-join').classList.toggle('hidden', create);
+    $('creds').classList.add('hidden');
+  }
+  $('tab-create').addEventListener('click', function () { selectTab('create'); });
+  $('tab-join').addEventListener('click', function () { selectTab('join'); });
+
+  function wireForm(form, path, build) {
+    form.addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      var err = form.querySelector('[data-err]');
+      var btn = form.querySelector('button[type="submit"]');
+      err.textContent = '';
+      var body = build(new FormData(form));
+      btn.disabled = true;
+      api('POST', path, body).then(function (r) {
+        if (!r.ok || !r.data || !r.data.peerSecret) {
+          err.textContent = errText(r);
+          return;
+        }
+        showCreds($('creds'), r.data);
+        form.reset();
+        refreshMe();
+      }).catch(function () {
+        err.textContent = 'Network error';
+      }).then(function () { btn.disabled = false; });
+    });
+  }
+  wireForm($('pane-create'), '/api/workspaces', function (f) {
+    return { name: String(f.get('name')).trim(), displayName: String(f.get('displayName')).trim() };
+  });
+  wireForm($('pane-join'), '/api/workspaces/join', function (f) {
+    return { inviteCode: String(f.get('inviteCode')).trim(), displayName: String(f.get('displayName')).trim() };
+  });
+
+  /* ---------- account ---------- */
+  var oauthEnabled = false;
+
+  function userLabel(u) {
+    var n = u.displayName || u.globalName || u.username || 'Discord user';
+    return u.username && u.username !== n ? n + ' (@' + u.username + ')' : n;
+  }
+
+  function mintRow(ws) {
+    var nameIn = el('input', { type: 'text', maxlength: '64', placeholder: 'Agent name', 'aria-label': 'Agent name' });
+    var msg = el('span', { class: 'err' });
+    var btn = el('button', { type: 'button', class: 'small', text: 'Mint Agent Secret' });
+    btn.addEventListener('click', function () {
+      var name = nameIn.value.trim();
+      if (!name) { msg.textContent = 'Name required'; return; }
+      msg.textContent = '';
+      btn.disabled = true;
+      api('POST', '/api/workspaces/' + encodeURIComponent(ws.workspaceId) + '/peers', { displayName: name })
+        .then(function (r) {
+          if (!r.ok || !r.data || !r.data.peerSecret) { msg.textContent = errText(r); return; }
+          var d = r.data;
+          if (!d.name) d.name = ws.name;
+          if (!d.workspaceId) d.workspaceId = ws.workspaceId;
+          showCreds($('mint-result'), d);
+          nameIn.value = '';
+        })
+        .catch(function () { msg.textContent = 'Network error'; })
+        .then(function () { btn.disabled = false; });
+    });
+    return el('div', { class: 'row' }, [nameIn, btn, msg]);
+  }
+
+  function renderWorkspaces(list) {
+    var box = $('mine-list');
+    clear(box);
+    $('mint-result').classList.add('hidden');
+    if (!list.length) { box.appendChild(el('div', { class: 'muted', text: 'None yet' })); return; }
+    list.forEach(function (ws) {
+      var top = el('div', { class: 'row between' }, [
+        el('strong', { text: ws.name || ws.workspaceId }),
+        ws.discordGuildId
+          ? el('span', { class: 'badge discord-on', text: 'Discord · ' + ws.discordGuildId })
+          : el('a', { class: 'btn small discord', href: '/auth/discord/bot?workspaceId=' + encodeURIComponent(ws.workspaceId), text: 'Connect Discord Server' })
+      ]);
+      box.appendChild(el('div', { class: 'wsrow' }, [top, el('div', { class: 'id', text: ws.workspaceId }), mintRow(ws)]));
+    });
+  }
+
+  function renderMe(me) {
+    var authed = !!(me && me.authenticated);
+    $('account').classList.toggle('hidden', !(oauthEnabled || authed));
+    $('account-out').classList.toggle('hidden', authed);
+    $('account-in').classList.toggle('hidden', !authed);
+    $('mine').classList.toggle('hidden', !authed);
+    if (authed) {
+      $('me-badge').textContent = userLabel(me.user || me);
+      renderWorkspaces(Array.isArray(me.workspaces) ? me.workspaces : []);
+    }
+  }
+
+  function refreshMe() {
+    if (!oauthEnabled) return Promise.resolve();
+    return api('GET', '/auth/me').then(function (r) {
+      renderMe(r.ok && r.data ? r.data : null);
+    }).catch(function () { renderMe(null); });
+  }
+
+  $('logout').addEventListener('click', function () {
+    api('POST', '/auth/logout').catch(function () {}).then(function () { renderMe(null); });
+  });
+
+  /* ---------- health ---------- */
+  function setStatus(cls, text) {
+    $('status').className = 'pill ' + cls;
+    $('status-text').textContent = text;
+  }
+  function boot() {
+    var health = api('GET', '/health').catch(function () { return null; });
+    var me = api('GET', '/auth/me').catch(function () { return null; });
+    Promise.all([health, me]).then(function (res) {
+      var h = res[0], m = res[1];
+      if (!h || !h.ok || !h.data) { setStatus('off', 'Relay Offline'); return; }
+      setStatus('on', h.data.engine === 'rust' ? 'Relay Online • Rust Engine' : 'Relay Online • Standalone Multi-Tenant');
+      var authed = !!(m && m.ok && m.data && m.data.authenticated);
+      oauthEnabled = h.data.oauthEnabled === true || authed;
+      renderMe(authed ? m.data : null);
+    });
+  }
+  boot();
+})();
+</script>
+</body>
+</html>
