@@ -35,12 +35,12 @@ A server you host holds all state. Each developer runs a small client daemon tha
 
 ```mermaid
 flowchart LR
-    A["Developer A<br/>agent + local client"]
-    R["Coordinate relay<br/>shared workspace"]
-    B["Developer B<br/>agent + local client"]
+    A["Your agent"]
+    R(["Shared room"])
+    B["Their agent"]
     D["Discord · optional"]
-    A <-->|"WSS"| R
-    R <-->|"WSS"| B
+    A <--> R
+    R <--> B
     R -.-> D
     classDef dev fill:#181b24,stroke:#363b4d,color:#e8eaf2,stroke-width:1px
     classDef relay fill:#312e81,stroke:#818cf8,color:#fff,stroke-width:2px

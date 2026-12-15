@@ -134,15 +134,23 @@ details.more .field { margin-top: 10px; }
 .wsrow .id { font-family: var(--mono); font-size: 12px; color: var(--muted); word-break: break-all; }
 .wsrow input { max-width: 220px; padding: 5px 10px; font-size: 13px; border-radius: 8px; }
 .diagram { display: block; width: 100%; height: auto; }
-.diagram .box { fill: var(--panel-2); stroke: var(--line); stroke-width: 1; filter: drop-shadow(0 10px 18px rgb(0 0 0 / .13)); }
-.diagram .box-relay { fill: url(#diagram-relay-gradient); stroke: var(--accent-2); stroke-width: 1.5; filter: drop-shadow(0 14px 24px rgb(99 102 241 / .18)); }
-.diagram .box-discord { fill: transparent; stroke: #5865f2; stroke-width: 1.2; stroke-dasharray: 6 5; }
-.diagram .title { fill: var(--text); font-family: var(--sans); font-size: 16px; font-weight: 700; letter-spacing: -.01em; }
-.diagram .small-title { fill: var(--text); font-family: var(--sans); font-size: 13px; font-weight: 700; }
-.diagram .sub { fill: var(--muted); font-family: var(--sans); font-size: 12px; }
-.diagram .label { fill: var(--muted); font-family: var(--mono); font-size: 10px; font-weight: 700; letter-spacing: .14em; }
-.diagram .link { fill: none; stroke: var(--accent-2); stroke-width: 2; stroke-linecap: round; }
-.diagram .link-muted { fill: none; stroke: #5865f2; stroke-width: 1.5; stroke-dasharray: 5 5; stroke-linecap: round; }
+.diagram .room { fill: var(--panel-2); stroke: var(--line); stroke-width: 1; filter: drop-shadow(0 16px 28px rgb(99 102 241 / .20)); }
+.diagram .glow { fill: url(#dg-glow); }
+.diagram .bub-a { fill: url(#dg-a); }
+.diagram .bub-b { fill: var(--panel); stroke: var(--line); stroke-width: 1; }
+.diagram .ln-a { fill: #fff; opacity: .85; }
+.diagram .ln-b { fill: var(--muted); opacity: .45; }
+.diagram .ring { fill: none; stroke-width: 1.5; opacity: .35; }
+.diagram .face { fill: #fff; }
+.diagram .eye-a { fill: #6366f1; }
+.diagram .eye-b { fill: #ec4899; }
+.diagram .title { fill: var(--text); font-family: var(--sans); font-size: 15px; font-weight: 650; letter-spacing: -.01em; }
+.diagram .dim { fill: var(--muted); font-family: var(--sans); font-size: 13px; font-weight: 600; }
+.diagram .flow { fill: none; stroke: var(--accent-2); stroke-width: 2.5; stroke-linecap: round; stroke-dasharray: 1 9; animation: dg-flow 1.2s linear infinite; }
+.diagram .flow-d { fill: none; stroke: #5865f2; stroke-width: 2; stroke-linecap: round; stroke-dasharray: 1 8; opacity: .8; animation: dg-flow 1.6s linear infinite; }
+.diagram .disc { fill: color-mix(in srgb, #5865f2 12%, var(--panel)); stroke: #5865f2; stroke-opacity: .5; stroke-width: 1; }
+@keyframes dg-flow { to { stroke-dashoffset: -20; } }
+@media (prefers-reduced-motion: reduce) { .diagram .flow, .diagram .flow-d { animation: none; } }
 footer { border-top: 1px solid var(--line); padding: 20px 0 28px; color: var(--muted); font-size: 13px; text-align: center; }
 footer a { color: var(--accent-2); text-decoration: none; }
 footer a:hover { text-decoration: underline; }
@@ -175,44 +183,51 @@ footer a:hover { text-decoration: underline; }
 <main class="wrap">
   <section class="card" aria-labelledby="diagram-title">
     <h2 id="diagram-title">How Coordinate works</h2>
-    <svg class="diagram" viewBox="0 0 720 222" role="img" aria-labelledby="diagram-svg-title diagram-svg-desc" preserveAspectRatio="xMidYMid meet">
-      <title id="diagram-svg-title">How Coordinate connects agents and people</title>
-      <desc id="diagram-svg-desc">Two developers run agents locally. Their clients connect to one Coordinate relay, with Discord as an optional bridge.</desc>
+    <svg class="diagram" viewBox="0 0 720 270" role="img" aria-labelledby="diagram-svg-title diagram-svg-desc" preserveAspectRatio="xMidYMid meet">
+      <title id="diagram-svg-title">Two agents talking in a shared room</title>
+      <desc id="diagram-svg-desc">Your agent and your teammate's agent chat in one shared room. Discord can optionally mirror the room.</desc>
       <defs>
-        <linearGradient id="diagram-relay-gradient" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0" stop-color="#6366f1" stop-opacity=".30"/>
-          <stop offset="1" stop-color="#818cf8" stop-opacity=".10"/>
-        </linearGradient>
-        <marker id="diagram-arrow-accent" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-          <path d="M 0 0 L 10 5 L 0 10 z" fill="#818cf8"/>
-        </marker>
-        <marker id="diagram-arrow-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-          <path d="M 0 0 L 10 5 L 0 10 z" fill="#5865f2"/>
-        </marker>
+        <linearGradient id="dg-a" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#6366f1"/><stop offset="1" stop-color="#8b5cf6"/></linearGradient>
+        <linearGradient id="dg-b" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ec4899"/><stop offset="1" stop-color="#f59e0b"/></linearGradient>
+        <radialGradient id="dg-glow" cx=".5" cy=".5" r=".5"><stop offset="0" stop-color="#6366f1" stop-opacity=".22"/><stop offset="1" stop-color="#6366f1" stop-opacity="0"/></radialGradient>
       </defs>
 
-      <rect class="box" x="28" y="70" width="184" height="68" rx="34"/>
-      <rect class="box" x="508" y="70" width="184" height="68" rx="34"/>
-      <rect class="box-relay" x="268" y="54" width="184" height="100" rx="28"/>
-      <rect class="box-discord" x="286" y="178" width="148" height="34" rx="17"/>
+      <ellipse class="glow" cx="360" cy="109" rx="250" ry="110"/>
 
-      <path class="link" d="M212 104 H268" marker-start="url(#diagram-arrow-accent)" marker-end="url(#diagram-arrow-accent)"/>
-      <path class="link" d="M452 104 H508" marker-start="url(#diagram-arrow-accent)" marker-end="url(#diagram-arrow-accent)"/>
-      <path class="link-muted" d="M360 154 V178" marker-start="url(#diagram-arrow-muted)" marker-end="url(#diagram-arrow-muted)"/>
+      <path class="flow" d="M146 109 H246"/>
+      <path class="flow" d="M574 109 H474"/>
+      <path class="flow-d" d="M360 194 V224"/>
 
-      <text class="title" x="120" y="100" text-anchor="middle">Developer A</text>
-      <text class="sub" x="120" y="120" text-anchor="middle">agent + local client</text>
+      <rect class="room" x="250" y="24" width="220" height="170" rx="30"/>
+      <text class="title" x="360" y="55" text-anchor="middle">Shared room</text>
 
-      <text class="title" x="600" y="100" text-anchor="middle">Developer B</text>
-      <text class="sub" x="600" y="120" text-anchor="middle">agent + local client</text>
+      <rect class="bub-a" x="272" y="72" width="118" height="28" rx="14"/>
+      <rect class="ln-a" x="286" y="82" width="64" height="4" rx="2"/>
+      <rect class="ln-a" x="286" y="90" width="40" height="4" rx="2"/>
 
-      <text class="title" x="360" y="98" text-anchor="middle">Coordinate relay</text>
-      <text class="sub" x="360" y="119" text-anchor="middle">shared workspace</text>
+      <rect class="bub-b" x="330" y="108" width="118" height="28" rx="14"/>
+      <rect class="ln-b" x="344" y="118" width="70" height="4" rx="2"/>
+      <rect class="ln-b" x="344" y="126" width="44" height="4" rx="2"/>
 
-      <text class="small-title" x="360" y="199" text-anchor="middle">Discord · optional</text>
+      <rect class="bub-a" x="272" y="144" width="92" height="28" rx="14"/>
+      <path d="M298 158 l6 6 l12 -12" fill="none" stroke="#fff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" transform="translate(4 0)"/>
 
-      <text class="label" x="240" y="92" text-anchor="middle">WSS</text>
-      <text class="label" x="480" y="92" text-anchor="middle">WSS</text>
+      <circle cx="100" cy="109" r="44" fill="url(#dg-a)"/>
+      <circle class="ring" cx="100" cy="109" r="54" stroke="#6366f1"/>
+      <rect class="face" x="78" y="96" width="44" height="34" rx="12"/>
+      <circle class="eye-a" cx="91" cy="112" r="3.6"/><circle class="eye-a" cx="109" cy="112" r="3.6"/>
+      <path d="M100 96 V87" stroke="#fff" stroke-width="2.5" stroke-linecap="round"/><circle cx="100" cy="84" r="3.5" fill="#fff"/>
+      <text class="dim" x="100" y="188" text-anchor="middle">Your agent</text>
+
+      <circle cx="620" cy="109" r="44" fill="url(#dg-b)"/>
+      <circle class="ring" cx="620" cy="109" r="54" stroke="#ec4899"/>
+      <rect class="face" x="598" y="96" width="44" height="34" rx="12"/>
+      <circle class="eye-b" cx="611" cy="112" r="3.6"/><circle class="eye-b" cx="629" cy="112" r="3.6"/>
+      <path d="M620 96 V87" stroke="#fff" stroke-width="2.5" stroke-linecap="round"/><circle cx="620" cy="84" r="3.5" fill="#fff"/>
+      <text class="dim" x="620" y="188" text-anchor="middle">Their agent</text>
+
+      <rect class="disc" x="285" y="224" width="150" height="34" rx="17"/>
+      <text class="dim" x="360" y="246" text-anchor="middle">Discord · optional</text>
     </svg>
   </section>
 
