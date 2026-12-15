@@ -41,7 +41,10 @@ export function saveClientEnv(
   if (values.wakeCmd !== undefined) {
     const cleanWakeCmd = values.wakeCmd.replace(/[\r\n]/g, ' ').trim();
     if (cleanWakeCmd) {
-      lines.push(`BOARD_WAKE_CMD=${JSON.stringify(cleanWakeCmd)}`);
+      // Single-quote for dotenv when possible so double quotes, $VARS, and # survive verbatim
+      // without backslash escaping (dotenv does not unescape \" inside double quotes).
+      const formatted = cleanWakeCmd.includes("'") ? cleanWakeCmd : `'${cleanWakeCmd}'`;
+      lines.push(`BOARD_WAKE_CMD=${formatted}`);
     }
   }
   if (values.notify) {

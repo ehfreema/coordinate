@@ -1276,9 +1276,11 @@ describe('e2e: real-time push hub (SSE, messages, hook drain)', () => {
       assert.equal(configured.notify, true);
 
       const envText = readFileSync(envFile, 'utf8');
-      assert.ok(
-        envText.includes(`BOARD_WAKE_CMD=${JSON.stringify(wakeCmd)}`),
-        `env file must persist the wake command JSON-quoted:\n${envText}`,
+      const { parse: parseDotenv } = await import('dotenv');
+      assert.equal(
+        parseDotenv(envText).BOARD_WAKE_CMD,
+        wakeCmd,
+        `env file must round-trip wakeCmd cleanly through dotenv:\n${envText}`,
       );
       assert.ok(envText.includes('BOARD_NOTIFY=1'));
 
