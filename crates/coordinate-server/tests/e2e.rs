@@ -242,6 +242,37 @@ async fn relay_is_disabled_without_public_relay() {
 }
 
 #[tokio::test]
+async fn install_script_is_served_by_public_relay() {
+    let srv = start().await;
+    let res = http().get(srv.url("/install.sh")).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let h = res.headers().clone();
+    assert_eq!(h["content-type"], "text/x-shellscript; charset=utf-8");
+    assert_eq!(h["x-content-type-options"], "nosniff");
+    assert_eq!(h["cache-control"], "public, max-age=300");
+    let body = res.text().await.unwrap();
+    assert!(body.starts_with("#!/usr/bin/env sh"), "{body}");
+    assert!(body.contains("install-client.sh"));
+    let head = http().head(srv.url("/install.sh")).send().await.unwrap();
+    assert_eq!(head.status(), 200);
+    assert_eq!(head.headers()["content-type"], "text/x-shellscript; charset=utf-8");
+
+    let off = start_with(|c| c.public_relay = false, None).await;
+    assert_eq!(http().get(off.url("/install.sh")).send().await.unwrap().status(), 404);
+}
+
+#[tokio::test]
+async fn relay_page_has_install_command_and_invite_links_without_html_sinks() {
+    let srv = start().await;
+    let html = http().get(srv.url("/")).send().await.unwrap().text().await.unwrap();
+    assert!(html.contains("#join="), "invite hash handling missing");
+    assert!(html.contains("install.sh"), "install command missing");
+    for sink in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"] {
+        assert!(!html.contains(sink), "relay.html must not use {sink}");
+    }
+}
+
+#[tokio::test]
 async fn relay_api_validation() {
     let srv = start().await;
     let post = |path: &'static str, body: Value| {

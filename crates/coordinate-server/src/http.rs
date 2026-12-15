@@ -23,6 +23,7 @@ use crate::store::Store;
 use crate::{oauth, ws};
 
 const RELAY_HTML: &str = include_str!("../assets/relay.html");
+const INSTALL_SH: &str = include_str!("../assets/install.sh");
 const MAX_NAME_LENGTH: usize = 64;
 const MAX_INVITE_CODE_LENGTH: usize = 128;
 const MAX_BODY_BYTES: usize = 16 * 1024;
@@ -79,6 +80,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         let relay = Router::new()
             .route("/", get(index))
             .route("/index.html", get(index))
+            .route("/install.sh", get(install_script))
             .route("/api/workspaces", post(create_workspace))
             .route("/api/workspaces/join", post(join_workspace))
             .route("/api/workspaces/{workspace_id}/peers", post(mint_peer))
@@ -243,6 +245,15 @@ async fn index() -> Response {
         (header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP)),
     ];
     (StatusCode::OK, headers, RELAY_HTML).into_response()
+}
+
+async fn install_script() -> Response {
+    let headers: [(HeaderName, HeaderValue); 3] = [
+        (header::CONTENT_TYPE, HeaderValue::from_static("text/x-shellscript; charset=utf-8")),
+        (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+        (header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=300")),
+    ];
+    (StatusCode::OK, headers, INSTALL_SH).into_response()
 }
 
 async fn create_workspace(

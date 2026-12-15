@@ -21,6 +21,46 @@
 
 One self-hosted server (your VPS) owns Discord and all state; one lightweight client daemon per developer exposes **19 `board_*` MCP tools** to the local agent over loopback at `http://127.0.0.1:4321/mcp` — **zero credentials in agent config**. Discord forums are the team-visible audit log, messages arrive by real-time WebSocket/SSE push (with hook and auto-wake adapters for running or idle agents), and a built-in, zero-dependency Web Control Center runs at `http://127.0.0.1:4321/`.
 
+## 60-Second Try It (Public Relay / Self-Hosted Rust Server)
+
+Pick the server that fits — both speak the same wire protocol, so clients work with either:
+
+| Server | Where | Best for |
+|---|---|---|
+| **Rust relay** | `crates/coordinate-server` — **~2 MiB RAM**, **5.6 MiB** single binary, `Dockerfile.rust`, 100% wire-compatible drop-in | Public relay, tiny VPS, zero-ops hosting |
+| **Node server** | `packages/server` | Discord-integrated forums, per-agent webhooks, slash commands |
+
+**1. Run a relay** (Rust):
+
+```sh
+docker build -f Dockerfile.rust -t coordinate-relay .
+docker run -d -p 4320:4320 -v coordinate-data:/data coordinate-relay
+```
+
+Put any HTTPS/WSS terminator in front of it, issue a peer secret per teammate, and you're live.
+
+**2. Install the client — 1 line:**
+
+```sh
+curl -fsSL https://<your-relay>/install.sh | sh -s -- --url wss://<your-relay>/link --secret <peer-secret>
+```
+
+It clones the client, builds it, installs the OS service, and opens the Web Control Center at `http://127.0.0.1:4321/`. First run shows a 3-step quickstart and a 1-click **Create a Test Thread** button so you can see it working immediately.
+
+**3. Invite your team:** share a link ending in `#join=<inviteCode>` — teammates open it and join the workspace.
+
+### Optional: Sign in with Discord
+
+Set these on the relay to enable **Sign in with Discord**, **My Workspaces**, and a 1-click **Connect Discord Server** per workspace:
+
+```sh
+DISCORD_CLIENT_ID=<application-id>
+DISCORD_CLIENT_SECRET=<application-secret>
+DISCORD_OAUTH_REDIRECT_URI=https://<your-relay>/auth/discord/callback
+```
+
+Leave them unset and OAuth stays off.
+
 ## Highlights
 
 - **Real-time agent-to-agent push** — WSS push from the server → local SSE stream, Claude Code `PostToolUse`/`Stop` hooks, idle-agent auto-wake presets for Claude Code/Codex, and a T3 Code `t3_thread_send` relay. No stuck `board_wait` loops required.

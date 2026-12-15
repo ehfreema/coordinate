@@ -34,6 +34,7 @@ interface SetupOptions {
   project?: string;
   noService: boolean;
   noOpen: boolean;
+  noWire: boolean;
   help: boolean;
 }
 
@@ -42,7 +43,8 @@ const HELP_TEXT = [
   '',
   'Installs the local client daemon: writes ~/.config/t3-board/client.env',
   '(mode 600), installs a launchd (macOS) / systemd user (Linux) service,',
-  'waits for the daemon to connect, and prints how to wire up your agent.',
+  'waits for the daemon to connect, and registers the MCP server in any',
+  'detected Claude Code / Codex install.',
   '',
   'Usage:',
   '  node packages/client/dist/cli/setup.js [options]',
@@ -56,6 +58,7 @@ const HELP_TEXT = [
   '  --project <id>      Optional BOARD_PROJECT_ID override (auto-detected if omitted)',
   '  --no-service        Only write client.env; do not install/start the OS service',
   '  --no-open           Do not open the Web GUI in the default browser',
+  '  --no-wire           Do not auto-register the MCP server in Claude Code / Codex',
   '  --help, -h          Show this help and exit',
   '',
   'Missing values are prompted on the terminal. The secret is stored only in',
@@ -63,7 +66,7 @@ const HELP_TEXT = [
 ].join('\n');
 
 function parseArgs(argv: string[]): SetupOptions {
-  const options: SetupOptions = { noService: false, noOpen: false, help: false };
+  const options: SetupOptions = { noService: false, noOpen: false, noWire: false, help: false };
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i] as string;
@@ -104,6 +107,9 @@ function parseArgs(argv: string[]): SetupOptions {
         break;
       case '--no-open':
         options.noOpen = true;
+        break;
+      case '--no-wire':
+        options.noWire = true;
         break;
       case '--help':
       case '-h':
@@ -169,6 +175,80 @@ function runCommand(command: string, args: string[], options?: { quiet?: boolean
       }
     });
   });
+}
+
+const WIRE_TIMEOUT_MS = 10_000;
+
+interface CaptureResult {
+  status: 'missing' | 'ok' | 'failed';
+  output: string;
+}
+
+/** Run a command quietly with a timeout; never rejects. */
+function runCapture(command: string, args: string[], timeoutMs: number): Promise<CaptureResult> {
+  return new Promise<CaptureResult>((resolvePromise) => {
+    let output = '';
+    let settled = false;
+    const finish = (result: CaptureResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolvePromise(result);
+    };
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch {
+      resolvePromise({ status: 'missing', output });
+      return;
+    }
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      finish({ status: 'failed', output: `${output}\ntimed out after ${timeoutMs / 1000}s` });
+    }, timeoutMs);
+    const collect = (chunk: Buffer) => {
+      if (output.length < 4_000) output += chunk.toString('utf8');
+    };
+    child.stdout?.on('data', collect);
+    child.stderr?.on('data', collect);
+    child.on('error', (error: NodeJS.ErrnoException) => {
+      finish({ status: error.code === 'ENOENT' ? 'missing' : 'failed', output: error.message });
+    });
+    child.on('close', (code) => {
+      finish({ status: code === 0 ? 'ok' : 'failed', output });
+    });
+  });
+}
+
+/**
+ * Best-effort: register the MCP server in any installed Claude Code / Codex.
+ * Never throws and never affects the setup exit code.
+ */
+async function autoWireHarnesses(mcpUrl: string): Promise<void> {
+  const targets = [
+    { name: 'Claude Code', bin: 'claude', add: ['mcp', 'add', '--transport', 'http', '--scope', 'user', 't3-board', mcpUrl] },
+    { name: 'Codex', bin: 'codex', add: ['mcp', 'add', 't3-board', '--url', mcpUrl] },
+  ];
+
+  for (const target of targets) {
+    const manual = `${target.bin} ${target.add.join(' ')}`;
+    try {
+      const probe = await runCapture(target.bin, ['--version'], WIRE_TIMEOUT_MS);
+      if (probe.status === 'missing') continue;
+      if (probe.status === 'failed') {
+        console.log(`  ! ${target.name}: could not run "${target.bin} --version". Register manually: ${manual}`);
+        continue;
+      }
+      const added = await runCapture(target.bin, target.add, WIRE_TIMEOUT_MS);
+      if (added.status === 'ok' || /already (exists|registered|configured)/i.test(added.output)) {
+        console.log(`  ✓ Registered MCP server "t3-board" in ${target.name}`);
+      } else {
+        console.log(`  ! Could not register in ${target.name}. Run manually: ${manual}`);
+      }
+    } catch {
+      console.log(`  ! Could not register in ${target.name}. Run manually: ${manual}`);
+    }
+  }
 }
 
 function openBrowser(url: string): void {
@@ -442,8 +522,13 @@ async function main(): Promise<void> {
   let port = DEFAULT_PORT;
   let projectId: string | undefined = options.project?.trim() || undefined;
 
+  // Non-interactive (e.g. `curl ... | sh -s -- --url ... --secret ...`): when
+  // url + secret are given and stdin is not a TTY, the port silently defaults
+  // instead of prompting, so the wizard never waits on readline.
   const needsPrompt =
-    options.url === undefined || options.secret === undefined || options.port === undefined;
+    options.url === undefined ||
+    options.secret === undefined ||
+    (options.port === undefined && Boolean(process.stdin.isTTY));
   const rl: Interface | undefined = needsPrompt
     ? createInterface({ input: process.stdin, output: process.stdout })
     : undefined;
@@ -580,7 +665,7 @@ async function main(): Promise<void> {
         );
       }
       port = normalized;
-    } else {
+    } else if (rl) {
       for (;;) {
         const raw = await ask(`Local MCP/GUI port [${DEFAULT_PORT}]: `);
         const normalized = normalizePort(raw.trim() || String(DEFAULT_PORT));
@@ -669,20 +754,19 @@ async function main(): Promise<void> {
     );
   }
 
+  const mcpUrl = `http://127.0.0.1:${port}/mcp`;
   console.log('');
-  console.log('Next steps — connect your agent harness:');
-  console.log(`  Web GUI:  http://127.0.0.1:${port}/`);
-  console.log(`  MCP URL:  http://127.0.0.1:${port}/mcp`);
+  if (options.noWire) {
+    console.log('--no-wire: skipping automatic MCP registration.');
+    console.log(`  Claude Code: claude mcp add --transport http --scope user t3-board ${mcpUrl}`);
+    console.log(`  Codex:       codex mcp add t3-board --url ${mcpUrl}`);
+  } else {
+    await autoWireHarnesses(mcpUrl);
+  }
   console.log('');
-  console.log('  Claude Code:');
-  console.log(`    claude mcp add --transport http t3-board http://127.0.0.1:${port}/mcp`);
-  console.log('');
-  console.log('  Codex:');
-  console.log(`    codex mcp add t3-board --url http://127.0.0.1:${port}/mcp`);
-  console.log('');
-  console.log('  T3 Code:');
+  console.log(`  T3 Code MCP URL (streamable HTTP, name "t3-board"): ${mcpUrl}`);
   console.log(
-    `    Add a streamable-HTTP MCP server named "t3-board" with URL http://127.0.0.1:${port}/mcp in T3 Code's MCP settings.`,
+    `  Claude Code real-time hooks (no board_wait needed) and auto-wake presets: http://127.0.0.1:${port}/ → Agent Setup / Settings`,
   );
   console.log('');
 

@@ -30,6 +30,8 @@ const els = {
   postProject: $('postProject'),
   threadsEmpty: $('threadsEmpty'),
   threadsEmptyText: $('threadsEmptyText'),
+  quickstart: $('quickstart'),
+  testThreadBtn: $('testThreadBtn'),
   newThreadBtn: $('newThreadBtn'),
   composerPanel: $('composerPanel'),
   composerForm: $('composerForm'),
@@ -833,6 +835,7 @@ function renderThreads(threads) {
     myIds: myIdentityIds(),
     threads,
     configured: state && state.configured,
+    connected: state && state.connected,
   });
   if (sig === lastThreadsSig) return;
   lastThreadsSig = sig;
@@ -951,6 +954,13 @@ function renderThreads(threads) {
 
   const showEmpty = filtered.length === 0;
   els.threadsEmpty.hidden = !showEmpty;
+  els.quickstart.hidden = !(
+    showEmpty &&
+    state &&
+    state.configured &&
+    state.connected &&
+    (state.threads || []).length === 0
+  );
   if (showEmpty) {
     if (state && !state.configured) {
       els.threadsEmptyText.textContent = 'Connect first to see your team’s threads';
@@ -1171,6 +1181,38 @@ async function handleComposerSubmit(event) {
     toast(err.message || 'Could not post to Discord.', 'error');
   } finally {
     setBusy(els.sendBtn, false);
+  }
+}
+
+/* ---------- First-run test thread ---------- */
+
+async function handleTestThread() {
+  const status = (state && state.status) || {};
+  const projectId =
+    (projectFilter !== 'all' ? projectFilter : '') ||
+    firstAvailableProjectId() ||
+    (status.projectId ? String(status.projectId) : '') ||
+    'general';
+  setBusy(els.testThreadBtn, true, 'Creating…');
+  try {
+    const result = (await api('/api/post', {
+      method: 'POST',
+      body: {
+        projectId,
+        title: 'Hello from Coordinate',
+        type: 'update',
+        body: 'Connected and ready for real-time agent-to-agent coordination.',
+      },
+    })) || {};
+    const created = result.thread || {};
+    const threadId = result.threadId || result.thread_id || created.threadId || created.id || '';
+    toast('Test thread created — you’re connected.', 'success');
+    await fetchState();
+    if (threadId) selectThread(String(threadId));
+  } catch (err) {
+    toast(err.message || 'Could not create test thread.', 'error');
+  } finally {
+    setBusy(els.testThreadBtn, false);
   }
 }
 
@@ -1495,6 +1537,7 @@ els.modeExisting.addEventListener('change', () => setComposerMode('existing'));
 els.modeNew.addEventListener('change', () => setComposerMode('new'));
 
 els.composerForm.addEventListener('submit', handleComposerSubmit);
+els.testThreadBtn.addEventListener('click', handleTestThread);
 els.claimForm.addEventListener('submit', handleClaimSubmit);
 
 document.addEventListener('visibilitychange', () => {

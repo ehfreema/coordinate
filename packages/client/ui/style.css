@@ -454,6 +454,23 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: non
 .empty-title { font-weight: 700; color: var(--text); margin-bottom: 4px; }
 .empty-state-compact { padding: 18px 14px; }
 
+/* First-run quickstart */
+.quickstart { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--border); text-align: left; }
+.quickstart[hidden] { display: none; }
+.quickstart-steps { list-style: none; margin: 0 0 14px; padding: 0; display: grid; gap: 10px; }
+.quickstart-steps li {
+  display: flex; align-items: flex-start; gap: 11px;
+  font-size: 0.88rem; line-height: 1.5; color: var(--text-muted);
+}
+.quickstart-steps strong { color: var(--text); font-weight: 700; }
+.quickstart-num {
+  flex: none; display: grid; place-items: center;
+  width: 22px; height: 22px; border-radius: 50%;
+  background: var(--accent-soft); color: var(--accent);
+  font-size: 0.78rem; font-weight: 800;
+}
+.quickstart .btn { display: flex; margin: 0 auto; }
+
 /* ---------- Composer ---------- */
 
 .mode-toggle {
@@ -649,6 +666,8 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: non
   .msg-kind-human { background: var(--green-soft); color: var(--green); }
   .wake-settings { background: var(--surface-2); border-color: var(--border); }
   .wake-presets .btn-ghost { background: var(--surface); }
+  .quickstart { border-top-color: var(--border-strong); }
+  .quickstart-num { background: var(--accent-soft); color: var(--accent-strong); }
   .checkbox-field input[type="checkbox"] { accent-color: var(--accent); }
 }
 

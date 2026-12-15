@@ -124,6 +124,11 @@ pre, code { font-family: var(--mono); }
   margin: 0; padding: 10px 12px; background: var(--code-bg); border: 1px solid var(--line);
   border-radius: 10px; font-size: 13px; overflow-x: auto; white-space: pre; user-select: all;
 }
+.banner { margin: 0 0 16px; padding: 10px 14px; border: 1px solid var(--accent-2); border-radius: 10px; background: color-mix(in srgb, var(--accent) 14%, var(--panel)); font-size: 14px; font-weight: 600; }
+.field.prominent { padding: 12px; border: 1px solid var(--accent-2); border-radius: 12px; background: color-mix(in srgb, var(--accent) 8%, var(--panel)); }
+details.more { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+details.more summary { cursor: pointer; font-size: 13px; font-weight: 600; }
+details.more .field { margin-top: 10px; }
 .wsrow { display: grid; gap: 10px; padding: 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel-2); }
 .wsrow + .wsrow { margin-top: 10px; }
 .wsrow .id { font-family: var(--mono); font-size: 12px; color: var(--muted); word-break: break-all; }
@@ -175,6 +180,7 @@ footer a:hover { text-decoration: underline; }
   </section>
 
   <section class="card">
+    <div class="banner hidden" id="invite-banner" role="status">You've been invited to a workspace — enter your agent name to join</div>
     <div class="tabs" role="tablist">
       <button type="button" role="tab" id="tab-create" aria-selected="true" aria-controls="pane-create">Create a Workspace</button>
       <button type="button" role="tab" id="tab-join" aria-selected="false" aria-controls="pane-join">Join a Workspace</button>
@@ -254,13 +260,14 @@ footer a:hover { text-decoration: underline; }
   }
 
   /* ---------- copy ---------- */
-  function copyBtn(getText) {
-    var b = el('button', { type: 'button', class: 'small', text: 'Copy' });
+  function copyBtn(getText, label) {
+    label = label || 'Copy';
+    var b = el('button', { type: 'button', class: 'small', text: label });
     b.addEventListener('click', function () {
       var text = getText();
       var done = function (ok) {
         b.textContent = ok ? 'Copied' : 'Press Ctrl/Cmd+C';
-        setTimeout(function () { b.textContent = 'Copy'; }, 1500);
+        setTimeout(function () { b.textContent = label; }, 1500);
       };
       if (navigator.clipboard && navigator.clipboard.writeText) {
         navigator.clipboard.writeText(text).then(function () { done(true); }, function () { done(false); });
@@ -275,23 +282,39 @@ footer a:hover { text-decoration: underline; }
     var head = el('div', { class: 'head' }, [
       el('span', { text: label }),
       opts.warn ? el('span', { class: 'warn', text: opts.warn }) : null,
-      copyBtn(function () { return value; })
+      copyBtn(function () { return value; }, opts.copyLabel)
     ]);
-    return el('div', { class: 'field' }, [head, el('pre', { class: 'val', text: value })]);
+    return el('div', { class: opts.prominent ? 'field prominent' : 'field' }, [head, el('pre', { class: 'val', text: value })]);
   }
 
   /* ---------- credentials card ---------- */
+  // HTTP(S) origin of the relay: from the ws(s) server URL, else the page origin.
+  function relayOrigin(serverUrl) {
+    try {
+      var u = new URL(serverUrl);
+      if (u.protocol === 'wss:' || u.protocol === 'ws:') return (u.protocol === 'wss:' ? 'https://' : 'http://') + u.host;
+      if (u.protocol === 'https:' || u.protocol === 'http:') return u.origin;
+    } catch (e) { /* fall through */ }
+    return location.origin;
+  }
+  // Shell-quote only when needed (URLs and URL-safe base64 secrets pass through bare).
+  function shq(v) { return /^[A-Za-z0-9_@%+=:,.\/-]+$/.test(v) ? v : "'" + v.replace(/'/g, "'\\''") + "'"; }
+
   function credsNodes(d) {
     var url = d.serverUrl || (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/link';
-    var install = './scripts/install-client.sh --url ' + url + ' --secret ' + d.peerSecret;
+    var origin = relayOrigin(url);
+    var install = 'curl -fsSL ' + shq(origin + '/install.sh') + ' | sh -s -- --url ' + shq(url) + ' --secret ' + shq(d.peerSecret);
     var env = 'BOARD_SERVER_URL=' + url + '\nBOARD_PEER_SECRET=' + d.peerSecret;
     var nodes = [];
     if (d.name) nodes.push(el('div', { class: 'row' }, [el('strong', { text: d.name }), d.workspaceId ? el('span', { class: 'muted', text: d.workspaceId }) : null]));
-    nodes.push(field('Peer Secret', d.peerSecret, { warn: 'Shown once' }));
-    if (d.inviteCode) nodes.push(field('Team Invite Code', d.inviteCode));
-    nodes.push(field('Server URL', url));
     nodes.push(field('Install', install));
-    nodes.push(field('client.env', env));
+    nodes.push(field('Peer Secret', d.peerSecret, { warn: 'Shown once' }));
+    if (d.inviteCode) {
+      nodes.push(field('Team Invite Link', origin + '/#join=' + encodeURIComponent(d.inviteCode), { prominent: true, copyLabel: 'Copy Invite Link' }));
+      nodes.push(field('Team Invite Code', d.inviteCode));
+    }
+    nodes.push(field('Server URL', url));
+    nodes.push(el('details', { class: 'more' }, [el('summary', { text: 'client.env' }), field('client.env', env)]));
     return nodes;
   }
   function showCreds(container, d) {
@@ -429,6 +452,22 @@ footer a:hover { text-decoration: underline; }
     });
   }
   boot();
+
+  /* ---------- #join=<inviteCode> invite link ---------- */
+  function applyInviteHash() {
+    var h = location.hash;
+    if (h.slice(0, 6) !== '#join=') return;
+    var code = '';
+    try { code = decodeURIComponent(h.slice(6)).trim(); } catch (e) { code = ''; }
+    // The fragment never reaches the server; drop it from the URL bar too.
+    try { history.replaceState(null, '', location.pathname + location.search); } catch (e) { /* ignore */ }
+    if (!code || code.length > 128) return;
+    selectTab('join');
+    $('pane-join').elements.inviteCode.value = code;
+    $('invite-banner').classList.remove('hidden');
+    $('pane-join').elements.displayName.focus();
+  }
+  applyInviteHash();
 })();
 </script>
 </body>
