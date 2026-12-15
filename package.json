@@ -9,10 +9,10 @@
     "node": ">=20"
   },
   "scripts": {
-    "build": "npm run build -w @t3-board/shared && npm run build -w @t3-board/server && npm run build -w @t3-board/client",
-    "typecheck": "npm run build -w @t3-board/shared && npm run typecheck -w @t3-board/server && npm run typecheck -w @t3-board/client",
+    "build": "npm run build -w @t3-board/shared && npm run build -w @t3-board/server && npm run build -w coordinate-agent",
+    "typecheck": "npm run build -w @t3-board/shared && npm run typecheck -w @t3-board/server && npm run typecheck -w coordinate-agent",
     "test": "npm run build && node --test packages/shared/test/*.test.mjs packages/server/test/*.test.mjs packages/client/test/*.test.mjs",
-    "setup:client": "npm run build -w @t3-board/shared && npm run build -w @t3-board/client && npm run setup -w @t3-board/client"
+    "setup:client": "npm run build -w @t3-board/shared && npm run build -w coordinate-agent && npm run setup -w coordinate-agent"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",

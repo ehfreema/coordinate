@@ -96,8 +96,10 @@ curl https://relay.example.com/health
 Then install a client against it:
 
 ```sh
-curl -fsSL https://relay.example.com/install.sh | sh -s -- --url wss://relay.example.com/link --secret <peer-secret>
+npx -y coordinate-agent@latest setup --url wss://relay.example.com/link --secret <peer-secret>
 ```
+
+The relay's `/install.sh` (clone-based) still works as a fallback.
 
 ## Enabling OAuth sign-in (Rust Relay, optional)
 

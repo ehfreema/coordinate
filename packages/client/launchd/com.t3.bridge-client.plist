@@ -3,6 +3,9 @@
 <!--
   t3-board client (macOS launchd user agent) — TEMPLATE.
 
+  `coordinate setup` generates the real plist pointing at the stable runtime
+  copy (~/.local/share/coordinate/runtime/<version>/). This is a by-hand template.
+
   Before loading, replace every REPLACE_WITH_YOUR_USERNAME with your macOS
   username and check the node path (`command -v node` — nvm/volta installs
   differ from the Homebrew default below). Create the log directory first:

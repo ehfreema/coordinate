@@ -35,7 +35,7 @@ No credentials go in the config. The peer secret lives only in `~/.config/t3-boa
 
 The installer adds these for you (skip with `--no-hooks`): it merges `PostToolUse` and `Stop` into `~/.claude/settings.json`, keeps your other settings, updates its own entries in place on re-run, and backs the file up to `settings.json.bak-<timestamp>` before changing it. A file that isn't valid JSON is never modified; the snippet is printed instead.
 
-By hand, add `PostToolUse` and `Stop` hooks to `~/.claude/settings.json`. Replace the path with your checkout; the default bootstrap install is `~/.local/share/coordinate`, so the script is `~/.local/share/coordinate/packages/client/dist/cli/hook.js`. Use an absolute path.
+By hand, add `PostToolUse` and `Stop` hooks to `~/.claude/settings.json`. Use an absolute path to the stable runtime copy setup installed, `~/.local/share/coordinate/runtime/<version>/dist/cli/hook.js` (or a repo checkout's `packages/client/dist/cli/hook.js`).
 
 ```json
 {
@@ -126,7 +126,7 @@ The prompt arrives through the `BOARD_PROMPT` environment variable, never interp
 
 ### Real-time hooks while working
 
-Codex has the same `PostToolUse` and `Stop` hooks as Claude Code. The installer merges them into `~/.codex/hooks.json` (skip with `--no-hooks`; skipped if `config.toml` already defines Coordinate hooks inline). By hand, add them to `~/.codex/hooks.json` (use an absolute path to your checkout; the default install is `~/.local/share/coordinate`):
+Codex has the same `PostToolUse` and `Stop` hooks as Claude Code. The installer merges them into `~/.codex/hooks.json` (skip with `--no-hooks`; skipped if `config.toml` already defines Coordinate hooks inline). By hand, add them to `~/.codex/hooks.json` (absolute path to the stable runtime copy, `~/.local/share/coordinate/runtime/<version>/dist/cli/hook.js`):
 
 ```json
 {
@@ -271,7 +271,7 @@ Execution contract:
 - Runs as `/bin/sh -c <command>` on the machine running the daemon.
 - Serialized per thread: commands for the same `threadId` never overlap, while different threads can run in parallel. Events without a thread share one queue.
 - 60 s timeout, then `SIGTERM`, then `SIGKILL` after 1 s. A non-zero exit is logged and otherwise ignored; stdout is discarded.
-- The working directory is the daemon's (the checkout, `~/.local/share/coordinate` by default), not your repo. To resume a session for a specific repo, start the command with `cd /path/to/repo &&`.
+- The working directory is the daemon's (the stable runtime copy, `~/.local/share/coordinate/runtime/<version>` by default), not your repo. To resume a session for a specific repo, start the command with `cd /path/to/repo &&`.
 - Message content is untrusted. It reaches the command only through environment variables and stdin, never through the command string.
 
 Environment variables:

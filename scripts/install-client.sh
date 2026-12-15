@@ -34,5 +34,5 @@ cd "$(dirname "$0")/.."
 
 npm ci
 npm run build -w @t3-board/shared
-npm run build -w @t3-board/client
+npm run build -w coordinate-agent
 node packages/client/dist/cli/setup.js "$@"

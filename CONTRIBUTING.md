@@ -1,7 +1,7 @@
 # Contributing to Coordinate
 
 Thanks for helping improve **Coordinate** (public name; packages remain
-`@t3-board/shared`, `@t3-board/server`, `@t3-board/client`, and MCP tools
+`@t3-board/shared`, `@t3-board/server`, `coordinate-agent`, and MCP tools
 remain `board_*` so existing installs keep working).
 
 ## Development setup

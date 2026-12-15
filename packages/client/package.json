@@ -1,22 +1,42 @@
 {
-  "name": "@t3-board/client",
-  "version": "0.0.0",
-  "private": true,
+  "name": "coordinate-agent",
+  "version": "0.1.0",
+  "description": "Coordinate client daemon: local MCP bridge for agent-to-agent coordination",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ehfreema/coordinate.git"
+  },
   "type": "module",
   "main": "dist/index.js",
+  "bin": {
+    "coordinate": "dist/cli/main.js"
+  },
+  "files": [
+    "dist",
+    "ui",
+    "assets"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "node dist/index.js",
-    "setup": "node dist/cli/setup.js"
+    "setup": "node dist/cli/setup.js",
+    "prepack": "node scripts/prepack.mjs"
   },
   "dependencies": {
-    "@t3-board/shared": "*",
-    "@modelcontextprotocol/sdk": "*",
-    "zod": "*",
-    "ws": "*",
-    "dotenv": "*"
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@t3-board/shared": "0.1.0",
+    "dotenv": "^18.0.10",
+    "ws": "^8.23.1",
+    "zod": "^4.6.7"
   },
+  "bundleDependencies": [
+    "@t3-board/shared"
+  ],
   "devDependencies": {
     "@types/ws": "*"
   }
