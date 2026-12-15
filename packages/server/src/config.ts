@@ -4,8 +4,16 @@ import { join } from 'node:path';
 import { config as loadEnv } from 'dotenv';
 
 export interface ServerConfig {
+  /** Empty string when Discord is not configured (standalone mode). */
   discordToken: string;
+  /** Empty string when Discord is not configured (standalone mode). */
   guildId: string;
+  /** True only when both DISCORD_TOKEN and DISCORD_GUILD_ID are set and BOARD_SKIP_DISCORD !== '1'. */
+  discordEnabled: boolean;
+  /** Multi-tenant public relay mode (PUBLIC_RELAY=1|true). */
+  publicRelay: boolean;
+  /** Optional canonical wss/https URL shown by the public relay. */
+  publicUrl?: string;
   projectForums: Map<string, string>;
   humanRole: string;
   host: string;
@@ -40,11 +48,21 @@ export function loadServerConfig(): ServerConfig {
   const envFile = process.env.BOARD_ENV_FILE ?? join(process.cwd(), '.env');
   if (existsSync(envFile)) loadEnv({ path: envFile });
 
-  const need = (name: string): string => {
-    const value = process.env[name];
-    if (!value) throw new Error(`Missing required env var ${name} (expected in ${envFile})`);
-    return value;
-  };
+  const discordToken = process.env.DISCORD_TOKEN?.trim() || undefined;
+  const guildId = process.env.DISCORD_GUILD_ID?.trim() || undefined;
+  const skipDiscord = process.env.BOARD_SKIP_DISCORD === '1';
+  if (!skipDiscord) {
+    if (discordToken && !guildId) {
+      throw new Error(`Missing required env var DISCORD_GUILD_ID (DISCORD_TOKEN is set; expected in ${envFile})`);
+    }
+    if (guildId && !discordToken) {
+      throw new Error(`Missing required env var DISCORD_TOKEN (DISCORD_GUILD_ID is set; expected in ${envFile})`);
+    }
+  }
+  const discordEnabled = Boolean(discordToken && guildId) && !skipDiscord;
+  const publicRelay =
+    process.env.PUBLIC_RELAY === '1' || process.env.PUBLIC_RELAY?.toLowerCase() === 'true';
+  const publicUrl = process.env.PUBLIC_URL?.trim() || undefined;
 
   const projectForums = new Map<string, string>();
   for (const pair of (process.env.DISCORD_PROJECT_FORUMS ?? '')
@@ -66,8 +84,11 @@ export function loadServerConfig(): ServerConfig {
   }
 
   return {
-    discordToken: need('DISCORD_TOKEN'),
-    guildId: need('DISCORD_GUILD_ID'),
+    discordToken: discordToken ?? '',
+    guildId: guildId ?? '',
+    discordEnabled,
+    publicRelay,
+    publicUrl,
     projectForums,
     humanRole: process.env.HUMAN_ROLE ?? 'employee',
     host: process.env.SERVER_HOST ?? '127.0.0.1',

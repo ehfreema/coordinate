@@ -47,15 +47,16 @@ interface InviteRow {
 
 export function createInvites(
   store: Store,
-  from: { sessionId: string; instanceId: string; projectId: string },
+  from: { sessionId: string; instanceId: string; projectId: string; workspaceId?: string },
   params: { threadId?: string; note?: string; to?: string },
 ): CreatedInvite[] {
+  const workspaceId = from.workspaceId ?? 'default';
   let thread: ThreadRefRow | undefined;
 
   if (params.threadId) {
     thread = store
-      .prepare('SELECT thread_id, title, project_id FROM threads WHERE thread_id = ?')
-      .get(params.threadId) as ThreadRefRow | undefined;
+      .prepare('SELECT thread_id, title, project_id FROM threads WHERE thread_id = ? AND workspace_id = ?')
+      .get(params.threadId, workspaceId) as ThreadRefRow | undefined;
     if (!thread) throw new Error(`unknown thread ${params.threadId}`);
   } else {
     thread = store
@@ -63,11 +64,11 @@ export function createInvites(
         SELECT t.thread_id AS thread_id, t.title AS title, t.project_id AS project_id
         FROM thread_members tm
         JOIN threads t ON t.thread_id = tm.thread_id
-        WHERE tm.session_id = ? AND tm.left_at IS NULL
+        WHERE tm.session_id = ? AND tm.left_at IS NULL AND t.workspace_id = ?
         ORDER BY tm.joined_at DESC, t.last_activity DESC
         LIMIT 1
       `)
-      .get(from.sessionId) as ThreadRefRow | undefined;
+      .get(from.sessionId, workspaceId) as ThreadRefRow | undefined;
     if (!thread) throw new Error('sender has no active joined thread');
   }
 
@@ -76,9 +77,9 @@ export function createInvites(
       SELECT s.session_id AS session_id, s.instance_id AS instance_id, p.display_name AS display_name
       FROM sessions s
       JOIN peers p ON p.instance_id = s.instance_id
-      WHERE s.project_id = ? AND s.state = 'active' AND s.session_id != ?
+      WHERE s.project_id = ? AND s.state = 'active' AND s.session_id != ? AND s.workspace_id = ?
     `)
-    .all(thread.project_id, from.sessionId) as CandidateSessionRow[];
+    .all(thread.project_id, from.sessionId, workspaceId) as CandidateSessionRow[];
 
   const note = params.note ?? null;
   const created: CreatedInvite[] = [];

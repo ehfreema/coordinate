@@ -1,9 +1,17 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { BoardService } from '../dist/core/board.js';
+import { BoardService, createLocalTransport } from '../dist/core/board.js';
+import { loadServerConfig } from '../dist/config.js';
 import { LoopGuard } from '../dist/core/loopguard.js';
-import { openStore, upsertProject, issuePeer } from '../dist/db/store.js';
+import {
+  openStore,
+  upsertProject,
+  issuePeer,
+  createWorkspace,
+  findWorkspaceByInviteCodeHash,
+  getWorkspace,
+} from '../dist/db/store.js';
 import { BoardDiscord } from '../dist/discord/client.js';
 import { chunkMessage } from '../dist/discord/webhook.js';
 import {
@@ -19,6 +27,8 @@ function makeConfig(overrides = {}) {
   return {
     discordToken: 'test-token',
     guildId: 'guild-1',
+    discordEnabled: true,
+    publicRelay: false,
     projectForums: new Map([['proj1', 'forum-1']]),
     humanRole: 'employee',
     host: '127.0.0.1',
@@ -1832,4 +1842,432 @@ describe('BoardService messages RPC', () => {
       assert.throws(() => h.board.messages(connA, {}), /threadId is required/);
       assert.throws(() => h.board.messages(connA, { threadId: 'nope' }), /unknown thread nope/);
     }));
+});
+
+
+// ---------------------------------------------------------------------------
+// Standalone mode + multi-tenant workspace isolation
+// ---------------------------------------------------------------------------
+
+function makeStandaloneHarness() {
+  const store = openStore(':memory:');
+  const config = makeConfig({
+    discordToken: '',
+    guildId: '',
+    discordEnabled: false,
+    publicRelay: true,
+    projectForums: new Map(),
+  });
+  const board = new BoardService(config, store);
+  return { store, config, board };
+}
+
+async function withStandalone(fn) {
+  const h = makeStandaloneHarness();
+  try {
+    await fn(h);
+  } finally {
+    h.store.close();
+  }
+}
+
+function addWsSession(h, workspaceId, overrides = {}) {
+  const {
+    instanceId = 'inst_a',
+    sessionId = 'ses_a',
+    projectId = 'acme/app',
+    displayName = instanceId,
+  } = overrides;
+  issuePeer(h.store, instanceId, 'owner', displayName, hashPeerSecret(`secret-${instanceId}`), workspaceId);
+  const conn = {
+    instanceId,
+    sessionId,
+    projectId,
+    workspaceId,
+    branch: 'main',
+    headCommit: 'abc',
+    roles: [],
+    socket: undefined,
+    sent: [],
+    send(frame) {
+      this.sent.push(frame);
+    },
+  };
+  h.board.onConnect(conn);
+  return conn;
+}
+
+describe('createLocalTransport', () => {
+  test('is always ready and every operation is a clean no-op', async () => {
+    const t = createLocalTransport();
+    assert.equal(t.isReady(), true);
+    const created = await t.createForumPost({});
+    assert.match(created.threadId, /^thr_[0-9a-f]{16}$/);
+    assert.match(created.messageId, /^msg_[0-9a-f]{16}$/);
+    assert.match(await t.postToThread({}), /^msg_[0-9a-f]{16}$/);
+    await t.setThreadStatus({});
+    await t.reactToMessage('t', 'm', 'x');
+    await t.archiveThread({});
+    assert.deepEqual(await t.deleteThread({}), { deleted: false, alreadyGone: false });
+    assert.equal(await t.fetchAttachmentBase64('http://x'), undefined);
+    assert.equal(await t.isHumanAllowed({}), false);
+  });
+});
+
+describe('BoardService standalone mode', () => {
+  test('uses the local transport and reports standalone', () =>
+    withStandalone(({ board }) => {
+      assert.equal(board.standalone, true);
+      assert.equal(board.transport.isReady(), true);
+    }));
+
+  test('discord-mode service is not standalone', () =>
+    withHarness({}, ({ board }) => {
+      assert.equal(board.standalone, false);
+    }));
+
+  test('without discordEnabled a supplied BoardDiscord is ignored', () => {
+    const store = openStore(':memory:');
+    try {
+      const config = makeConfig({ discordEnabled: false });
+      const board = new BoardService(config, store, new BoardDiscord(config, store));
+      assert.equal(board.standalone, true);
+    } finally {
+      store.close();
+    }
+  });
+
+  test('creates threads for arbitrary projectIds with no forum configured', () =>
+    withStandalone(async (h) => {
+      const a = addWsSession(h, 'default', { projectId: 'default' });
+      const res = await h.board.post(a, { body: 'hello', type: 'update' });
+      assert.match(res.threadId, /^thr_/);
+      const b = addWsSession(h, 'default', { instanceId: 'inst_b', sessionId: 'ses_b', projectId: 'acme/my-app' });
+      const res2 = await h.board.post(b, { body: 'other project', type: 'update' });
+      assert.match(res2.threadId, /^thr_/);
+      const row = h.store.prepare('SELECT * FROM threads WHERE thread_id = ?').get(res2.threadId);
+      assert.equal(row.project_id, 'acme/my-app');
+      assert.equal(row.workspace_id, 'default');
+      const explicit = await h.board.post(a, { body: 'explicit', type: 'update', projectId: 'brand/new' });
+      assert.match(explicit.threadId, /^thr_/);
+    }));
+
+  test('full thread lifecycle: post, reply, messages, close, delete', () =>
+    withStandalone(async (h) => {
+      const a = addWsSession(h, 'ws_one');
+      const b = addWsSession(h, 'ws_one', { instanceId: 'inst_b', sessionId: 'ses_b' });
+      const { threadId, messageId } = await h.board.post(a, { body: 'kickoff', type: 'update', title: 'T' });
+      h.board.join(b, { threadId });
+      const reply = await h.board.reply(b, { messageId, body: 'ack', type: 'update' });
+      assert.equal(reply.threadId, threadId);
+      await h.board.postFile(a, {
+        threadId,
+        filename: 'a.txt',
+        mimeType: 'text/plain',
+        dataBase64: Buffer.from('hi').toString('base64'),
+      });
+      const msgs = h.board.messages(a, { threadId });
+      assert.equal(msgs.messages.length, 3);
+      assert.equal(msgs.title, 'T');
+      const closed = await h.board.closeThread(a, { threadId });
+      assert.equal(closed.status, 'closed');
+      const deleted = await h.board.deleteThread(a, { threadId, force: true });
+      assert.equal(deleted.ok, true);
+      assert.equal(h.store.prepare('SELECT COUNT(*) c FROM threads').get().c, 0);
+      assert.equal(h.store.prepare('SELECT COUNT(*) c FROM messages').get().c, 0);
+    }));
+
+  test('pushes messages over the connection between peers in the same workspace', () =>
+    withStandalone(async (h) => {
+      const a = addWsSession(h, 'ws_one');
+      const b = addWsSession(h, 'ws_one', { instanceId: 'inst_b', sessionId: 'ses_b' });
+      const { threadId } = await h.board.post(a, { body: 'first', type: 'update' });
+      h.board.join(b, { threadId });
+      await h.board.post(a, { threadId, body: 'ping', type: 'update' });
+      const pushes = b.sent.filter((f) => f.type === 'push' && f.event === 'message');
+      assert.equal(pushes.length, 1);
+      assert.equal(pushes[0].payload.body, 'ping');
+      assert.equal(pushes[0].payload.threadTitle, 'first');
+      assert.equal(a.sent.filter((f) => f.event === 'message').length, 0);
+    }));
+
+  test('discord mode still rejects a project without a configured forum', () =>
+    withHarness({}, async (h) => {
+      const a = addSession(h, { projectId: 'nope' });
+      await assert.rejects(h.board.post(a, { body: 'x', type: 'update' }), /has no forum configured/);
+    }));
+});
+
+describe('workspace isolation', () => {
+  async function setup(h) {
+    const a = addWsSession(h, 'ws_a', { instanceId: 'inst_a', sessionId: 'ses_a', projectId: 'shared/proj' });
+    const a2 = addWsSession(h, 'ws_a', { instanceId: 'inst_a2', sessionId: 'ses_a2', projectId: 'shared/proj' });
+    const b = addWsSession(h, 'ws_b', { instanceId: 'inst_b', sessionId: 'ses_b', projectId: 'shared/proj' });
+    const post = await h.board.post(a, { body: 'secret plan', type: 'update', title: 'A-only' });
+    return { a, a2, b, ...post };
+  }
+
+  test('workspace B cannot list workspace A threads', () =>
+    withStandalone(async (h) => {
+      const { b, threadId } = await setup(h);
+      for (const params of [{ projectId: 'all' }, { projectId: 'shared/proj' }, {}, { status: 'all' }]) {
+        const res = h.board.threads(b, params);
+        assert.deepEqual(res.threads, [], JSON.stringify(params));
+      }
+      const own = await h.board.post(b, { body: 'mine', type: 'update' });
+      const listed = h.board.threads(b, { projectId: 'all' }).threads.map((t) => t.threadId);
+      assert.deepEqual(listed, [own.threadId]);
+      assert.ok(!listed.includes(threadId));
+      const aList = h.board.threads(h.board.activeConnections.get('ses_a'), { projectId: 'all' }).threads;
+      assert.deepEqual(aList.map((t) => t.threadId), [threadId]);
+    }));
+
+  test('workspace B cannot post, postFile, reply, read, join, close or delete A threads', () =>
+    withStandalone(async (h) => {
+      const { b, threadId, messageId } = await setup(h);
+      await assert.rejects(h.board.post(b, { threadId, body: 'x', type: 'update' }), /unknown thread/);
+      await assert.rejects(
+        h.board.postFile(b, {
+          threadId,
+          filename: 'f.txt',
+          mimeType: 'text/plain',
+          dataBase64: Buffer.from('x').toString('base64'),
+        }),
+        /unknown thread/,
+      );
+      await assert.rejects(h.board.reply(b, { messageId, body: 'x', type: 'update' }), /unknown message/);
+      assert.throws(() => h.board.messages(b, { threadId }), /unknown thread/);
+      assert.throws(() => h.board.join(b, { threadId }), /unknown thread/);
+      await assert.rejects(h.board.leave(b, { threadId }), /unknown thread/);
+      await assert.rejects(h.board.closeThread(b, { threadId }), /unknown thread/);
+      await assert.rejects(h.board.deleteThread(b, { threadId, force: true }), /unknown thread/);
+
+      const row = h.store.prepare('SELECT status FROM threads WHERE thread_id = ?').get(threadId);
+      assert.equal(row.status, 'working');
+      assert.equal(h.store.prepare('SELECT COUNT(*) c FROM messages WHERE thread_id = ?').get(threadId).c, 1);
+      assert.equal(
+        h.store.prepare('SELECT COUNT(*) c FROM thread_members WHERE session_id = ?').get('ses_b').c,
+        0,
+      );
+    }));
+
+  test('workspace B cannot invite workspace A sessions or use A threads', () =>
+    withStandalone(async (h) => {
+      const { a, a2, b, threadId } = await setup(h);
+      assert.throws(() => h.board.invite(b, { threadId }), /unknown thread/);
+      // B has its own thread in the same projectId: A's active sessions are still invisible.
+      await h.board.post(b, { body: 'b thread', type: 'update' });
+      const res = h.board.invite(b, { to: 'all' });
+      assert.deepEqual(res.invites, []);
+      assert.equal(a2.sent.filter((f) => f.event === 'invite').length, 0);
+      // Same workspace still works.
+      const ok = h.board.invite(a, { threadId });
+      assert.equal(ok.invites.length, 1);
+      assert.equal(ok.invites[0].toSessionId, 'ses_a2');
+    }));
+
+  test('both workspaces can claim the same resource and project independently', () =>
+    withStandalone(async (h) => {
+      const { a, a2, b } = await setup(h);
+      const ra = await h.board.claim(a, { resource: 'src/index.ts' });
+      assert.equal(ra.status, 'claimed');
+      const rb = await h.board.claim(b, { resource: 'src/index.ts' });
+      assert.equal(rb.status, 'claimed');
+      // Within A the claim is still exclusive and names A's owner, never B's.
+      const held = await h.board.claim(a2, { resource: 'src/index.ts' });
+      assert.equal(held.status, 'held');
+      assert.equal(held.sessionId, 'ses_a');
+      assert.equal(h.store.prepare('SELECT COUNT(*) c FROM claims').get().c, 2);
+      // Releasing in B does not free A's claim.
+      assert.equal(h.board.release(b, { resource: 'src/index.ts' }).released, true);
+      assert.equal((await h.board.claim(a2, { resource: 'src/index.ts' })).status, 'held');
+      assert.equal(h.board.release(a, { resource: 'src/index.ts' }).released, true);
+    }));
+
+  test('status.availableProjects only shows the caller workspace projects', () =>
+    withStandalone(async (h) => {
+      const a = addWsSession(h, 'ws_a', { projectId: 'a/one' });
+      const b = addWsSession(h, 'ws_b', { instanceId: 'inst_b', sessionId: 'ses_b', projectId: 'b/two' });
+      await h.board.post(a, { body: 'x', type: 'update', projectId: 'a/secret' });
+      await h.board.post(b, { body: 'y', type: 'update' });
+      const names = (r) => r.availableProjects.map((p) => p.projectId).sort();
+      const sa = h.board.status(a);
+      const sb = h.board.status(b);
+      assert.deepEqual(names(sa), ['a/one', 'a/secret']);
+      assert.deepEqual(names(sb), ['b/two']);
+      assert.equal(sa.workspaceId, 'ws_a');
+      assert.equal(sb.workspaceId, 'ws_b');
+      assert.deepEqual(names(h.board.register(b, { projectId: 'b/three' })), ['b/three', 'b/two'].sort());
+      assert.equal(sb.threads.length, 1);
+    }));
+
+  test('deliveries never cross workspaces even for a shared thread id membership', () =>
+    withStandalone(async (h) => {
+      const { a, b, threadId } = await setup(h);
+      // Force a foreign session into the thread membership table directly.
+      h.store
+        .prepare('INSERT INTO thread_members (thread_id, session_id, joined_at) VALUES (?, ?, ?)')
+        .run(threadId, 'ses_b', Date.now());
+      await h.board.post(a, { threadId, body: 'leak?', type: 'update' });
+      assert.equal(b.sent.filter((f) => f.event === 'message').length, 0);
+      assert.equal(h.store.prepare('SELECT COUNT(*) c FROM deliveries WHERE session_id = ?').get('ses_b').c, 0);
+    }));
+
+  test('sessions are stored with the connection workspace and default to "default"', () =>
+    withStandalone(async (h) => {
+      addWsSession(h, 'ws_a');
+      assert.equal(sessionRow(h.store, 'ses_a').workspace_id, 'ws_a');
+      const legacy = { instanceId: 'inst_l', sessionId: 'ses_l', projectId: 'p', roles: [], send() {} };
+      h.board.onConnect(legacy);
+      assert.equal(sessionRow(h.store, 'ses_l').workspace_id, 'default');
+    }));
+});
+
+describe('workspace store helpers and migration', () => {
+  test('createWorkspace / findWorkspaceByInviteCodeHash / getWorkspace', () => {
+    const store = openStore(':memory:');
+    try {
+      const ws = createWorkspace(store, 'ws_1', 'Acme', 'hash-1');
+      assert.equal(ws.workspace_id, 'ws_1');
+      assert.equal(findWorkspaceByInviteCodeHash(store, 'hash-1').name, 'Acme');
+      assert.equal(getWorkspace(store, 'ws_1').invite_code_hash, 'hash-1');
+      assert.equal(getWorkspace(store, 'nope'), undefined);
+      assert.equal(findWorkspaceByInviteCodeHash(store, 'nope'), undefined);
+      assert.throws(() => createWorkspace(store, 'ws_2', 'Dup', 'hash-1'));
+    } finally {
+      store.close();
+    }
+  });
+
+  test('issuePeer keeps the 5-arg form (default workspace) and accepts a workspace', () => {
+    const store = openStore(':memory:');
+    try {
+      issuePeer(store, 'i1', 'o', 'n', 'h1');
+      issuePeer(store, 'i2', 'o', 'n', 'h2', 'ws_x');
+      const rows = store.prepare('SELECT instance_id, workspace_id FROM peers ORDER BY instance_id').all();
+      assert.deepEqual(rows, [
+        { instance_id: 'i1', workspace_id: 'default' },
+        { instance_id: 'i2', workspace_id: 'ws_x' },
+      ]);
+    } finally {
+      store.close();
+    }
+  });
+
+  test('legacy single-tenant DB migrates in place and keeps claims', async () => {
+    const { mkdtempSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const Database = (await import('better-sqlite3')).default;
+    const dir = mkdtempSync(join(tmpdir(), 'board-mig-'));
+    const path = join(dir, 'board.db');
+    try {
+      const old = new Database(path);
+      old.exec(`
+        CREATE TABLE peers (instance_id TEXT PRIMARY KEY, owner_discord_id TEXT NOT NULL, display_name TEXT NOT NULL, secret_hash TEXT NOT NULL, created_at INTEGER NOT NULL, revoked_at INTEGER);
+        CREATE TABLE claims (resource TEXT NOT NULL, project_id TEXT NOT NULL, session_id TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY (resource, project_id));
+        INSERT INTO peers VALUES ('i1','o','n','h',1,NULL);
+        INSERT INTO claims VALUES ('r','p','s1',${Date.now() + 60_000});
+      `);
+      old.close();
+      const store = openStore(path);
+      try {
+        assert.equal(store.prepare('SELECT workspace_id FROM peers').get().workspace_id, 'default');
+        for (const t of ['sessions', 'threads', 'claims']) {
+          assert.ok(
+            store.prepare(`PRAGMA table_info(${t})`).all().some((c) => c.name === 'workspace_id'),
+            t,
+          );
+        }
+        const claim = store.prepare('SELECT * FROM claims').get();
+        assert.equal(claim.workspace_id, 'default');
+        assert.equal(claim.session_id, 's1');
+        // Same resource/project in another workspace no longer collides with the migrated PK.
+        store
+          .prepare("INSERT INTO claims (workspace_id, resource, project_id, session_id, expires_at) VALUES ('ws2','r','p','s2',?)")
+          .run(Date.now() + 60_000);
+        assert.equal(store.prepare('SELECT COUNT(*) c FROM claims').get().c, 2);
+      } finally {
+        store.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('loadServerConfig standalone', () => {
+  const KEYS = [
+    'DISCORD_TOKEN',
+    'DISCORD_GUILD_ID',
+    'BOARD_SKIP_DISCORD',
+    'PUBLIC_RELAY',
+    'PUBLIC_URL',
+    'DISCORD_PROJECT_FORUMS',
+    'BOARD_ENV_FILE',
+  ];
+
+  function withEnv(env, fn) {
+    const saved = Object.fromEntries(KEYS.map((k) => [k, process.env[k]]));
+    for (const k of KEYS) delete process.env[k];
+    process.env.BOARD_ENV_FILE = '/nonexistent/.env';
+    Object.assign(process.env, env);
+    try {
+      return fn();
+    } finally {
+      for (const k of KEYS) {
+        if (saved[k] === undefined) delete process.env[k];
+        else process.env[k] = saved[k];
+      }
+    }
+  }
+
+  test('no Discord env boots in standalone mode', () =>
+    withEnv({}, () => {
+      const cfg = loadServerConfig();
+      assert.equal(cfg.discordEnabled, false);
+      assert.equal(cfg.publicRelay, false);
+      assert.equal(cfg.publicUrl, undefined);
+      assert.equal(cfg.discordToken, '');
+      assert.equal(cfg.guildId, '');
+    }));
+
+  test('blank Discord env vars count as unset', () =>
+    withEnv({ DISCORD_TOKEN: '  ', DISCORD_GUILD_ID: '' }, () => {
+      assert.equal(loadServerConfig().discordEnabled, false);
+    }));
+
+  test('both vars set enables Discord', () =>
+    withEnv({ DISCORD_TOKEN: 'tok', DISCORD_GUILD_ID: 'g1' }, () => {
+      const cfg = loadServerConfig();
+      assert.equal(cfg.discordEnabled, true);
+      assert.equal(cfg.discordToken, 'tok');
+      assert.equal(cfg.guildId, 'g1');
+    }));
+
+  test('half-configured Discord throws naming the missing var', () => {
+    withEnv({ DISCORD_TOKEN: 'tok' }, () => {
+      assert.throws(() => loadServerConfig(), /DISCORD_GUILD_ID/);
+    });
+    withEnv({ DISCORD_GUILD_ID: 'g1' }, () => {
+      assert.throws(() => loadServerConfig(), /DISCORD_TOKEN/);
+    });
+  });
+
+  test('BOARD_SKIP_DISCORD=1 disables Discord and tolerates a half config', () =>
+    withEnv({ DISCORD_TOKEN: 'tok', DISCORD_GUILD_ID: 'g1', BOARD_SKIP_DISCORD: '1' }, () => {
+      assert.equal(loadServerConfig().discordEnabled, false);
+      delete process.env.DISCORD_GUILD_ID;
+      assert.equal(loadServerConfig().discordEnabled, false);
+    }));
+
+  test('PUBLIC_RELAY accepts 1/true and PUBLIC_URL is trimmed', () => {
+    withEnv({ PUBLIC_RELAY: '1', PUBLIC_URL: ' wss://relay.example.com ' }, () => {
+      const cfg = loadServerConfig();
+      assert.equal(cfg.publicRelay, true);
+      assert.equal(cfg.publicUrl, 'wss://relay.example.com');
+    });
+    withEnv({ PUBLIC_RELAY: 'TRUE' }, () => assert.equal(loadServerConfig().publicRelay, true));
+    withEnv({ PUBLIC_RELAY: '0' }, () => assert.equal(loadServerConfig().publicRelay, false));
+  });
 });

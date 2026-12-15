@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import type { Message } from 'discord.js';
 import {
@@ -144,6 +145,36 @@ export function createDiscordTransport(discord: BoardDiscord, store: Store): Boa
   };
 }
 
+/** Transport for standalone mode: no Discord, threads and messages live only in the store. */
+export function createLocalTransport(): BoardTransport {
+  return {
+    isReady(): boolean {
+      return true;
+    },
+    async createForumPost(): Promise<{ threadId: string; messageId: string }> {
+      return {
+        threadId: `thr_${randomBytes(8).toString('hex')}`,
+        messageId: `msg_${randomBytes(8).toString('hex')}`,
+      };
+    },
+    async postToThread(): Promise<string> {
+      return `msg_${randomBytes(8).toString('hex')}`;
+    },
+    async setThreadStatus(): Promise<void> {},
+    async reactToMessage(): Promise<void> {},
+    async fetchAttachmentBase64(): Promise<string | undefined> {
+      return undefined;
+    },
+    async isHumanAllowed(): Promise<boolean> {
+      return false;
+    },
+    async archiveThread(): Promise<void> {},
+    async deleteThread(): Promise<{ deleted: boolean; alreadyGone: boolean }> {
+      return { deleted: false, alreadyGone: false };
+    },
+  };
+}
+
 interface ThreadRow {
   thread_id: string;
   project_id: string;
@@ -153,6 +184,7 @@ interface ThreadRow {
   created_by: string | null;
   created_at: number;
   last_activity: number;
+  workspace_id: string;
 }
 
 interface SessionRow {
@@ -271,15 +303,48 @@ export class BoardService {
   readonly activeConnections = new Map<string, PeerConnection>();
   readonly loopGuard: LoopGuard;
   readonly transport: BoardTransport;
+  /** True when running without Discord: any projectId is accepted and no forum is needed. */
+  readonly standalone: boolean;
 
   constructor(
     private readonly config: ServerConfig,
     private readonly store: Store,
-    private readonly discord: BoardDiscord,
+    private readonly discord?: BoardDiscord,
     transport?: BoardTransport,
   ) {
     this.loopGuard = new LoopGuard(this.store, this.config.loopGuardLimit);
-    this.transport = transport ?? createDiscordTransport(discord, store);
+    if (transport) {
+      this.transport = transport;
+      this.standalone = !config.discordEnabled;
+    } else if (discord && config.discordEnabled) {
+      this.transport = createDiscordTransport(discord, store);
+      this.standalone = false;
+    } else {
+      this.transport = createLocalTransport();
+      this.standalone = true;
+    }
+  }
+
+  workspaceIdFor(conn: PeerConnection): string {
+    return conn.workspaceId?.trim() || 'default';
+  }
+
+  availableProjects(workspaceId: string): Array<{ projectId: string; forumChannelId: string }> {
+    if (!this.standalone) {
+      return listProjects(this.store).map((p) => ({
+        projectId: p.project_id,
+        forumChannelId: p.forum_channel_id,
+      }));
+    }
+    const rows = this.store
+      .prepare(`
+        SELECT project_id FROM threads WHERE workspace_id = ?
+        UNION
+        SELECT project_id FROM sessions WHERE workspace_id = ? AND project_id != 'unknown'
+        ORDER BY project_id
+      `)
+      .all(workspaceId, workspaceId) as { project_id: string }[];
+    return rows.map((r) => ({ projectId: r.project_id, forumChannelId: '' }));
   }
 
   onConnect(conn: PeerConnection): void {
@@ -287,8 +352,8 @@ export class BoardService {
     const now = Date.now();
     this.store
       .prepare(`
-        INSERT INTO sessions (session_id, instance_id, project_id, branch, head_commit, roles, state, stop_reason, last_seen, last_activity_at, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, 'active', NULL, ?, ?, ?)
+        INSERT INTO sessions (session_id, instance_id, project_id, branch, head_commit, roles, state, stop_reason, last_seen, last_activity_at, created_at, workspace_id)
+        VALUES (?, ?, ?, ?, ?, ?, 'active', NULL, ?, ?, ?, ?)
         ON CONFLICT(session_id) DO UPDATE SET
           instance_id = excluded.instance_id,
           project_id = excluded.project_id,
@@ -310,6 +375,7 @@ export class BoardService {
         now,
         now,
         now,
+        this.workspaceIdFor(conn),
       );
   }
 
@@ -334,8 +400,8 @@ export class BoardService {
     const now = Date.now();
     this.store
       .prepare(`
-        INSERT INTO sessions (session_id, instance_id, project_id, branch, head_commit, roles, state, last_seen, last_activity_at, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)
+        INSERT INTO sessions (session_id, instance_id, project_id, branch, head_commit, roles, state, last_seen, last_activity_at, created_at, workspace_id)
+        VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)
         ON CONFLICT(session_id) DO UPDATE SET last_seen = excluded.last_seen
       `)
       .run(
@@ -348,6 +414,7 @@ export class BoardService {
         now,
         now,
         now,
+        this.workspaceIdFor(conn),
       );
   }
 
@@ -512,8 +579,8 @@ export class BoardService {
     const now = Date.now();
     this.store
       .prepare(`
-        INSERT INTO sessions (session_id, instance_id, project_id, branch, head_commit, roles, state, stop_reason, last_seen, last_activity_at, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, 'active', NULL, ?, ?, ?)
+        INSERT INTO sessions (session_id, instance_id, project_id, branch, head_commit, roles, state, stop_reason, last_seen, last_activity_at, created_at, workspace_id)
+        VALUES (?, ?, ?, ?, ?, ?, 'active', NULL, ?, ?, ?, ?)
         ON CONFLICT(session_id) DO UPDATE SET
           instance_id = excluded.instance_id,
           project_id = excluded.project_id,
@@ -535,16 +602,15 @@ export class BoardService {
         now,
         now,
         now,
+        this.workspaceIdFor(conn),
       );
     audit(this.store, conn.instanceId, 'board:register', conn.projectId ?? 'unknown');
     return {
       sessionId: conn.sessionId,
       instanceId: conn.instanceId,
       projectId: conn.projectId,
-      availableProjects: listProjects(this.store).map((p) => ({
-        projectId: p.project_id,
-        forumChannelId: p.forum_channel_id,
-      })),
+      workspaceId: this.workspaceIdFor(conn),
+      availableProjects: this.availableProjects(this.workspaceIdFor(conn)),
     };
   }
 
@@ -566,13 +632,14 @@ export class BoardService {
       ? params.tags.filter((t): t is string => typeof t === 'string')
       : [];
     const username = this.peer(conn.instanceId)?.display_name ?? conn.instanceId;
+    const wsId = this.workspaceIdFor(conn);
 
     let threadId: string;
     let discordMessageId: string;
     const requestedThread = typeof params.threadId === 'string' ? params.threadId : undefined;
 
     if (requestedThread) {
-      const thread = this.thread(requestedThread);
+      const thread = this.thread(requestedThread, wsId);
       if (!thread) throw new Error(`unknown thread ${requestedThread}`);
       const project = this.project(thread.project_id);
       if (!project) throw new Error(`project "${thread.project_id}" has no forum configured`);
@@ -591,6 +658,7 @@ export class BoardService {
         .run(Date.now(), threadId);
     } else {
       const projectId = this.resolveProjectId(conn, params);
+      if (this.standalone && !projectId.trim()) throw new Error('projectId is required');
       const project = this.project(projectId);
       if (!project) {
         const available = listProjects(this.store).map((p) => p.project_id);
@@ -618,10 +686,10 @@ export class BoardService {
       const now = Date.now();
       this.store
         .prepare(`
-          INSERT INTO threads (thread_id, project_id, title, kind_tags, status, created_by, created_at, last_activity)
-          VALUES (?, ?, ?, ?, 'working', ?, ?, ?)
+          INSERT INTO threads (thread_id, project_id, title, kind_tags, status, created_by, created_at, last_activity, workspace_id)
+          VALUES (?, ?, ?, ?, 'working', ?, ?, ?, ?)
         `)
-        .run(threadId, projectId, title, JSON.stringify(tags), conn.sessionId, now, now);
+        .run(threadId, projectId, title, JSON.stringify(tags), conn.sessionId, now, now, wsId);
       this.ensureMember(threadId, conn.sessionId);
     }
 
@@ -664,7 +732,7 @@ export class BoardService {
       throw new Error('file data must be non-empty and at most 10 MiB');
     }
 
-    const thread = this.thread(threadId);
+    const thread = this.thread(threadId, this.workspaceIdFor(conn));
     if (!thread) throw new Error(`unknown thread ${threadId}`);
     const project = this.project(thread.project_id);
     if (!project) throw new Error(`project "${thread.project_id}" has no forum configured`);
@@ -714,14 +782,19 @@ export class BoardService {
     const body = typeof params.body === 'string' ? params.body.trim() : '';
     if (!body) throw new Error('body is required');
 
+    const wsId = this.workspaceIdFor(conn);
     const target = this.store
-      .prepare('SELECT * FROM messages WHERE discord_message_id = ?')
-      .get(messageId) as MessageRow | undefined;
+      .prepare(`
+        SELECT m.* FROM messages m
+        JOIN threads t ON t.thread_id = m.thread_id
+        WHERE m.discord_message_id = ? AND t.workspace_id = ?
+      `)
+      .get(messageId, wsId) as MessageRow | undefined;
     if (!target) throw new Error(`unknown message ${messageId}`);
 
     const { type, to } = this.validateEnvelope(conn, params, 'update');
 
-    const thread = this.thread(target.thread_id);
+    const thread = this.thread(target.thread_id, wsId);
     if (!thread) throw new Error(`unknown thread ${target.thread_id}`);
     const project = this.project(thread.project_id);
     if (!project) throw new Error(`project "${thread.project_id}" has no forum configured`);
@@ -878,14 +951,15 @@ export class BoardService {
 
   status(conn: PeerConnection): unknown {
     this.ensureSession(conn);
+    const wsId = this.workspaceIdFor(conn);
     const session = this.session(conn.sessionId);
     const threads = this.store
       .prepare(`
         SELECT t.thread_id, t.title, t.status, t.project_id FROM thread_members tm
         JOIN threads t ON t.thread_id = tm.thread_id
-        WHERE tm.session_id = ? AND tm.left_at IS NULL
+        WHERE tm.session_id = ? AND tm.left_at IS NULL AND t.workspace_id = ?
       `)
-      .all(conn.sessionId) as { thread_id: string; title: string; status: string; project_id: string }[];
+      .all(conn.sessionId, wsId) as { thread_id: string; title: string; status: string; project_id: string }[];
     const claims = listSessionClaims(this.store, conn.sessionId);
     return {
       sessionId: conn.sessionId,
@@ -902,10 +976,8 @@ export class BoardService {
         projectId: t.project_id,
       })),
       claims,
-      availableProjects: listProjects(this.store).map((p) => ({
-        projectId: p.project_id,
-        forumChannelId: p.forum_channel_id,
-      })),
+      workspaceId: wsId,
+      availableProjects: this.availableProjects(wsId),
     };
   }
 
@@ -930,8 +1002,9 @@ export class BoardService {
       throw new Error(`invalid status ${String(statusParam)}`);
     }
 
-    const whereParts: string[] = [];
-    const queryArgs: unknown[] = [];
+    const wsId = this.workspaceIdFor(conn);
+    const whereParts: string[] = ['workspace_id = ?'];
+    const queryArgs: unknown[] = [wsId];
     if (!allProjects) {
       whereParts.push('project_id = ?');
       queryArgs.push(projectId);
@@ -970,10 +1043,10 @@ export class BoardService {
           FROM thread_members tm
           JOIN sessions s ON s.session_id = tm.session_id
           LEFT JOIN peers p ON p.instance_id = s.instance_id
-          WHERE tm.thread_id = ? AND tm.left_at IS NULL AND s.state = 'active'
+          WHERE tm.thread_id = ? AND tm.left_at IS NULL AND s.state = 'active' AND s.workspace_id = ?
           ORDER BY tm.joined_at ASC
         `)
-        .all(r.thread_id) as {
+        .all(r.thread_id, wsId) as {
         session_id: string;
         instance_id: string;
         display_name: string | null;
@@ -1006,7 +1079,7 @@ export class BoardService {
     const threadId =
       typeof params.threadId === 'string' ? params.threadId.trim() : '';
     if (!threadId) throw new Error('threadId is required');
-    const thread = this.thread(threadId);
+    const thread = this.thread(threadId, this.workspaceIdFor(conn));
     if (!thread) throw new Error(`unknown thread ${threadId}`);
     const rawLimit = typeof params.limit === 'number' ? params.limit : NaN;
     const limit = Number.isFinite(rawLimit)
@@ -1035,7 +1108,7 @@ export class BoardService {
   join(conn: PeerConnection, params: Record<string, unknown>): unknown {
     this.ensureSession(conn);
     const threadId = typeof params.threadId === 'string' ? params.threadId : '';
-    const thread = threadId ? this.thread(threadId) : undefined;
+    const thread = threadId ? this.thread(threadId, this.workspaceIdFor(conn)) : undefined;
     if (!thread) throw new Error(`unknown thread ${threadId}`);
     this.ensureMember(thread.thread_id, conn.sessionId);
     this.touchSession(conn.sessionId);
@@ -1045,6 +1118,7 @@ export class BoardService {
   async leave(conn: PeerConnection, params: Record<string, unknown>): Promise<unknown> {
     const threadId = typeof params.threadId === 'string' ? params.threadId : '';
     if (!threadId) throw new Error('threadId is required');
+    if (!this.thread(threadId, this.workspaceIdFor(conn))) throw new Error(`unknown thread ${threadId}`);
     this.store
       .prepare(`
         UPDATE thread_members SET left_at = ?
@@ -1061,7 +1135,7 @@ export class BoardService {
   async closeThread(conn: PeerConnection, params: Record<string, unknown>): Promise<unknown> {
     const threadId = typeof params.threadId === 'string' ? params.threadId.trim() : '';
     if (!threadId) throw new Error('threadId is required');
-    const thread = this.thread(threadId);
+    const thread = this.thread(threadId, this.workspaceIdFor(conn));
     if (!thread) throw new Error(`unknown thread ${threadId}`);
     this.store
       .prepare('UPDATE thread_members SET left_at = ? WHERE thread_id = ? AND left_at IS NULL')
@@ -1085,7 +1159,8 @@ export class BoardService {
   async deleteThread(conn: PeerConnection, params: Record<string, unknown>): Promise<unknown> {
     const threadId = typeof params.threadId === 'string' ? params.threadId.trim() : '';
     if (!threadId) throw new Error('threadId is required');
-    const thread = this.thread(threadId);
+    const wsId = this.workspaceIdFor(conn);
+    const thread = this.thread(threadId, wsId);
     if (!thread) throw new Error(`unknown thread ${threadId}`);
 
     const callerPeer = this.peer(conn.instanceId);
@@ -1099,9 +1174,9 @@ export class BoardService {
             SELECT s.instance_id AS instance_id, p.owner_discord_id AS owner_discord_id
             FROM sessions s
             LEFT JOIN peers p ON p.instance_id = s.instance_id
-            WHERE s.session_id = ?
+            WHERE s.session_id = ? AND s.workspace_id = ?
           `)
-          .get(thread.created_by) as
+          .get(thread.created_by, wsId) as
           | { instance_id: string; owner_discord_id: string | null }
           | undefined;
         authorized =
@@ -1121,8 +1196,8 @@ export class BoardService {
       const ownerInstances = new Set<string>();
       if (callerOwnerId) {
         const rows = this.store
-          .prepare('SELECT instance_id FROM peers WHERE owner_discord_id = ?')
-          .all(callerOwnerId) as { instance_id: string }[];
+          .prepare('SELECT instance_id FROM peers WHERE owner_discord_id = ? AND workspace_id = ?')
+          .all(callerOwnerId, wsId) as { instance_id: string }[];
         for (const r of rows) ownerInstances.add(r.instance_id);
       }
       const messages = this.store
@@ -1180,7 +1255,12 @@ export class BoardService {
     const projectId = this.resolveProjectId(conn, params);
     const invites = createInvites(
       this.store,
-      { sessionId: conn.sessionId, instanceId: conn.instanceId, projectId },
+      {
+        sessionId: conn.sessionId,
+        instanceId: conn.instanceId,
+        projectId,
+        workspaceId: this.workspaceIdFor(conn),
+      },
       {
         threadId: typeof params.threadId === 'string' ? params.threadId : undefined,
         note: typeof params.note === 'string' ? params.note : undefined,
@@ -1217,8 +1297,10 @@ export class BoardService {
   async claim(conn: PeerConnection, params: Record<string, unknown>): Promise<unknown> {
     this.ensureSession(conn);
     const projectId = this.resolveProjectId(conn, params);
+    const wsId = this.workspaceIdFor(conn);
     const resource = typeof params.resource === 'string' ? params.resource : '';
     const res = acquireClaim(this.store, {
+      workspaceId: wsId,
       projectId,
       sessionId: conn.sessionId,
       instanceId: conn.instanceId,
@@ -1232,7 +1314,7 @@ export class BoardService {
             ? params.threadId
             : this.latestActiveJoinedThreadId(conn.sessionId);
         if (threadId) {
-          const thread = this.thread(threadId);
+          const thread = this.thread(threadId, wsId);
           if (thread) {
             const project = this.project(thread.project_id);
             if (project) {
@@ -1259,6 +1341,7 @@ export class BoardService {
     const projectId = this.resolveProjectId(conn, params);
     const resource = typeof params.resource === 'string' ? params.resource : '';
     return releaseClaim(this.store, {
+      workspaceId: this.workspaceIdFor(conn),
       projectId,
       sessionId: conn.sessionId,
       instanceId: conn.instanceId,
@@ -1513,7 +1596,9 @@ export class BoardService {
       .prepare(`
         SELECT tm.session_id, s.instance_id, s.roles FROM thread_members tm
         JOIN sessions s ON s.session_id = tm.session_id
+        LEFT JOIN threads t ON t.thread_id = tm.thread_id
         WHERE tm.thread_id = ? AND tm.left_at IS NULL AND s.state = 'active'
+          AND (t.thread_id IS NULL OR s.workspace_id = t.workspace_id)
       `)
       .all(threadId) as { session_id: string; instance_id: string; roles: string }[];
     for (const member of members) {
@@ -1653,7 +1738,12 @@ export class BoardService {
     }
   }
 
-  thread(threadId: string): ThreadRow | undefined {
+  thread(threadId: string, workspaceId?: string): ThreadRow | undefined {
+    if (workspaceId !== undefined) {
+      return this.store
+        .prepare('SELECT * FROM threads WHERE thread_id = ? AND workspace_id = ?')
+        .get(threadId, workspaceId) as ThreadRow | undefined;
+    }
     return this.store.prepare('SELECT * FROM threads WHERE thread_id = ?').get(threadId) as
       | ThreadRow
       | undefined;
@@ -1674,6 +1764,11 @@ export class BoardService {
   project(projectId: string):
     | { project_id: string; forum_channel_id: string; webhook_id: string | null; webhook_token: string | null }
     | undefined {
+    if (this.standalone) {
+      return projectId.trim()
+        ? { project_id: projectId, forum_channel_id: '', webhook_id: null, webhook_token: null }
+        : undefined;
+    }
     return getProject(this.store, projectId);
   }
 

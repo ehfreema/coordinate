@@ -27,8 +27,16 @@ export function pruneExpiredClaims(store: Store, now = Date.now()): number {
 
 export function acquireClaim(
   store: Store,
-  params: { projectId: string; sessionId: string; instanceId: string; resource: string; ttlMinutes?: number },
+  params: {
+    projectId: string;
+    sessionId: string;
+    instanceId: string;
+    resource: string;
+    ttlMinutes?: number;
+    workspaceId?: string;
+  },
 ): ClaimResult {
+  const workspaceId = params.workspaceId ?? 'default';
   const resource = params.resource.trim();
   if (!resource) throw new Error('resource is required');
 
@@ -54,9 +62,9 @@ export function acquireClaim(
         FROM claims c
         LEFT JOIN sessions s ON s.session_id = c.session_id
         LEFT JOIN peers p ON p.instance_id = s.instance_id
-        WHERE c.resource = ? AND c.project_id = ?
+        WHERE c.workspace_id = ? AND c.resource = ? AND c.project_id = ?
       `)
-      .get(resource, params.projectId) as ExistingClaimRow | undefined;
+      .get(workspaceId, resource, params.projectId) as ExistingClaimRow | undefined;
 
     if (existing && existing.session_id !== params.sessionId) {
       return {
@@ -71,13 +79,13 @@ export function acquireClaim(
 
     store
       .prepare(`
-        INSERT INTO claims (resource, project_id, session_id, expires_at)
-        VALUES (?, ?, ?, ?)
-        ON CONFLICT(resource, project_id) DO UPDATE SET
+        INSERT INTO claims (workspace_id, resource, project_id, session_id, expires_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(workspace_id, resource, project_id) DO UPDATE SET
           session_id = excluded.session_id,
           expires_at = excluded.expires_at
       `)
-      .run(resource, params.projectId, params.sessionId, expiresAt);
+      .run(workspaceId, resource, params.projectId, params.sessionId, expiresAt);
     audit(store, params.instanceId, 'claim:acquired', resource);
     return { status: 'claimed', resource, expiresAt };
   });
@@ -86,12 +94,12 @@ export function acquireClaim(
 
 export function releaseClaim(
   store: Store,
-  params: { projectId: string; sessionId: string; instanceId: string; resource: string },
+  params: { projectId: string; sessionId: string; instanceId: string; resource: string; workspaceId?: string },
 ): { ok: true; released: boolean } {
   const resource = params.resource.trim();
   const result = store
-    .prepare('DELETE FROM claims WHERE resource = ? AND project_id = ? AND session_id = ?')
-    .run(resource, params.projectId, params.sessionId);
+    .prepare('DELETE FROM claims WHERE workspace_id = ? AND resource = ? AND project_id = ? AND session_id = ?')
+    .run(params.workspaceId ?? 'default', resource, params.projectId, params.sessionId);
   if (result.changes > 0) {
     audit(store, params.instanceId, 'claim:released', resource);
   }

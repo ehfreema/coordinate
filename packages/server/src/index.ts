@@ -1,30 +1,82 @@
 import { createServer } from 'node:http';
 import { loadServerConfig } from './config.js';
-import { openStore } from './db/store.js';
+import {
+  audit,
+  createWorkspace,
+  findWorkspaceByInviteCodeHash,
+  issuePeer,
+  openStore,
+} from './db/store.js';
 import { BoardDiscord } from './discord/client.js';
+import { createRelayHandler } from './http/relay.js';
 import { attachLinkServer } from './net/wss.js';
 import { BoardService } from './core/board.js';
 
 async function main(): Promise<void> {
   const config = loadServerConfig();
   const store = openStore(config.dbPath);
-  const discord = new BoardDiscord(config, store);
+  const discord = config.discordEnabled ? new BoardDiscord(config, store) : undefined;
   const board = new BoardService(config, store, discord);
-  discord.setMessageHandler((message) => board.onDiscordMessage(message));
-  discord.setStatusHandler(() => board.handleSlashStatus());
-  discord.setStopHandler((userId, threadId, agent) =>
-    board.handleSlashStop(userId, threadId, agent),
-  );
+  if (discord) {
+    discord.setMessageHandler((message) => board.onDiscordMessage(message));
+    discord.setStatusHandler(() => board.handleSlashStatus());
+    discord.setStopHandler((userId, threadId, agent) =>
+      board.handleSlashStop(userId, threadId, agent),
+    );
+  }
+
+  const getHealth = () => ({
+    ok: true,
+    mode: board.standalone ? 'standalone' : 'discord',
+    discord: discord?.client?.isReady() ?? false,
+    publicRelay: config.publicRelay,
+  });
+
+  const relayHandler = config.publicRelay
+    ? createRelayHandler({
+        store: {
+          createWorkspace(workspaceId, name, inviteCodeHash) {
+            const row = createWorkspace(store, workspaceId, name, inviteCodeHash);
+            return { workspaceId: row.workspace_id, name: row.name };
+          },
+          findWorkspaceByInviteCodeHash(inviteCodeHash) {
+            const row = findWorkspaceByInviteCodeHash(store, inviteCodeHash);
+            return row ? { workspaceId: row.workspace_id, name: row.name } : undefined;
+          },
+          issuePeer(instanceId, ownerId, displayName, secretHash, workspaceId) {
+            issuePeer(store, instanceId, ownerId, displayName, secretHash, workspaceId);
+          },
+          audit(actor, action, detail) {
+            audit(store, actor, action, detail);
+          },
+        },
+        publicUrl: config.publicUrl,
+        getHealth,
+      })
+    : undefined;
 
   const httpServer = createServer((req, res) => {
-    const url = new URL(req.url ?? '/', 'http://localhost');
-    if (url.pathname === '/health') {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, discord: discord.client?.isReady() ?? false }));
-      return;
-    }
-    res.writeHead(404, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ error: 'not found' }));
+    void (async () => {
+      const url = new URL(req.url ?? '/', 'http://localhost');
+      if (url.pathname === '/health') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(getHealth()));
+        return;
+      }
+      if (relayHandler && (await relayHandler(req, res))) {
+        return;
+      }
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'not found' }));
+    })().catch((err) => {
+      console.error('[board] http request failed', err);
+      if (!res.headersSent) {
+        res.writeHead(500, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'internal error' }));
+      } else {
+        res.end();
+      }
+    });
   });
 
   const linkServer = attachLinkServer(httpServer, {
@@ -43,9 +95,11 @@ async function main(): Promise<void> {
       resolve();
     });
   });
-  console.log(`[board] link server on ws://${config.host}:${config.port}/link`);
+  console.log(
+    `[board] link server on ws://${config.host}:${config.port}/link (mode=${board.standalone ? 'standalone' : 'discord'}${config.publicRelay ? ', publicRelay=on' : ''})`,
+  );
 
-  if (process.env.BOARD_SKIP_DISCORD !== '1') {
+  if (discord) {
     await discord.start();
   }
 
@@ -56,7 +110,7 @@ async function main(): Promise<void> {
     console.log(`[board] ${signal} received, shutting down`);
     httpServer.close();
     for (const socket of linkServer.clients) socket.terminate();
-    void (discord.client ? discord.stop() : Promise.resolve()).finally(() => {
+    void (discord?.client ? discord.stop() : Promise.resolve()).finally(() => {
       // Give ws close handlers a tick to finish their audit writes.
       setTimeout(() => {
         store.close();

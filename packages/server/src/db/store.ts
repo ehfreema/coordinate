@@ -11,9 +11,18 @@ CREATE TABLE IF NOT EXISTS peers (
   display_name      TEXT NOT NULL,
   secret_hash       TEXT NOT NULL,
   created_at        INTEGER NOT NULL,
-  revoked_at        INTEGER
+  revoked_at        INTEGER,
+  workspace_id      TEXT NOT NULL DEFAULT 'default'
 );
 CREATE INDEX IF NOT EXISTS idx_peers_secret ON peers(secret_hash);
+
+CREATE TABLE IF NOT EXISTS workspaces (
+  workspace_id      TEXT PRIMARY KEY,
+  name              TEXT NOT NULL,
+  invite_code_hash  TEXT NOT NULL UNIQUE,
+  created_at        INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_workspaces_invite ON workspaces(invite_code_hash);
 
 CREATE TABLE IF NOT EXISTS projects (
   project_id        TEXT PRIMARY KEY,
@@ -34,7 +43,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   stop_reason       TEXT,
   last_seen         INTEGER NOT NULL,
   last_activity_at  INTEGER NOT NULL DEFAULT 0,
-  created_at        INTEGER NOT NULL
+  created_at        INTEGER NOT NULL,
+  workspace_id      TEXT NOT NULL DEFAULT 'default'
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_instance ON sessions(instance_id);
@@ -47,7 +57,8 @@ CREATE TABLE IF NOT EXISTS threads (
   status         TEXT NOT NULL DEFAULT 'listening',
   created_by     TEXT,
   created_at     INTEGER NOT NULL,
-  last_activity  INTEGER NOT NULL
+  last_activity  INTEGER NOT NULL,
+  workspace_id   TEXT NOT NULL DEFAULT 'default'
 );
 CREATE INDEX IF NOT EXISTS idx_threads_project ON threads(project_id);
 
@@ -98,11 +109,12 @@ CREATE TABLE IF NOT EXISTS invites (
 CREATE INDEX IF NOT EXISTS idx_invites_to ON invites(to_session, status);
 
 CREATE TABLE IF NOT EXISTS claims (
+  workspace_id TEXT NOT NULL DEFAULT 'default',
   resource    TEXT NOT NULL,
   project_id  TEXT NOT NULL,
   session_id  TEXT NOT NULL,
   expires_at  INTEGER NOT NULL,
-  PRIMARY KEY (resource, project_id)
+  PRIMARY KEY (workspace_id, resource, project_id)
 );
 CREATE INDEX IF NOT EXISTS idx_claims_expires ON claims(expires_at);
 
@@ -129,7 +141,44 @@ export function openStore(path: string): Store {
   ensureColumn(db, 'sessions', 'roles', "roles TEXT NOT NULL DEFAULT '[]'");
   ensureColumn(db, 'sessions', 'stop_reason', 'stop_reason TEXT');
   ensureColumn(db, 'sessions', 'last_activity_at', 'last_activity_at INTEGER NOT NULL DEFAULT 0');
+  for (const table of ['peers', 'sessions', 'threads', 'claims']) {
+    ensureColumn(db, table, 'workspace_id', "workspace_id TEXT NOT NULL DEFAULT 'default'");
+  }
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_peers_workspace ON peers(workspace_id);
+    CREATE INDEX IF NOT EXISTS idx_threads_workspace ON threads(workspace_id, project_id);
+    CREATE INDEX IF NOT EXISTS idx_sessions_workspace ON sessions(workspace_id, project_id);
+  `);
+  migrateClaimsPrimaryKey(db);
   return db;
+}
+
+/**
+ * Legacy DBs have PRIMARY KEY (resource, project_id) on claims, which would
+ * collide across workspaces. Rebuild the table with the workspace-scoped key.
+ * Existing rows keep workspace_id = 'default', so single-tenant data is intact.
+ */
+function migrateClaimsPrimaryKey(store: Store): void {
+  const columns = store.prepare('PRAGMA table_info(claims)').all() as { name: string; pk: number }[];
+  const pkCols = columns.filter((c) => c.pk > 0).map((c) => c.name);
+  if (pkCols.includes('workspace_id')) return;
+  store.transaction(() => {
+    store.exec(`
+      CREATE TABLE claims_v2 (
+        workspace_id TEXT NOT NULL DEFAULT 'default',
+        resource    TEXT NOT NULL,
+        project_id  TEXT NOT NULL,
+        session_id  TEXT NOT NULL,
+        expires_at  INTEGER NOT NULL,
+        PRIMARY KEY (workspace_id, resource, project_id)
+      );
+      INSERT INTO claims_v2 (workspace_id, resource, project_id, session_id, expires_at)
+        SELECT workspace_id, resource, project_id, session_id, expires_at FROM claims;
+      DROP TABLE claims;
+      ALTER TABLE claims_v2 RENAME TO claims;
+      CREATE INDEX IF NOT EXISTS idx_claims_expires ON claims(expires_at);
+    `);
+  })();
 }
 
 function ensureColumn(store: Store, table: string, column: string, ddl: string): void {
@@ -184,6 +233,7 @@ export interface PeerRow {
   secret_hash: string;
   created_at: number;
   revoked_at: number | null;
+  workspace_id: string;
 }
 
 export function issuePeer(
@@ -192,13 +242,46 @@ export function issuePeer(
   ownerDiscordId: string,
   displayName: string,
   secretHash: string,
+  workspaceId = 'default',
 ): void {
   store
     .prepare(`
-      INSERT INTO peers (instance_id, owner_discord_id, display_name, secret_hash, created_at)
-      VALUES (?, ?, ?, ?, ?)
+      INSERT INTO peers (instance_id, owner_discord_id, display_name, secret_hash, created_at, workspace_id)
+      VALUES (?, ?, ?, ?, ?, ?)
     `)
-    .run(instanceId, ownerDiscordId, displayName, secretHash, Date.now());
+    .run(instanceId, ownerDiscordId, displayName, secretHash, Date.now(), workspaceId);
+}
+
+export interface WorkspaceRow {
+  workspace_id: string;
+  name: string;
+  invite_code_hash: string;
+  created_at: number;
+}
+
+export function createWorkspace(
+  store: Store,
+  workspaceId: string,
+  name: string,
+  inviteCodeHash: string,
+): WorkspaceRow {
+  const createdAt = Date.now();
+  store
+    .prepare('INSERT INTO workspaces (workspace_id, name, invite_code_hash, created_at) VALUES (?, ?, ?, ?)')
+    .run(workspaceId, name, inviteCodeHash, createdAt);
+  return { workspace_id: workspaceId, name, invite_code_hash: inviteCodeHash, created_at: createdAt };
+}
+
+export function findWorkspaceByInviteCodeHash(store: Store, inviteCodeHash: string): WorkspaceRow | undefined {
+  return store
+    .prepare('SELECT * FROM workspaces WHERE invite_code_hash = ?')
+    .get(inviteCodeHash) as WorkspaceRow | undefined;
+}
+
+export function getWorkspace(store: Store, workspaceId: string): WorkspaceRow | undefined {
+  return store
+    .prepare('SELECT * FROM workspaces WHERE workspace_id = ?')
+    .get(workspaceId) as WorkspaceRow | undefined;
 }
 
 export function findPeerBySecretHash(store: Store, secretHash: string): PeerRow | undefined {

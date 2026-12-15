@@ -24,6 +24,7 @@ export interface PeerConnection {
   branch: string | null;
   headCommit: string | null;
   roles: string[];
+  workspaceId?: string;
   socket: WebSocket;
   send(frame: ServerFrame): void;
 }
@@ -101,6 +102,7 @@ export function attachLinkServer(server: Server, options: LinkServerOptions): We
       branch: null,
       headCommit: null,
       roles: [],
+      workspaceId: peer.workspace_id ?? 'default',
       socket,
       send: (frame) => {
         if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(frame));
