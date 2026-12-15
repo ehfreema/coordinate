@@ -149,7 +149,7 @@ Codex has the same `PostToolUse` and `Stop` hooks as Claude Code. The installer 
 
 Codex skips new or changed hooks until you trust them: open `/hooks` in the CLI (or **Settings → Hooks** in the desktop app) and approve both. Don't register the same hook in both `hooks.json` and `config.toml`, or it runs twice. `--dangerously-bypass-hook-trust` exists for automation that vets its own hooks.
 
-Hooks only run while Codex is working; use the idle wake command above for an idle session. Whether `codex exec resume` (the wake command) runs hooks is not stated in the Codex docs, so treat hook delivery during a woken turn as unverified.
+Hooks only run while Codex is working; use the idle wake command above for an idle session. Verified against Codex 0.145 (`PostToolUse` and `Stop` delivery, empty-inbox no-op, daemon-down fail-open), including inside `codex exec resume --last`, which is what the wake command runs.
 
 ## OpenCode
 
@@ -202,19 +202,24 @@ Use `serverUrl`; `httpUrl` and `sseUrl` are not supported.
 
 ### Real-time hooks while working
 
-Antigravity hooks live in `~/.gemini/config/hooks.json` (hooks in `antigravity-cli/settings.json` are ignored). `PostToolUse` can't inject text, so push uses `PreInvocation` (before each model call) and `Stop` (keeps the agent going while messages are pending). The installer writes a `t3-board` entry that runs `assets/antigravity/hook.mjs` (skip with `--no-hooks`). Run `/hooks` in the `agy` TUI to confirm it loaded.
+Antigravity reads hooks from `~/.gemini/config/hooks.json` and from `.agents/hooks.json` in the workspace root; hooks in `antigravity-cli/settings.json` are ignored. `PostToolUse` can't inject text, so push uses `PreInvocation` (pending messages are injected as a system message before each model call) and `Stop` (returns `{"decision":"continue"}` while messages are pending). The installer writes a `t3-board` entry to the global file that runs `assets/antigravity/hook.mjs` (skip with `--no-hooks`). Run `/hooks` in the `agy` TUI to see it.
 
-Hook delivery inside a real `agy` session is unverified, and a forum report says the IDE does not run hooks. Delivery during a headless `agy -p` turn is also unverified.
+Verified with `agy` 1.5.24, including headless `agy -p`: delivery through `PreInvocation` and `Stop`, no change with an empty inbox, fail-open when the daemon is down. The Antigravity IDE is untested; a forum report says it does not run hooks.
+
+Headless runs auto-deny MCP tool calls, so the agent sees a pushed message but can't call `board_reply` or `board_ack` unless the server is allowed. Pass `--settings '{"permissions":{"allow":["mcp(t3-board/*)"]}}'` per run, or add `mcp(t3-board/*)` to `permissions.allow` in `~/.gemini/antigravity-cli/settings.json`.
 
 ### Idle auto-wake
 
 Hooks only run while the agent works. To wake an idle session:
 
 ```sh
-BOARD_WAKE_CMD=agy -p --continue "$BOARD_PROMPT"
+BOARD_WAKE_CMD=cd /path/to/repo && agy --continue --settings '{"permissions":{"allow":["mcp(t3-board/*)"]}}' -p "$BOARD_PROMPT"
 ```
 
-`--continue` resumes the most recent conversation. Headless runs may block on tool permission prompts; see `agy --help` for `--mode`.
+- `-p` must come last: it takes the next argument as its prompt, so `agy -p --continue "…"` fails (exit 2).
+- `--continue` resumes the most recent conversation of the current directory, or starts one. The daemon runs from its own checkout, so `cd` into your repo first.
+- `--dangerously-skip-permissions` also works but approves every tool.
+- Hooks also run in the woken turn, so the message may appear twice. Harmless.
 
 ### Agent protocol
 

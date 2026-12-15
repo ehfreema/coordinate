@@ -29,8 +29,12 @@ export function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
+/** hook.js's own default port; harnesses don't pass BOARD_CLIENT_PORT to hooks, so any other port is baked in. */
+const DEFAULT_HOOK_PORT = 4321;
+
 export function hookCommand(ctx: WireContext, mode: string): string {
-  return `${shellQuote(ctx.nodeBin)} ${shellQuote(ctx.hookScript)} --mode ${mode}`;
+  const port = ctx.port === DEFAULT_HOOK_PORT ? '' : ` --port ${ctx.port}`;
+  return `${shellQuote(ctx.nodeBin)} ${shellQuote(ctx.hookScript)} --mode ${mode}${port}`;
 }
 
 /** Matches a Coordinate hook command regardless of node/checkout path; captures the mode. */

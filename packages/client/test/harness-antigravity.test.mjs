@@ -93,7 +93,11 @@ describe('Antigravity adapter', () => {
     assert.equal(hooks.PostToolUse, undefined);
     assert.ok(logs.some((l) => l.startsWith('  ✓') && l.includes('Registered MCP')));
     assert.ok(logs.some((l) => l.startsWith('  ✓') && l.includes('hooks')));
-    assert.ok(logs.some((l) => l.includes('BOARD_WAKE_CMD=agy -p --continue "$BOARD_PROMPT"')));
+    const wake = logs.find((l) => l.includes('BOARD_WAKE_CMD='));
+    assert.ok(wake.includes(`BOARD_WAKE_CMD=cd /path/to/repo && agy --continue --settings '{"permissions":{"allow":["mcp(t3-board/*)"]}}' -p "$BOARD_PROMPT"`), wake);
+    // agy rejects `-p --continue "<prompt>"` (exit 2: -p swallows --continue as its prompt), so -p must be last.
+    assert.match(wake, /-p "\$BOARD_PROMPT"/);
+    assert.doesNotMatch(wake, /-p --/);
     assert.deepEqual(backups(), []);
   });
 

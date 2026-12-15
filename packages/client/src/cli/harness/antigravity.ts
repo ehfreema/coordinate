@@ -7,13 +7,16 @@ import type { HarnessAdapter, WireContext } from './types.js';
 const T = 10_000;
 const SERVER = 't3-board';
 const HOOK_NAME = 't3-board';
-const WAKE = 'agy -p --continue "$BOARD_PROMPT"';
+// `-p` takes the next argument as its prompt, so it must come last. Headless runs auto-deny MCP calls
+// unless allowed; `--settings` scopes the allow-rule to this run and to our server only.
+const WAKE = `cd /path/to/repo && agy --continue --settings '{"permissions":{"allow":["mcp(${SERVER}/*)"]}}' -p "$BOARD_PROMPT"`;
 
 /*
  * Antigravity (IDE + `agy` CLI) shares one global config dir, ~/.gemini/config/:
  *   mcp_config.json  MCP servers; remote Streamable HTTP uses `serverUrl` (`httpUrl`/`sseUrl` are unsupported)
  *   hooks.json       hooks; { "<name>": { PreInvocation: [...], Stop: [...] } }. ~/.gemini/antigravity-cli/settings.json is NOT read for hooks.
  * PostToolUse hooks cannot inject text (only overwriteResult), so push uses PreInvocation (injectSteps) and Stop (decision "continue").
+ * `--continue` resumes the most recent conversation of the current directory, hence the `cd` in the wake command.
  */
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -213,6 +216,6 @@ export const adapter: HarnessAdapter = {
     const config = join(gemini, 'config');
     await wireMcp(ctx, join(config, 'mcp_config.json'), hasCli);
     if (!ctx.noHooks) await wireHooks(ctx, join(config, 'hooks.json'));
-    if (hasCli) ctx.log(`  ! Antigravity idle wake needs BOARD_WAKE_CMD=${WAKE}`);
+    if (hasCli) ctx.log(`  ! Antigravity idle wake needs BOARD_WAKE_CMD=${WAKE} (with your repo path)`);
   },
 };

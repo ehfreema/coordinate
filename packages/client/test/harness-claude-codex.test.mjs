@@ -101,6 +101,18 @@ for (const s of SUITES) {
       assert.equal(command, `'/n o/node' '/opt/my dir/it'\\''s/cli/hook.js' --mode ${s.modes[1]}`);
     });
 
+    test('a non-default port is baked into the hook command and updated in place', async () => {
+      await s.adapter.wire(makeCtx({ port: 4777, mcpUrl: 'http://127.0.0.1:4777/mcp' }));
+      for (const [event, mode] of [['PostToolUse', s.modes[0]], ['Stop', s.modes[1]]]) {
+        assert.equal(read(s.dir, s.file).hooks[event][0].hooks[0].command, `${cmd(mode)} --port 4777`);
+      }
+      await s.adapter.wire(makeCtx());
+      const cfg = read(s.dir, s.file);
+      assert.equal(cfg.hooks.Stop.length, 1);
+      assert.deepEqual(cfg.hooks.Stop[0].hooks, [{ type: 'command', command: cmd(s.modes[1]) }]);
+      assert.equal(cfg.hooks.PostToolUse[0].hooks.length, 1);
+    });
+
     test('merges without clobbering other settings or hooks; backs up with mode preserved', async () => {
       const original = {
         theme: 'dark',
