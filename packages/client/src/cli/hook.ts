@@ -11,15 +11,18 @@ import { pathToFileURL } from 'node:url';
  * exits 0 with no stdout.
  */
 
-export type HookMode = 'claude-post-tool' | 'claude-stop' | 'plain';
+export type HookMode = 'claude-post-tool' | 'claude-stop' | 'codex-post-tool' | 'codex-stop' | 'plain';
 
 export function formatHookOutput(mode: HookMode, formatted: string): string {
   switch (mode) {
+    // Codex hooks use the same PostToolUse/Stop output contract as Claude Code.
     case 'claude-post-tool':
+    case 'codex-post-tool':
       return JSON.stringify({
         hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: formatted },
       });
     case 'claude-stop':
+    case 'codex-stop':
       return JSON.stringify({ decision: 'block', reason: formatted });
     case 'plain':
       return formatted;
@@ -33,7 +36,13 @@ interface HookOptions {
 }
 
 function isHookMode(value: string): value is HookMode {
-  return value === 'claude-post-tool' || value === 'claude-stop' || value === 'plain';
+  return (
+    value === 'claude-post-tool' ||
+    value === 'claude-stop' ||
+    value === 'codex-post-tool' ||
+    value === 'codex-stop' ||
+    value === 'plain'
+  );
 }
 
 function parsePort(value: string | undefined): number | undefined {

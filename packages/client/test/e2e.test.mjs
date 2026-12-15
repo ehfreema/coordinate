@@ -1594,6 +1594,9 @@ describe('PushWakeAdapter + formatPushPrompt + formatHookOutput', () => {
         hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'hello' },
       }),
     );
+    for (const [codex, claude] of [['codex-post-tool', 'claude-post-tool'], ['codex-stop', 'claude-stop']]) {
+      assert.equal(formatHookOutput(codex, 'x'), formatHookOutput(claude, 'x'), `${codex} matches ${claude}`);
+    }
     assert.deepEqual(JSON.parse(formatHookOutput('claude-stop', 'stop reason')), {
       decision: 'block',
       reason: 'stop reason',
