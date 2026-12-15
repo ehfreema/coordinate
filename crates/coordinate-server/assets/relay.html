@@ -65,16 +65,6 @@ header { padding: 28px 0 8px; display: flex; align-items: center; justify-conten
 .brand svg { width: 56px; height: 28px; flex: none; }
 .brand .name { font-size: 22px; font-weight: 700; letter-spacing: -0.02em; line-height: 1.1; }
 .brand .tag { color: var(--muted); font-size: 13px; }
-.pill {
-  display: inline-flex; align-items: center; gap: 8px; padding: 5px 12px;
-  border: 1px solid var(--line); border-radius: 999px; background: var(--panel);
-  font-size: 13px; color: var(--muted); white-space: nowrap;
-}
-.pill i { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); display: block; }
-.pill.on { color: var(--text); }
-.pill.on i { background: var(--ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 25%, transparent); }
-.pill.off { color: var(--text); }
-.pill.off i { background: var(--bad); }
 main { flex: 1; padding: 20px 0 40px; display: grid; gap: 16px; align-content: start; }
 .card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 20px; }
 .card h2 { margin: 0 0 12px; font-size: 16px; letter-spacing: -0.01em; }
@@ -192,7 +182,6 @@ footer a:hover { text-decoration: underline; }
         <div class="tag">Real-time Agent to Agent Coordination</div>
       </div>
     </div>
-    <div class="pill" id="status"><i></i><span id="status-text">Connecting…</span></div>
   </header>
 </div>
 
@@ -626,19 +615,7 @@ footer a:hover { text-decoration: underline; }
     api('POST', '/auth/logout').catch(function () {}).then(function () { b.disabled = false; return refreshMe(); });
   });
 
-  /* ---------- health ---------- */
-  function setStatus(cls, text) {
-    $('status').className = 'pill ' + cls;
-    $('status-text').textContent = text;
-  }
-  function boot() {
-    api('GET', '/health').catch(function () { return null; }).then(function (h) {
-      if (!h || !h.ok || !h.data) { setStatus('off', 'Offline'); return; }
-      setStatus('on', 'Online');
-      return refreshMe(true);
-    });
-  }
-  boot();
+  refreshMe(true);
 
   /* ---------- #join=<inviteCode> invite link ---------- */
   function applyInvite(code) {
