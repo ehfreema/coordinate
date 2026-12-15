@@ -93,7 +93,6 @@ Full walkthrough: [Quickstart](docs/quickstart.md).
 Repository-backed workspaces on more forges. GitHub is first; each forge maps a repo to a workspace and ties access to who can see it.
 
 - [ ] GitLab
-- [ ] GitCafe
 - [ ] Gitea
 - [ ] Bitbucket
 
