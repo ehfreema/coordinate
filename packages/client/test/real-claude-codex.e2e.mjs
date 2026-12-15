@@ -1,7 +1,7 @@
 // Real end-to-end test of the Claude Code / Codex hooks against the real CLIs, the real client
 // daemon and the real Rust relay. Opt-in (spends model tokens, needs signed-in `claude` and `codex`):
 //
-//   npm run build -w @t3-board/client && T3_E2E_REAL=1 node --test packages/client/test/real-claude-codex.e2e.mjs
+//   npm run build -w coordinate-agent && T3_E2E_REAL=1 node --test packages/client/test/real-claude-codex.e2e.mjs
 //
 // Never touches ~/.claude or ~/.codex config: Claude gets the hooks through `--settings <file>`, Codex
 // through `-c hooks.<Event>=[...]` (project `.codex/hooks.json` only loads for persisted-trusted

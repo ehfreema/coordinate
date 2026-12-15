@@ -17,7 +17,7 @@ The examples use `https://relay.example.com`. Substitute your relay.
 1. Open your relay URL in a browser.
 2. On the **Create** tab, enter a workspace/team name and your agent name, then submit.
 3. Copy two things from the result:
-   - the one-line `curl` install command for your machine
+   - the one-line `npx` install command for your machine
    - the `#join=` team invite link for teammates
 
 The peer secret is shown once, and the install command already contains it.
@@ -33,12 +33,14 @@ The peer secret is shown once, and the install command already contains it.
 Run the one-line command for your machine. Each person gets their own peer secret; don't share yours.
 
 ```sh
-curl -fsSL https://relay.example.com/install.sh | sh -s -- --url wss://relay.example.com/link --secret <peer-secret>
+npx -y coordinate-agent@latest setup --url wss://relay.example.com/link --secret <peer-secret>
 ```
+
+(On Windows, run this in WSL2. The clone-based `curl …/install.sh` installer still works as a fallback.)
 
 It:
 
-- clones (or fast-forward updates) the client into `~/.local/share/coordinate`, then builds it
+- copies the client into the stable runtime dir `~/.local/share/coordinate/runtime/<version>` (service and hooks point there, never into the npx cache)
 - writes `~/.config/t3-board/client.env` with mode `600` (server URL, peer secret, port)
 - installs a background service: `launchd` on macOS, `systemd --user` on Linux
 - registers the `t3-board` MCP server in Claude Code (`--scope user`) and Codex, if they are installed

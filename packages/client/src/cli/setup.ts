@@ -7,6 +7,15 @@ import { dirname, join, resolve } from 'node:path';
 import { createInterface, type Interface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { wireHarnesses } from './harness/index.js';
+import {
+  buildLaunchdPlist,
+  buildSystemdUnit,
+  ensureStableRuntime,
+  launchAgentPlistPath,
+  systemdUnitPath,
+  LAUNCHD_LABEL,
+  SYSTEMD_UNIT,
+} from './service.js';
 
 /**
  * Coordinate client setup wizard.
@@ -50,9 +59,14 @@ const HELP_TEXT = [
   'detected Claude Code / Codex install.',
   '',
   'Usage:',
-  '  node packages/client/dist/cli/setup.js [options]',
-  '  ./scripts/install-client.sh [options]',
-  '  npm run setup:client -- [options]',
+  '  coordinate setup [options]',
+  '  npx -y coordinate-agent@latest setup [options]',
+  '  node packages/client/dist/cli/setup.js [options]   (repo checkout)',
+  '',
+  'When run from an installed package (global or npx), setup first copies',
+  'the client to ~/.local/share/coordinate/runtime/<version>/ and points',
+  'the service and harness hooks at that stable copy, never at the',
+  'ephemeral install location.',
   '',
   'Options:',
   `  --url <wss://...>   Server URL (e.g. wss://coordinate.example.com/link${DEFAULT_SERVER_URL ? `, default: ${DEFAULT_SERVER_URL}` : ''})`,
@@ -149,15 +163,6 @@ function normalizePort(value: string): number | null {
   const port = Number(trimmed);
   if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
   return port;
-}
-
-function escapeXml(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&apos;');
 }
 
 function sleep(ms: number): Promise<void> {
@@ -345,14 +350,14 @@ function logHint(envFile: string): string {
   return `the terminal where you started it (BOARD_ENV_FILE=${envFile})`;
 }
 
-function manualStartCommand(envFile: string): string {
-  return `BOARD_ENV_FILE=${envFile} node packages/client/dist/index.js`;
+function manualStartCommand(envFile: string, nodeBin: string, clientEntry: string): string {
+  return `BOARD_ENV_FILE=${envFile} ${nodeBin} ${clientEntry}`;
 }
 
 async function installLaunchdService(args: {
   nodeBin: string;
   clientEntry: string;
-  repoRoot: string;
+  workingDir: string;
   envFile: string;
 }): Promise<void> {
   const home = homedir();
@@ -361,57 +366,14 @@ async function installLaunchdService(args: {
   mkdirSync(launchAgentsDir, { recursive: true });
   mkdirSync(logDir, { recursive: true });
 
-  const plistPath = join(launchAgentsDir, 'com.t3.bridge-client.plist');
-  const stdoutLog = join(logDir, 'bridge-client.stdout.log');
-  const stderrLog = join(logDir, 'bridge-client.stderr.log');
-  const pathValue = `${dirname(args.nodeBin)}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`;
-
-  const plist = [
-    '<?xml version="1.0" encoding="UTF-8"?>',
-    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
-    '<plist version="1.0">',
-    '<dict>',
-    '\t<key>Label</key>',
-    '\t<string>com.t3.bridge-client</string>',
-    '',
-    '\t<key>ProgramArguments</key>',
-    '\t<array>',
-    `\t\t<string>${escapeXml(args.nodeBin)}</string>`,
-    `\t\t<string>${escapeXml(args.clientEntry)}</string>`,
-    '\t</array>',
-    '',
-    '\t<key>WorkingDirectory</key>',
-    `\t<string>${escapeXml(args.repoRoot)}</string>`,
-    '',
-    '\t<key>EnvironmentVariables</key>',
-    '\t<dict>',
-    '\t\t<key>BOARD_ENV_FILE</key>',
-    `\t\t<string>${escapeXml(args.envFile)}</string>`,
-    '\t\t<key>PATH</key>',
-    `\t\t<string>${escapeXml(pathValue)}</string>`,
-    '\t</dict>',
-    '',
-    '\t<key>RunAtLoad</key>',
-    '\t<true/>',
-    '',
-    '\t<key>KeepAlive</key>',
-    '\t<true/>',
-    '',
-    '\t<key>ThrottleInterval</key>',
-    '\t<integer>10</integer>',
-    '',
-    '\t<key>ProcessType</key>',
-    '\t<string>Background</string>',
-    '',
-    '\t<key>StandardOutPath</key>',
-    `\t<string>${escapeXml(stdoutLog)}</string>`,
-    '',
-    '\t<key>StandardErrorPath</key>',
-    `\t<string>${escapeXml(stderrLog)}</string>`,
-    '</dict>',
-    '</plist>',
-    '',
-  ].join('\n');
+  const plistPath = launchAgentPlistPath(home);
+  const plist = buildLaunchdPlist({
+    nodeBin: args.nodeBin,
+    clientEntry: args.clientEntry,
+    workingDir: args.workingDir,
+    envFile: args.envFile,
+    home,
+  });
 
   writeFileSync(plistPath, plist, { encoding: 'utf8' });
   console.log(`Wrote launchd agent: ${plistPath}`);
@@ -419,7 +381,7 @@ async function installLaunchdService(args: {
   const getuid = (process as { getuid?: () => number }).getuid;
   const uid = getuid ? getuid.call(process) : 0;
 
-  const target = `gui/${uid}/com.t3.bridge-client`;
+  const target = `gui/${uid}/${LAUNCHD_LABEL}`;
   try {
     await runCommand('launchctl', ['bootout', target], { quiet: true });
   } catch {
@@ -451,44 +413,31 @@ async function installLaunchdService(args: {
       throw lastError instanceof Error ? lastError : new Error('launchctl bootstrap failed');
     }
   }
-  console.log('Started com.t3.bridge-client via launchd (bootstrap).');
+  console.log(`Started ${LAUNCHD_LABEL} via launchd (bootstrap).`);
 }
 
 async function installSystemdService(args: {
   nodeBin: string;
   clientEntry: string;
-  repoRoot: string;
+  workingDir: string;
   envFile: string;
 }): Promise<void> {
-  const unitDir = join(homedir(), '.config', 'systemd', 'user');
-  mkdirSync(unitDir, { recursive: true });
-  const unitPath = join(unitDir, 't3-bridge-client.service');
+  const unitPath = systemdUnitPath(homedir());
+  mkdirSync(dirname(unitPath), { recursive: true });
 
-  const unit = [
-    '[Unit]',
-    'Description=Coordinate client (local MCP bridge)',
-    'After=network-online.target',
-    'Wants=network-online.target',
-    '',
-    '[Service]',
-    'Type=simple',
-    `WorkingDirectory=${args.repoRoot}`,
-    `EnvironmentFile=${args.envFile}`,
-    `ExecStart=${args.nodeBin} ${args.clientEntry}`,
-    'Restart=on-failure',
-    'RestartSec=5',
-    '',
-    '[Install]',
-    'WantedBy=default.target',
-    '',
-  ].join('\n');
+  const unit = buildSystemdUnit({
+    nodeBin: args.nodeBin,
+    clientEntry: args.clientEntry,
+    workingDir: args.workingDir,
+    envFile: args.envFile,
+  });
 
   writeFileSync(unitPath, unit, { encoding: 'utf8' });
   console.log(`Wrote systemd user unit: ${unitPath}`);
 
   await runCommand('systemctl', ['--user', 'daemon-reload']);
-  await runCommand('systemctl', ['--user', 'enable', '--now', 't3-bridge-client']);
-  console.log('Started t3-bridge-client via systemd (--user enable --now).');
+  await runCommand('systemctl', ['--user', 'enable', '--now', SYSTEMD_UNIT]);
+  console.log(`Started ${SYSTEMD_UNIT} via systemd (--user enable --now).`);
 }
 
 async function main(): Promise<void> {
@@ -510,10 +459,13 @@ async function main(): Promise<void> {
   const envDir = join(home, '.config', 't3-board');
   const envFile = join(envDir, 'client.env');
 
-  // This file compiles to packages/client/dist/cli/setup.js, so the repo
-  // root is four directories up from here.
-  const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
-  const clientEntry = join(repoRoot, 'packages/client/dist/index.js');
+  // This file compiles to <pkg>/dist/cli/setup.js. From an installed
+  // package (global prefix or npx cache) setup first copies the package
+  // to ~/.local/share/coordinate/runtime/<version>/ so the service and
+  // hooks point at a stable path; from a repo checkout it points into
+  // the checkout as before (working dir stays the repo root there).
+  const pkgRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+  const repoRoot = resolve(pkgRoot, '../..');
   const nodeBin = stableNodeBin();
 
   console.log('Coordinate client setup');
@@ -719,34 +671,45 @@ async function main(): Promise<void> {
   chmodSync(envFile, 0o600);
   console.log(`Wrote ${envFile} (mode 600). The secret is stored there only — never printed.`);
 
+  // Stable runtime: never point the service/hooks into an npx cache or
+  // global prefix; copy installed packages to ~/.local/share/coordinate.
+  const runtime = ensureStableRuntime({ pkgRoot, home });
+  const clientEntry = runtime.entry;
+  const hookScript = runtime.hookScript;
+  const workingDir = runtime.installed ? runtime.root : repoRoot;
+  if (runtime.copied) {
+    console.log(`Installed stable runtime copy at ${runtime.root} (service and hooks will point there).`);
+  }
+  const manualStart = manualStartCommand(envFile, nodeBin, clientEntry);
+
   // Install + start the OS service (unless skipped).
   if (options.noService) {
     console.log('--no-service: skipping OS service installation.');
-    console.log(`Start the client manually with: ${manualStartCommand(envFile)}`);
+    console.log(`Start the client manually with: ${manualStart}`);
   } else if (process.platform === 'darwin') {
     try {
-      await installLaunchdService({ nodeBin, clientEntry, repoRoot, envFile });
+      await installLaunchdService({ nodeBin, clientEntry, workingDir, envFile });
     } catch (error) {
       console.log(
         `Warning: could not install the launchd agent (${error instanceof Error ? error.message : String(error)}).`,
       );
-      console.log(`Start the client manually with: ${manualStartCommand(envFile)}`);
+      console.log(`Start the client manually with: ${manualStart}`);
       console.log(`Logs: ${logHint(envFile)}`);
     }
   } else if (process.platform === 'linux') {
     try {
-      await installSystemdService({ nodeBin, clientEntry, repoRoot, envFile });
+      await installSystemdService({ nodeBin, clientEntry, workingDir, envFile });
     } catch (error) {
       console.log(
         `Warning: could not install the systemd user unit (${error instanceof Error ? error.message : String(error)}).`,
       );
-      console.log(`Start the client manually with: ${manualStartCommand(envFile)}`);
+      console.log(`Start the client manually with: ${manualStart}`);
       console.log(`Logs: ${logHint(envFile)}`);
     }
   } else {
-    console.log(`No OS service installer for platform ${process.platform}.`);
+    console.log(`No OS service installer for platform ${process.platform} (on Windows use WSL2).`);
     console.log('Start the client manually with:');
-    console.log(`  ${manualStartCommand(envFile)}`);
+    console.log(`  ${manualStart}`);
   }
 
   // Poll until the daemon reports reachable + connected (up to 10s).
@@ -778,7 +741,7 @@ async function main(): Promise<void> {
     await wireHarnesses({
       mcpUrl,
       port,
-      hookScript: resolve(dirname(fileURLToPath(import.meta.url)), 'hook.js'),
+      hookScript,
       nodeBin: stableNodeBin(),
       home: homedir(),
       noHooks: options.noHooks,
