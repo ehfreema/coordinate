@@ -34,6 +34,8 @@ pub mod codes {
     pub const UPDATE_REQUIRED: &str = "UPDATE_REQUIRED";
     pub const UNKNOWN_METHOD: &str = "UNKNOWN_METHOD";
     pub const RPC_FAILED: &str = "RPC_FAILED";
+    /// The peer's owner lost access to the GitHub repository behind its workspace.
+    pub const ACCESS_REVOKED: &str = "ACCESS_REVOKED";
 }
 
 pub fn is_message_type(value: &str) -> bool {

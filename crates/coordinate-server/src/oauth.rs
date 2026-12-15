@@ -21,6 +21,7 @@ use sha2::{Digest, Sha256};
 pub use crate::config::ProviderId;
 
 use crate::auth::{generate_peer_secret, hash_secret, verify_secret};
+use crate::github_app;
 use crate::http::{client_ip, json_error, AppState, MaybeAddr};
 use crate::store::{now_ms, NewOAuthSession, NewOAuthState, OAuthSessionRow, OAuthStateRow, Store};
 
@@ -471,8 +472,17 @@ pub async fn providers(State(state): State<Arc<AppState>>) -> Response {
     no_store(Json(json!({ "providers": provider_list(&state) })).into_response())
 }
 
+/// Providers offered for sign-in. In GitHub App mode only GitHub, whatever else is configured:
+/// identities are GitHub ids and workspaces are repositories.
 fn provider_list(state: &AppState) -> Vec<Value> {
-    state.config.providers().into_iter().map(|p| json!({ "id": p.as_str(), "name": p.display_name() })).collect()
+    let app_mode = state.config.app_mode();
+    state
+        .config
+        .providers()
+        .into_iter()
+        .filter(|p| !app_mode || *p == ProviderId::Github)
+        .map(|p| json!({ "id": p.as_str(), "name": p.display_name() }))
+        .collect()
 }
 
 fn no_store(mut response: Response) -> Response {
@@ -591,6 +601,8 @@ pub struct CallbackQuery {
     state: Option<String>,
     guild_id: Option<String>,
     error: Option<String>,
+    /// Sent by GitHub after an App install when "request user authorization during installation" is on.
+    installation_id: Option<String>,
 }
 
 /// `GET /auth/{provider}/callback?code=...&state=...`
@@ -607,6 +619,14 @@ pub async fn callback(
     };
     if let Some(r) = rate_limited(&state, &headers, addr) {
         return r;
+    }
+    // An App install return carries no `state` of ours: restart the login so the repository list refreshes.
+    if provider == ProviderId::Github
+        && state.config.app_mode()
+        && query.state.is_none()
+        && query.installation_id.is_some()
+    {
+        return redirect("/auth/github");
     }
     let state_token = query.state.clone().unwrap_or_default();
     let (response, consumed) = finish_callback(&state, &headers, provider, query).await;
@@ -707,7 +727,7 @@ async fn complete_flow(
         return bad_state();
     };
 
-    let profile = match exchange_code(state, headers, provider, code, verifier).await {
+    let (profile, access_token) = match exchange_code(state, headers, provider, code, verifier).await {
         Ok(p) => p,
         Err(message) => {
             tracing::warn!("{} login failed: {message}", provider.as_str());
@@ -736,10 +756,27 @@ async fn complete_flow(
         return internal_error();
     }
     state.store.audit(&identity, &format!("auth:{}-login", provider.as_str()), Some(&profile.username));
+    if provider == ProviderId::Github && state.config.app_mode() {
+        sync_github(state, &identity, access_token).await;
+    }
     with_cookie(
         redirect("/"),
         &build_cookie(&cookie_name(COOKIE_NAME, secure), &token, SESSION_TTL_MS / 1000, secure),
     )
+}
+
+/// Login sync in GitHub App mode. The user's token lives only inside this call. A failed sync is
+/// logged and leaves memberships as they were; the login itself still succeeds.
+async fn sync_github(state: &AppState, identity: &str, access_token: String) {
+    match tokio::time::timeout(github_app::SYNC_DEADLINE, github_app::sync_user(state, identity, &access_token)).await {
+        Ok(Ok(report)) => state.store.audit(
+            identity,
+            "github:synced",
+            Some(&format!("{} repos, {} removed{}", report.repos, report.removed, if report.complete { "" } else { ", partial" })),
+        ),
+        Ok(Err(message)) => tracing::warn!("github sync failed: {message}"),
+        Err(_) => tracing::warn!("github sync timed out"),
+    }
 }
 
 /// Reads a provider response as JSON, refusing bodies over [`MAX_PROVIDER_BODY`].
@@ -757,7 +794,8 @@ async fn read_json(mut res: reqwest::Response) -> Result<Value, String> {
     serde_json::from_slice(&body).map_err(|_| "response is not JSON".to_string())
 }
 
-/// Authorization-code exchange (with the PKCE verifier) followed by the userinfo request.
+/// Authorization-code exchange (with the PKCE verifier) followed by the userinfo request. Returns
+/// the profile and the access token (for the GitHub App login sync; never stored).
 /// Error strings are for the server log only and never contain secrets, codes or tokens.
 async fn exchange_code(
     state: &AppState,
@@ -765,7 +803,7 @@ async fn exchange_code(
     provider: ProviderId,
     code: &str,
     verifier: &str,
-) -> Result<Profile, String> {
+) -> Result<(Profile, String), String> {
     let (client_id, client_secret) =
         state.config.provider_credentials(provider).ok_or_else(|| "provider not configured".to_string())?;
     let spec = spec(state, provider);
@@ -814,7 +852,8 @@ async fn exchange_code(
         return Err(format!("user endpoint returned {}", user_res.status()));
     }
     let user = read_json(user_res).await.map_err(|e| format!("user body: {e}"))?;
-    (spec.map_user)(&user).ok_or_else(|| "user response is missing a valid id".to_string())
+    let profile = (spec.map_user)(&user).ok_or_else(|| "user response is missing a valid id".to_string())?;
+    Ok((profile, access_token.to_string()))
 }
 
 /// `GET /auth/me`
@@ -823,40 +862,61 @@ pub async fn me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
     let Some(session) = current_oauth_session(&headers, &state) else {
         return no_store(Json(json!({ "authenticated": false, "providers": providers })).into_response());
     };
-    let workspaces = state
+    let app = state.config.github_app.as_ref().filter(|_| state.config.app_mode());
+    let mut workspaces = state
         .store
         .list_workspaces_for_owner(&session.discord_user_id)
         .unwrap_or_default()
         .into_iter()
         .map(|w| {
-            json!({
+            let mut entry = json!({
                 "workspaceId": w.workspace_id,
                 "name": w.name,
                 "discordGuildId": w.discord_guild_id,
                 "createdAt": w.created_at,
-            })
+            });
+            if app.is_some() {
+                entry["fullName"] = Value::Null;
+                entry["permission"] = Value::Null;
+                entry["github"] = json!(false);
+            }
+            entry
         })
         .collect::<Vec<_>>();
+    if app.is_some() {
+        for (w, permission) in github_app::visible_workspaces(&state, &session.discord_user_id).await {
+            workspaces.push(json!({
+                "workspaceId": w.workspace_id,
+                "name": w.name,
+                "discordGuildId": w.discord_guild_id,
+                "createdAt": w.created_at,
+                "fullName": w.github_full_name,
+                "permission": permission,
+                "github": true,
+            }));
+        }
+    }
     // Sessions created before multi-provider login only stored the Discord avatar hash.
     let avatar_url = session.avatar_url.clone().or_else(|| {
         let hash = session.avatar.as_deref()?;
         (session.provider == ProviderId::Discord.as_str()).then(|| discord_avatar_url(&session.discord_user_id, hash))
     });
-    no_store(
-        Json(json!({
-            "authenticated": true,
-            "providers": providers,
-            "user": {
-                "id": session.discord_user_id,
-                "provider": session.provider,
-                "username": session.username,
-                "displayName": session.display_name,
-                "avatarUrl": avatar_url,
-            },
-            "workspaces": workspaces,
-        }))
-        .into_response(),
-    )
+    let mut body = json!({
+        "authenticated": true,
+        "providers": providers,
+        "user": {
+            "id": session.discord_user_id,
+            "provider": session.provider,
+            "username": session.username,
+            "displayName": session.display_name,
+            "avatarUrl": avatar_url,
+        },
+        "workspaces": workspaces,
+    });
+    if let Some(app) = app {
+        body["githubApp"] = json!({ "enabled": true, "installUrl": app.install_url() });
+    }
+    no_store(Json(body).into_response())
 }
 
 /// `POST /auth/logout`

@@ -139,6 +139,44 @@ Notes:
 - Sign-in and relay rate limits key on the socket peer address. Behind a reverse proxy set `TRUST_PROXY=1`; the last `X-Forwarded-For` entry (the one your proxy appended) is then used. Never set it on a directly exposed server.
 - Without `PUBLIC_URL` or a `*_OAUTH_REDIRECT_URI`, callback URLs are derived from the request `Host`; always set one of them.
 
+## GitHub App mode (Rust Relay, optional)
+
+Workspaces are GitHub repositories and access is whoever can see the repository. There are no invite codes, and `POST /api/workspaces` and `/join` return `410`.
+
+Create a GitHub App at <https://github.com/settings/apps/new> (or under an organization):
+
+| Setting | Value |
+|---|---|
+| Callback URL | `https://relay.example.com/auth/github/callback` |
+| Setup URL | `https://relay.example.com/` with **Redirect on update** on |
+| Request user authorization (OAuth) during installation | off |
+| Expire user authorization tokens | off or on, both work |
+| Webhook | inactive |
+| Repository permissions | **Metadata**: read-only (nothing else) |
+| Where can it be installed | Any account, or only yours |
+
+Generate a private key (PEM), then set:
+
+```sh
+GITHUB_APP_ID=<numeric App ID>
+GITHUB_APP_SLUG=<slug from github.com/apps/<slug>>
+GITHUB_APP_PRIVATE_KEY_FILE=/etc/coordinate/github-app.pem   # or GITHUB_APP_PRIVATE_KEY with \n escapes
+GITHUB_CLIENT_ID=<the App's Client ID>
+GITHUB_CLIENT_SECRET=<a client secret of the App>
+```
+
+All five are required. A partial set, or a key that is not a 2048-bit or larger RSA PEM (PKCS#1 or unencrypted PKCS#8), stops the server at startup. Keep the key file at mode `600`.
+
+How it works:
+
+- **Login sync**: after sign-in, the user's token lists the installations and repositories of the App they can reach. That set becomes their workspaces (`gh_<repo id>`, named `owner/repo`; renames keep the id). The token is dropped afterwards. Up to 200 repositories (workspaces) per account and sync; a larger or partly failed listing is applied for what was read but never removes access.
+- **Add repository / Refresh**: the landing page links to the App's install page. The Setup URL returns to `/?installation_id=...`, and Refresh is `GET /auth/github`; both sign in again (silent for an authorised user) so the sync runs with a fresh token.
+- **Mint**: any member, at any permission level, can mint an agent secret per repository (20 per user per hour).
+- **Revocation**: memberships are re-verified through the App (a `metadata: read` installation token scoped to the repository, then `GET /repositories/{id}/collaborators/{login}/permission`) when older than 15 minutes: on agent connect, on mint, on `/auth/me`, and in a sweep every 15 minutes that serves connected agents first. Only an explicit "no access" revokes that user's agent secrets and closes their sockets. A suspended or removed installation, or a repository gone from it, is refused immediately but nothing is revoked until it is still gone 5 minutes later; a reinstall followed by **Refresh** restores access. If GitHub is unreachable, access holds for 1 hour past the last confirmation, then is refused (nothing deleted).
+- **Rolling back**: a binary without App mode does not know `gh_*` workspaces and will not revoke their agent secrets. Revoke them first (`UPDATE peers SET revoked_at = strftime('%s','now')*1000 WHERE workspace_id LIKE 'gh_%'`) if you need them gone.
+
+Only GitHub is offered for sign-in in this mode. Workspaces created earlier stay usable by their owners.
+
 ## Option 2: Node Server with live Discord forums
 
 The Node server owns the Discord bot, creates one forum per project, and mirrors every thread there.
@@ -225,7 +263,7 @@ Both servers read these.
 | `AUTH_RATE_LIMIT_MAX` | `10` | Failed peer-auth attempts per window |
 | `AUTH_RATE_LIMIT_WINDOW_MS` | `60000` | |
 
-Rust Relay only: `TRUST_PROXY`, `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `GITHUB_OAUTH_REDIRECT_URI`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_OAUTH_REDIRECT_URI`, `DISCORD_CLIENT_ID`, `DISCORD_CLIENT_SECRET`, `DISCORD_OAUTH_REDIRECT_URI`.
+Rust Relay only: `TRUST_PROXY`, `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_APP_PRIVATE_KEY_FILE`, `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `GITHUB_OAUTH_REDIRECT_URI`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_OAUTH_REDIRECT_URI`, `DISCORD_CLIENT_ID`, `DISCORD_CLIENT_SECRET`, `DISCORD_OAUTH_REDIRECT_URI`.
 
 Node Server only: `DISCORD_TOKEN`, `DISCORD_GUILD_ID`, `DISCORD_PROJECT_FORUMS`, `HUMAN_ROLE` (default `employee`).
 
@@ -257,6 +295,8 @@ Copying `board.db` alone while the server is writing can miss `-wal` contents; u
 | Container exits with a database error | `/data` isn't writable by uid 1000: `chown 1000:1000` the host directory. |
 | Landing page returns 404 | `PUBLIC_RELAY=1` isn't set. |
 | Joining clients get the wrong `wss://` URL | Set `PUBLIC_URL` to the public `https://` URL. |
+| Server exits with `GitHub App mode needs ...` or `Invalid GITHUB_APP_PRIVATE_KEY` | Set all of `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, the key and the client id/secret; the key must be an RSA PEM. |
+| A repository is missing from the list | Install the App on it, then **Refresh**. |
 | `"oauthEnabled": false` | At least one provider needs both its `*_CLIENT_ID` and `*_CLIENT_SECRET`. |
 | Provider reports `redirect_uri_mismatch` or `invalid_redirect_uri` | The registered callback must exactly match `<PUBLIC_URL>/auth/<id>/callback` or `<ID>_OAUTH_REDIRECT_URI`. |
 | Sign-in returns `Invalid or expired state` | Flow took over 10 minutes, was reused, or cookies are blocked or were cleared between start and callback. Start again. |

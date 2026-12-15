@@ -123,6 +123,11 @@ async fn run_socket(state: Arc<AppState>, socket: WebSocket, peer: PeerRow) {
         ));
     }
 
+    // ---- GitHub workspaces: the peer's owner must still have access to the repository.
+    if !crate::github_app::authorize_peer(&state, &peer).await {
+        send_and_close!(ServerFrame::error(codes::ACCESS_REVOKED, "Repository access revoked"));
+    }
+
     // ---- session setup
     let session_id = format!("ses_{}", Uuid::new_v4());
     let (tx, mut rx) = mpsc::unbounded_channel::<ServerFrame>();
@@ -142,7 +147,7 @@ async fn run_socket(state: Arc<AppState>, socket: WebSocket, peer: PeerRow) {
         tx,
     ));
 
-    let writer = tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
         while let Some(frame) = rx.recv().await {
             if sink.send(Message::Text(frame.to_json().into())).await.is_err() {
                 break;
@@ -160,11 +165,21 @@ async fn run_socket(state: Arc<AppState>, socket: WebSocket, peer: PeerRow) {
     });
     state.store.audit(&peer.display_name, "link:connected", Some(&format!("session {session_id}")));
     state.board.on_connect(&conn);
+    // Revoked between authentication and registration: the kick above would have missed this socket.
+    if state.store.get_peer(&peer.instance_id).ok().flatten().is_none_or(|p| p.revoked_at.is_some()) {
+        conn.send(ServerFrame::error(codes::ACCESS_REVOKED, "Repository access revoked"));
+        conn.kill.notify_one();
+    }
 
     // ---- message loop. RPCs run in their own tasks so a long `wait` never blocks the socket.
     let mut rpcs: JoinSet<()> = JoinSet::new();
+    let mut killed = false;
     loop {
         tokio::select! {
+            _ = conn.kill.notified() => {
+                killed = true;
+                break;
+            }
             msg = next_text(&mut stream) => {
                 let Some(text) = msg else { break };
                 match parse_client_frame(&text) {
@@ -203,5 +218,9 @@ async fn run_socket(state: Arc<AppState>, socket: WebSocket, peer: PeerRow) {
     state.board.on_disconnect(&conn);
     state.store.audit(&peer.display_name, "link:disconnected", Some(&format!("session {session_id}")));
     drop(conn);
+    if killed {
+        // Let the queued error frame out before the socket goes away.
+        let _ = tokio::time::timeout(Duration::from_millis(500), &mut writer).await;
+    }
     writer.abort();
 }

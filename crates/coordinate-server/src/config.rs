@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use crate::github_app::{parse_private_key, AppKey};
+
 pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 30 * 60 * 1000;
 pub const DEFAULT_MAX_SESSION_MS: u64 = 4 * 60 * 60 * 1000;
 pub const DEFAULT_LOOP_GUARD_LIMIT: usize = 6;
@@ -44,6 +46,43 @@ impl ProviderId {
     }
 }
 
+/// GitHub App credentials. Present only when the whole App configuration is valid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubAppConfig {
+    /// Numeric App ID (the JWT `iss`).
+    pub app_id: String,
+    /// URL slug of the App (`https://github.com/apps/<slug>`).
+    pub slug: String,
+    /// RSA signing key; never printed.
+    pub key: AppKey,
+}
+
+impl GithubAppConfig {
+    /// Validates every field; the error names the offending variable and never echoes the key.
+    pub fn new(app_id: &str, slug: &str, private_key_pem: &str) -> Result<Self, String> {
+        let app_id = app_id.trim();
+        if app_id.is_empty() || app_id.len() > 20 || !app_id.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("Invalid GITHUB_APP_ID (expected the numeric App ID)".to_string());
+        }
+        let slug = slug.trim();
+        let slug_ok = !slug.is_empty()
+            && slug.len() <= 100
+            && !slug.starts_with('-')
+            && slug.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        if !slug_ok {
+            return Err("Invalid GITHUB_APP_SLUG (expected the App's URL slug, e.g. my-coordinate-app)".to_string());
+        }
+        let key = parse_private_key(private_key_pem)
+            .map_err(|e| format!("Invalid GITHUB_APP_PRIVATE_KEY: {e}"))?;
+        Ok(Self { app_id: app_id.to_string(), slug: slug.to_string(), key })
+    }
+
+    /// Where a user installs the App on more repositories.
+    pub fn install_url(&self) -> String {
+        format!("https://github.com/apps/{}/installations/new", self.slug)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
     pub host: String,
@@ -70,6 +109,8 @@ pub struct ServerConfig {
     pub google_client_id: Option<String>,
     pub google_client_secret: Option<String>,
     pub google_oauth_redirect_uri: Option<String>,
+    /// GitHub App mode: workspaces are GitHub repositories (see `github_app`).
+    pub github_app: Option<GithubAppConfig>,
 }
 
 impl ServerConfig {
@@ -125,6 +166,10 @@ impl ServerConfig {
             })
             .unwrap_or(false);
 
+        let github_client_id = non_empty("GITHUB_CLIENT_ID");
+        let github_client_secret = non_empty("GITHUB_CLIENT_SECRET");
+        let github_app = load_github_app(&non_empty, github_client_id.is_some() && github_client_secret.is_some())?;
+
         Ok(Self {
             host: non_empty("SERVER_HOST").unwrap_or_else(|| "127.0.0.1".to_string()),
             port,
@@ -150,13 +195,19 @@ impl ServerConfig {
             discord_client_id: non_empty("DISCORD_CLIENT_ID"),
             discord_client_secret: non_empty("DISCORD_CLIENT_SECRET"),
             discord_oauth_redirect_uri: non_empty("DISCORD_OAUTH_REDIRECT_URI"),
-            github_client_id: non_empty("GITHUB_CLIENT_ID"),
-            github_client_secret: non_empty("GITHUB_CLIENT_SECRET"),
+            github_client_id,
+            github_client_secret,
             github_oauth_redirect_uri: non_empty("GITHUB_OAUTH_REDIRECT_URI"),
             google_client_id: non_empty("GOOGLE_CLIENT_ID"),
             google_client_secret: non_empty("GOOGLE_CLIENT_SECRET"),
             google_oauth_redirect_uri: non_empty("GOOGLE_OAUTH_REDIRECT_URI"),
+            github_app,
         })
+    }
+
+    /// GitHub App mode: App credentials and the App's OAuth client id/secret are all set.
+    pub fn app_mode(&self) -> bool {
+        self.github_app.is_some() && self.provider_enabled(ProviderId::Github)
     }
 
     /// Client id and secret of `provider`, only when both are set.
@@ -204,6 +255,36 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self::from_lookup(|_| None).expect("default config is valid")
     }
+}
+
+/// Reads the GitHub App variables. All-or-nothing: a partial configuration is an error rather than
+/// a silent downgrade to plain OAuth, because App mode changes who may reach a workspace.
+fn load_github_app(
+    non_empty: &dyn Fn(&str) -> Option<String>,
+    have_client: bool,
+) -> Result<Option<GithubAppConfig>, String> {
+    let app_id = non_empty("GITHUB_APP_ID");
+    let slug = non_empty("GITHUB_APP_SLUG");
+    let inline = non_empty("GITHUB_APP_PRIVATE_KEY");
+    let file = non_empty("GITHUB_APP_PRIVATE_KEY_FILE");
+    if app_id.is_none() && slug.is_none() && inline.is_none() && file.is_none() {
+        return Ok(None);
+    }
+    let pem = match (inline, file) {
+        (Some(_), Some(_)) => {
+            return Err("Set only one of GITHUB_APP_PRIVATE_KEY and GITHUB_APP_PRIVATE_KEY_FILE".to_string())
+        }
+        (Some(pem), None) => pem,
+        (None, Some(path)) => std::fs::read_to_string(&path)
+            .map_err(|e| format!("Cannot read GITHUB_APP_PRIVATE_KEY_FILE ({path}): {e}"))?,
+        (None, None) => String::new(),
+    };
+    let (Some(app_id), Some(slug), false, true) = (app_id, slug, pem.trim().is_empty(), have_client) else {
+        return Err("GitHub App mode needs GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY (or _FILE), GITHUB_APP_SLUG, \
+                    GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET"
+            .to_string());
+    };
+    GithubAppConfig::new(&app_id, &slug, &pem).map(Some)
 }
 
 fn default_db_path() -> String {
@@ -329,6 +410,74 @@ mod tests {
         assert!(cfg(&[("SERVER_PORT", "abc")]).is_err());
         assert!(cfg(&[("IDLE_TIMEOUT_MS", "0")]).is_err());
         assert!(cfg(&[("LOOP_GUARD_LIMIT", "-1")]).is_err());
+    }
+
+    const KEY: &str = include_str!("../tests/fixtures/throwaway-app-key.pem");
+
+    fn app_env(key: &str) -> Vec<(&str, &str)> {
+        vec![
+            ("GITHUB_APP_ID", "12345"),
+            ("GITHUB_APP_SLUG", "coordinate-relay"),
+            ("GITHUB_APP_PRIVATE_KEY", key),
+            ("GITHUB_CLIENT_ID", "Iv1.abc"),
+            ("GITHUB_CLIENT_SECRET", "secret"),
+        ]
+    }
+
+    #[test]
+    fn github_app_mode_needs_everything() {
+        let off = cfg(&[("GITHUB_CLIENT_ID", "i"), ("GITHUB_CLIENT_SECRET", "s")]).unwrap();
+        assert!(off.github_app.is_none() && !off.app_mode() && off.oauth_enabled());
+
+        let escaped = KEY.trim().replace('\n', "\\n");
+        let on = cfg(&app_env(&escaped)).unwrap();
+        let app = on.github_app.as_ref().unwrap();
+        assert_eq!((app.app_id.as_str(), app.slug.as_str()), ("12345", "coordinate-relay"));
+        assert!(on.app_mode());
+        assert_eq!(app.install_url(), "https://github.com/apps/coordinate-relay/installations/new");
+        assert!(!format!("{on:?}").contains("MII"), "the key is never printed");
+
+        // Any missing piece is an error, not a silent downgrade.
+        let all = app_env(KEY);
+        for skip in 0..all.len() {
+            let partial: Vec<_> = all.iter().enumerate().filter(|(i, _)| *i != skip).map(|(_, p)| *p).collect();
+            if all[skip].0.starts_with("GITHUB_CLIENT") {
+                assert!(cfg(&partial).is_err(), "without {}", all[skip].0);
+            } else {
+                let err = cfg(&partial).unwrap_err();
+                assert!(err.contains("GitHub App mode needs"), "without {}: {err}", all[skip].0);
+            }
+        }
+    }
+
+    #[test]
+    fn github_app_key_is_validated_at_startup() {
+        for bad in ["garbage", "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----"] {
+            let err = cfg(&app_env(bad)).unwrap_err();
+            assert!(err.starts_with("Invalid GITHUB_APP_PRIVATE_KEY"), "{err}");
+            assert!(!err.contains(bad), "{err}");
+        }
+        assert!(cfg(&[("GITHUB_APP_ID", "x1"), ("GITHUB_APP_SLUG", "s"), ("GITHUB_APP_PRIVATE_KEY", KEY),
+                      ("GITHUB_CLIENT_ID", "i"), ("GITHUB_CLIENT_SECRET", "s")]).unwrap_err().contains("GITHUB_APP_ID"));
+    }
+
+    #[test]
+    fn github_app_key_can_come_from_a_file() {
+        let path = std::env::temp_dir().join(format!("coordinate-key-{}.pem", uuid::Uuid::new_v4()));
+        std::fs::write(&path, KEY).unwrap();
+        let path_str = path.to_str().unwrap();
+        let mut env = app_env("");
+        env.retain(|(k, _)| *k != "GITHUB_APP_PRIVATE_KEY");
+        env.push(("GITHUB_APP_PRIVATE_KEY_FILE", path_str));
+        assert!(cfg(&env).unwrap().app_mode());
+
+        env.push(("GITHUB_APP_PRIVATE_KEY", KEY));
+        assert!(cfg(&env).unwrap_err().contains("only one"));
+        env.retain(|(k, _)| *k != "GITHUB_APP_PRIVATE_KEY");
+        env.retain(|(k, _)| *k != "GITHUB_APP_PRIVATE_KEY_FILE");
+        env.push(("GITHUB_APP_PRIVATE_KEY_FILE", "/nonexistent/key.pem"));
+        assert!(cfg(&env).unwrap_err().contains("Cannot read GITHUB_APP_PRIVATE_KEY_FILE"));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

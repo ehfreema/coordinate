@@ -2,6 +2,7 @@
 //! (an existing `board.db` upgrades in place) plus the OAuth tables and the
 //! `owner_discord_id` / `discord_guild_id` workspace columns.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -30,6 +31,17 @@ CREATE TABLE IF NOT EXISTS workspaces (
   created_at        INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_workspaces_invite ON workspaces(invite_code_hash);
+
+CREATE TABLE IF NOT EXISTS workspace_members (
+  workspace_id  TEXT NOT NULL,
+  user_id       TEXT NOT NULL,
+  permission    TEXT NOT NULL,
+  checked_at    INTEGER NOT NULL,
+  last_attempt  INTEGER,
+  PRIMARY KEY (workspace_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_workspace_members_user ON workspace_members(user_id);
+CREATE INDEX IF NOT EXISTS idx_workspace_members_checked ON workspace_members(checked_at);
 
 CREATE TABLE IF NOT EXISTS projects (
   project_id        TEXT PRIMARY KEY,
@@ -176,6 +188,43 @@ pub struct WorkspaceRow {
     pub owner_discord_id: Option<String>,
     pub discord_guild_id: Option<String>,
     pub created_at: i64,
+    /// GitHub repository id; set only for workspaces that mirror a repository (`gh_<id>`).
+    pub github_repo_id: Option<i64>,
+    pub github_installation_id: Option<i64>,
+    /// `owner/repo` as last seen; display only, the repository id is the key.
+    pub github_full_name: Option<String>,
+}
+
+/// One repository a user can reach through the GitHub App.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoGrant {
+    pub repo_id: i64,
+    pub installation_id: i64,
+    pub full_name: String,
+    /// `admin`, `maintain`, `push`, `triage` or `pull`.
+    pub permission: String,
+}
+
+/// A user's membership of a GitHub workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberRow {
+    pub permission: String,
+    /// When GitHub last confirmed this membership (ms).
+    pub checked_at: i64,
+}
+
+/// What a membership sync removed.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SyncOutcome {
+    /// Workspaces the user is no longer a member of.
+    pub removed_workspaces: Vec<String>,
+    /// Peers revoked because of that; their live sockets must be closed.
+    pub revoked_instances: Vec<String>,
+}
+
+/// Workspace id of a GitHub repository.
+pub fn github_workspace_id(repo_id: i64) -> String {
+    format!("gh_{repo_id}")
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -271,6 +320,9 @@ fn workspace_from_row(r: &Row<'_>) -> rusqlite::Result<WorkspaceRow> {
         owner_discord_id: r.get("owner_discord_id")?,
         discord_guild_id: r.get("discord_guild_id")?,
         created_at: r.get("created_at")?,
+        github_repo_id: r.get("github_repo_id")?,
+        github_installation_id: r.get("github_installation_id")?,
+        github_full_name: r.get("github_full_name")?,
     })
 }
 
@@ -325,6 +377,20 @@ fn migrate_claims_primary_key(db: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+/// Revokes `user_id`'s live peers in `workspace_id`; returns their instance ids.
+fn revoke_user_peers(db: &Connection, workspace_id: &str, user_id: &str, now: i64) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = db.prepare(
+        "SELECT instance_id FROM peers WHERE workspace_id = ?1 AND owner_discord_id = ?2 AND revoked_at IS NULL",
+    )?;
+    let ids = stmt.query_map(params![workspace_id, user_id], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    db.execute(
+        "UPDATE peers SET revoked_at = ?3 WHERE workspace_id = ?1 AND owner_discord_id = ?2 AND revoked_at IS NULL",
+        params![workspace_id, user_id, now],
+    )?;
+    Ok(ids)
+}
+
 /// Best-effort audit write on an open connection.
 pub fn audit(db: &Connection, actor: &str, action: &str, detail: Option<&str>) {
     let _ = db.execute(
@@ -365,6 +431,10 @@ impl Store {
         }
         ensure_column(&conn, "workspaces", "owner_discord_id", "owner_discord_id TEXT")?;
         ensure_column(&conn, "workspaces", "discord_guild_id", "discord_guild_id TEXT")?;
+        ensure_column(&conn, "workspace_members", "last_attempt", "last_attempt INTEGER")?;
+        ensure_column(&conn, "workspaces", "github_repo_id", "github_repo_id INTEGER")?;
+        ensure_column(&conn, "workspaces", "github_installation_id", "github_installation_id INTEGER")?;
+        ensure_column(&conn, "workspaces", "github_full_name", "github_full_name TEXT")?;
         ensure_column(&conn, "oauth_sessions", "provider", "provider TEXT")?;
         ensure_column(&conn, "oauth_sessions", "avatar_url", "avatar_url TEXT")?;
         ensure_column(&conn, "oauth_states", "provider", "provider TEXT")?;
@@ -376,6 +446,7 @@ impl Store {
             CREATE INDEX IF NOT EXISTS idx_threads_workspace ON threads(workspace_id, project_id);
             CREATE INDEX IF NOT EXISTS idx_sessions_workspace ON sessions(workspace_id, project_id);
             CREATE INDEX IF NOT EXISTS idx_workspaces_owner ON workspaces(owner_discord_id);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_workspaces_github_repo ON workspaces(github_repo_id);
             "#,
         )?;
         migrate_claims_primary_key(&conn)?;
@@ -535,6 +606,9 @@ impl Store {
             owner_discord_id: owner_discord_id.map(str::to_string),
             discord_guild_id: None,
             created_at,
+            github_repo_id: None,
+            github_installation_id: None,
+            github_full_name: None,
         })
     }
 
@@ -582,6 +656,174 @@ impl Store {
             params![invite_code_hash, workspace_id],
         )?;
         Ok(n > 0)
+    }
+
+    // ----------------------------------------------------- GitHub workspaces
+
+    /// Makes `user_id`'s memberships equal `grants` in one transaction.
+    ///
+    /// Every granted repository gets its workspace upserted by repository id (a rename only updates
+    /// the name) and a membership stamped as checked now. With `complete`, memberships (and live peers)
+    /// in GitHub workspaces absent from `grants` are removed; an incomplete listing never removes.
+    pub fn sync_github_memberships(
+        &self,
+        user_id: &str,
+        grants: &[RepoGrant],
+        complete: bool,
+    ) -> rusqlite::Result<SyncOutcome> {
+        let db = self.lock();
+        let tx = db.unchecked_transaction()?;
+        let now = now_ms();
+        let mut keep: HashSet<String> = HashSet::new();
+        for g in grants {
+            let workspace_id = github_workspace_id(g.repo_id);
+            // The invite hash is a placeholder no SHA-256 hex digest can equal, so it can never be redeemed.
+            tx.execute(
+                "INSERT INTO workspaces
+                   (workspace_id, name, invite_code_hash, owner_discord_id, created_at,
+                    github_repo_id, github_installation_id, github_full_name)
+                 VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?2)
+                 ON CONFLICT(workspace_id) DO UPDATE SET
+                   name = excluded.name,
+                   github_repo_id = excluded.github_repo_id,
+                   github_installation_id = excluded.github_installation_id,
+                   github_full_name = excluded.github_full_name",
+                params![workspace_id, g.full_name, format!("github:{}", g.repo_id), now, g.repo_id, g.installation_id],
+            )?;
+            tx.execute(
+                "INSERT INTO workspace_members (workspace_id, user_id, permission, checked_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(workspace_id, user_id) DO UPDATE SET
+                   permission = excluded.permission, checked_at = excluded.checked_at, last_attempt = NULL",
+                params![workspace_id, user_id, g.permission, now],
+            )?;
+            keep.insert(workspace_id);
+        }
+        let mut outcome = SyncOutcome::default();
+        if complete {
+            let mut stmt = tx.prepare(
+                "SELECT workspace_id FROM workspace_members WHERE user_id = ?1
+                 UNION
+                 SELECT p.workspace_id FROM peers p JOIN workspaces w ON w.workspace_id = p.workspace_id
+                  WHERE p.owner_discord_id = ?1 AND w.github_repo_id IS NOT NULL AND p.revoked_at IS NULL",
+            )?;
+            let known = stmt.query_map([user_id], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+            for workspace_id in known.into_iter().filter(|w| !keep.contains(w)) {
+                outcome.revoked_instances.extend(revoke_user_peers(&tx, &workspace_id, user_id, now)?);
+                tx.execute(
+                    "DELETE FROM workspace_members WHERE workspace_id = ?1 AND user_id = ?2",
+                    params![workspace_id, user_id],
+                )?;
+                outcome.removed_workspaces.push(workspace_id);
+            }
+        }
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    pub fn get_member(&self, workspace_id: &str, user_id: &str) -> rusqlite::Result<Option<MemberRow>> {
+        self.lock()
+            .query_row(
+                "SELECT permission, checked_at FROM workspace_members WHERE workspace_id = ?1 AND user_id = ?2",
+                params![workspace_id, user_id],
+                |r| Ok(MemberRow { permission: r.get(0)?, checked_at: r.get(1)? }),
+            )
+            .optional()
+    }
+
+    /// Records that GitHub confirmed the membership just now.
+    pub fn touch_member(&self, workspace_id: &str, user_id: &str, permission: &str, now: i64) -> rusqlite::Result<()> {
+        self.lock().execute(
+            "UPDATE workspace_members SET permission = ?3, checked_at = ?4, last_attempt = NULL WHERE workspace_id = ?1 AND user_id = ?2",
+            params![workspace_id, user_id, permission, now],
+        )?;
+        Ok(())
+    }
+
+    /// Notes that a verification of this member was attempted without a conclusive "still a member",
+    /// so the sweep can back off.
+    pub fn record_attempt(&self, workspace_id: &str, user_id: &str, now: i64) -> rusqlite::Result<()> {
+        self.lock().execute(
+            "UPDATE workspace_members SET last_attempt = ?3 WHERE workspace_id = ?1 AND user_id = ?2",
+            params![workspace_id, user_id, now],
+        )?;
+        Ok(())
+    }
+
+    /// Removes one membership and revokes the user's live peers in that workspace.
+    pub fn revoke_member(&self, workspace_id: &str, user_id: &str) -> rusqlite::Result<Vec<String>> {
+        let db = self.lock();
+        let tx = db.unchecked_transaction()?;
+        let ids = revoke_user_peers(&tx, workspace_id, user_id, now_ms())?;
+        tx.execute(
+            "DELETE FROM workspace_members WHERE workspace_id = ?1 AND user_id = ?2",
+            params![workspace_id, user_id],
+        )?;
+        tx.commit()?;
+        Ok(ids)
+    }
+
+    /// Removes every membership of a workspace and revokes all of its live peers.
+    pub fn revoke_workspace_access(&self, workspace_id: &str) -> rusqlite::Result<Vec<String>> {
+        let db = self.lock();
+        let tx = db.unchecked_transaction()?;
+        let mut stmt = tx.prepare("SELECT instance_id FROM peers WHERE workspace_id = ?1 AND revoked_at IS NULL")?;
+        let ids = stmt.query_map([workspace_id], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        tx.execute(
+            "UPDATE peers SET revoked_at = ?2 WHERE workspace_id = ?1 AND revoked_at IS NULL",
+            params![workspace_id, now_ms()],
+        )?;
+        tx.execute("DELETE FROM workspace_members WHERE workspace_id = ?1", [workspace_id])?;
+        tx.commit()?;
+        Ok(ids)
+    }
+
+    /// GitHub workspaces `user_id` belongs to, with permission and last confirmation, by repository name.
+    pub fn list_github_workspaces_for_user(&self, user_id: &str) -> rusqlite::Result<Vec<(WorkspaceRow, String, i64)>> {
+        let db = self.lock();
+        let mut stmt = db.prepare(
+            "SELECT w.*, m.permission AS member_permission, m.checked_at AS member_checked_at
+               FROM workspace_members m JOIN workspaces w ON w.workspace_id = m.workspace_id
+              WHERE m.user_id = ?1 ORDER BY w.github_full_name COLLATE NOCASE, w.workspace_id",
+        )?;
+        let rows = stmt
+            .query_map([user_id], |r| {
+                Ok((workspace_from_row(r)?, r.get::<_, String>("member_permission")?, r.get::<_, i64>("member_checked_at")?))
+            })?
+            .collect();
+        rows
+    }
+
+    /// Members last confirmed before `before` who still hold a live peer, oldest first, skipping those
+    /// whose last verification attempt was after `attempted_before` (backoff).
+    pub fn list_stale_members(
+        &self,
+        before: i64,
+        attempted_before: i64,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<(String, String)>> {
+        let db = self.lock();
+        let mut stmt = db.prepare(
+            "SELECT m.workspace_id, m.user_id FROM workspace_members m
+              WHERE m.checked_at < ?1 AND (m.last_attempt IS NULL OR m.last_attempt < ?3)
+                AND EXISTS (SELECT 1 FROM peers p WHERE p.workspace_id = m.workspace_id
+                              AND p.owner_discord_id = m.user_id AND p.revoked_at IS NULL)
+              ORDER BY m.checked_at, m.workspace_id, m.user_id LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![before, limit as i64, attempted_before], |r| Ok((r.get(0)?, r.get(1)?)))?.collect();
+        rows
+    }
+
+    /// Instance ids of `user_id`'s live peers in a workspace.
+    pub fn live_peer_ids(&self, workspace_id: &str, user_id: &str) -> rusqlite::Result<Vec<String>> {
+        let db = self.lock();
+        let mut stmt = db.prepare(
+            "SELECT instance_id FROM peers WHERE workspace_id = ?1 AND owner_discord_id = ?2 AND revoked_at IS NULL",
+        )?;
+        let rows = stmt.query_map(params![workspace_id, user_id], |r| r.get(0))?.collect();
+        rows
     }
 
     // ------------------------------------------------------------- oauth
@@ -722,15 +964,19 @@ mod tests {
         let names = tables(&store);
         for t in [
             "workspaces", "peers", "projects", "sessions", "threads", "thread_members", "messages",
-            "deliveries", "invites", "claims", "audit", "oauth_states", "oauth_sessions",
+            "deliveries", "invites", "claims", "audit", "oauth_states", "oauth_sessions", "workspace_members",
         ] {
             assert!(names.iter().any(|n| n == t), "missing table {t}");
         }
         let db = store.lock();
         assert_eq!(
             columns(&db, "workspaces"),
-            ["workspace_id", "name", "invite_code_hash", "owner_discord_id", "discord_guild_id", "created_at"]
+            [
+                "workspace_id", "name", "invite_code_hash", "owner_discord_id", "discord_guild_id", "created_at",
+                "github_repo_id", "github_installation_id", "github_full_name"
+            ]
         );
+        assert_eq!(columns(&db, "workspace_members"), ["workspace_id", "user_id", "permission", "checked_at", "last_attempt"]);
         assert_eq!(
             columns(&db, "oauth_sessions"),
             [
@@ -965,6 +1211,135 @@ mod tests {
         // Reopening is idempotent.
         drop(store);
         Store::open(path.to_str().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn legacy_workspaces_gain_github_columns_and_keep_working() {
+        let dir = tempdir();
+        let path = dir.join("pre-github.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                r#"
+                CREATE TABLE workspaces (workspace_id TEXT PRIMARY KEY, name TEXT NOT NULL,
+                  invite_code_hash TEXT NOT NULL UNIQUE, owner_discord_id TEXT, discord_guild_id TEXT, created_at INTEGER NOT NULL);
+                INSERT INTO workspaces VALUES ('ws_old','Old','h1','1234567890','g1',5);
+                INSERT INTO workspaces VALUES ('ws_old2','Old2','h2',NULL,NULL,6);
+                CREATE TABLE peers (instance_id TEXT PRIMARY KEY, owner_discord_id TEXT NOT NULL, display_name TEXT NOT NULL,
+                  secret_hash TEXT NOT NULL, created_at INTEGER NOT NULL, revoked_at INTEGER, workspace_id TEXT NOT NULL DEFAULT 'default');
+                INSERT INTO peers VALUES ('inst_1','1234567890','Ann','sh',1,NULL,'ws_old');
+                "#,
+            )
+            .unwrap();
+        }
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+        {
+            let db = store.lock();
+            for c in ["github_repo_id", "github_installation_id", "github_full_name"] {
+                assert!(columns(&db, "workspaces").contains(&c.to_string()), "workspaces.{c}");
+            }
+            assert!(columns(&db, "workspace_members").contains(&"checked_at".to_string()));
+        }
+        // Existing rows are intact, owner lookups still work, GitHub fields default to NULL
+        // (several NULLs coexist under the unique repository index).
+        let old = store.get_workspace("ws_old").unwrap().unwrap();
+        assert_eq!((old.name.as_str(), old.owner_discord_id.as_deref(), old.github_repo_id), ("Old", Some("1234567890"), None));
+        assert!(store.get_workspace("ws_old2").unwrap().unwrap().github_full_name.is_none());
+        assert_eq!(store.list_workspaces_for_owner("1234567890").unwrap().len(), 1);
+        assert!(store.find_peer_by_secret_hash("sh").unwrap().is_some());
+        // GitHub workspaces coexist with legacy ones.
+        let grant = RepoGrant { repo_id: 99, installation_id: 7, full_name: "o/r".into(), permission: "push".into() };
+        store.sync_github_memberships("github:1", &[grant], true).unwrap();
+        assert_eq!(store.get_workspace("gh_99").unwrap().unwrap().github_repo_id, Some(99));
+        assert_eq!(store.list_workspaces_for_owner("1234567890").unwrap().len(), 1);
+        drop(store);
+        // Re-opening is idempotent and keeps the data.
+        let store = Store::open(path.to_str().unwrap()).unwrap();
+        assert_eq!(store.get_member("gh_99", "github:1").unwrap().unwrap().permission, "push");
+    }
+
+    fn grant(repo_id: i64, installation_id: i64, full_name: &str, permission: &str) -> RepoGrant {
+        RepoGrant { repo_id, installation_id, full_name: full_name.into(), permission: permission.into() }
+    }
+
+    #[test]
+    fn github_sync_upserts_by_repo_id_and_replaces_memberships() {
+        let store = Store::open_in_memory().unwrap();
+        let out = store
+            .sync_github_memberships("github:1", &[grant(10, 1, "o/a", "admin"), grant(11, 1, "o/b", "pull")], true)
+            .unwrap();
+        assert_eq!(out, SyncOutcome::default());
+        let a = store.get_workspace("gh_10").unwrap().unwrap();
+        assert_eq!(
+            (a.name.as_str(), a.github_full_name.as_deref(), a.github_installation_id, a.owner_discord_id.as_deref()),
+            ("o/a", Some("o/a"), Some(1), None)
+        );
+        assert!(store.find_workspace_by_invite_code_hash(&crate::auth::hash_secret("github:10")).unwrap().is_none());
+        store.sync_github_memberships("github:2", &[grant(11, 1, "o/b", "push")], true).unwrap();
+
+        // A rename keeps the workspace id; a moved installation is picked up.
+        store.sync_github_memberships("github:1", &[grant(10, 5, "o/renamed", "admin"), grant(11, 1, "o/b", "pull")], true).unwrap();
+        let a = store.get_workspace("gh_10").unwrap().unwrap();
+        assert_eq!((a.name.as_str(), a.github_full_name.as_deref(), a.github_installation_id), ("o/renamed", Some("o/renamed"), Some(5)));
+        let mine = store.list_github_workspaces_for_user("github:1").unwrap();
+        assert_eq!(mine.iter().map(|(w, p, _)| (w.workspace_id.as_str(), p.as_str())).collect::<Vec<_>>(), [("gh_11", "pull"), ("gh_10", "admin")]);
+
+        // Dropping a repo removes the membership and revokes only that user's live peers there.
+        store.issue_peer("inst_1a", "github:1", "A", "h1a", "gh_11").unwrap();
+        store.issue_peer("inst_1b", "github:1", "A2", "h1b", "gh_10").unwrap();
+        store.issue_peer("inst_2", "github:2", "B", "h2", "gh_11").unwrap();
+        let out = store.sync_github_memberships("github:1", &[grant(10, 5, "o/renamed", "admin")], true).unwrap();
+        assert_eq!(out.removed_workspaces, ["gh_11"]);
+        assert_eq!(out.revoked_instances, ["inst_1a"]);
+        assert!(store.get_member("gh_11", "github:1").unwrap().is_none());
+        assert!(store.get_member("gh_11", "github:2").unwrap().is_some());
+        assert!(store.find_peer_by_secret_hash("h1a").unwrap().is_none());
+        assert!(store.find_peer_by_secret_hash("h1b").unwrap().is_some());
+        assert!(store.find_peer_by_secret_hash("h2").unwrap().is_some());
+
+        // A partial listing never removes anything.
+        let out = store.sync_github_memberships("github:1", &[], false).unwrap();
+        assert_eq!(out, SyncOutcome::default());
+        assert!(store.get_member("gh_10", "github:1").unwrap().is_some());
+        // An empty complete listing removes everything.
+        let out = store.sync_github_memberships("github:1", &[], true).unwrap();
+        assert_eq!(out.removed_workspaces, ["gh_10"]);
+        assert_eq!(out.revoked_instances, ["inst_1b"]);
+        assert!(store.list_github_workspaces_for_user("github:1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn github_revocation_and_stale_listing() {
+        let store = Store::open_in_memory().unwrap();
+        store.sync_github_memberships("github:1", &[grant(10, 1, "o/a", "admin")], true).unwrap();
+        store.sync_github_memberships("github:2", &[grant(10, 1, "o/a", "pull")], true).unwrap();
+        store.sync_github_memberships("github:3", &[grant(10, 1, "o/a", "pull")], true).unwrap();
+        store.issue_peer("p1", "github:1", "A", "h1", "gh_10").unwrap();
+        store.issue_peer("p2", "github:2", "B", "h2", "gh_10").unwrap();
+        // github:3 has no live peer.
+        store.lock().execute("UPDATE workspace_members SET checked_at = 100", []).unwrap();
+        let stale = store.list_stale_members(200, 0, 10).unwrap();
+        assert_eq!(stale, [("gh_10".to_string(), "github:1".to_string()), ("gh_10".to_string(), "github:2".to_string())]);
+        assert_eq!(store.list_stale_members(200, 0, 1).unwrap().len(), 1, "bounded");
+        assert!(store.list_stale_members(50, 0, 10).unwrap().is_empty());
+
+        // Backoff: a member attempted after the cutoff is skipped; a later cutoff brings it back.
+        store.record_attempt("gh_10", "github:2", 150).unwrap();
+        assert_eq!(store.list_stale_members(200, 100, 10).unwrap(), [("gh_10".to_string(), "github:1".to_string())]);
+        assert_eq!(store.list_stale_members(200, 151, 10).unwrap().len(), 2);
+
+        store.touch_member("gh_10", "github:1", "push", 500).unwrap();
+        let m = store.get_member("gh_10", "github:1").unwrap().unwrap();
+        assert_eq!((m.permission.as_str(), m.checked_at), ("push", 500));
+
+        assert_eq!(store.live_peer_ids("gh_10", "github:2").unwrap(), ["p2"]);
+        assert_eq!(store.revoke_member("gh_10", "github:2").unwrap(), ["p2"]);
+        assert!(store.get_member("gh_10", "github:2").unwrap().is_none());
+        assert!(store.find_peer_by_secret_hash("h1").unwrap().is_some());
+        assert_eq!(store.revoke_workspace_access("gh_10").unwrap(), ["p1"]);
+        assert!(store.get_member("gh_10", "github:1").unwrap().is_none());
+        assert!(store.get_member("gh_10", "github:3").unwrap().is_none());
+        assert!(store.find_peer_by_secret_hash("h1").unwrap().is_none());
     }
 
     #[test]

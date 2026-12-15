@@ -1855,3 +1855,1266 @@ async fn provider_requests_never_follow_redirects() {
     assert_eq!(callback(&b, &srv, "github", &state, "mock-code").await.status(), 502);
     assert_eq!(hits.load(Ordering::SeqCst), 0, "the redirect target must never be requested");
 }
+
+// ------------------------------------------------------------ GitHub App mode
+
+mod github_app_mode {
+    use super::*;
+    use axum::extract::{Path, Query};
+    use axum::response::{IntoResponse, Response};
+    use coordinate_server::config::GithubAppConfig;
+    use coordinate_server::github_app::{parse_private_key, sweep_once};
+    use ring::signature::{UnparsedPublicKey, RSA_PKCS1_2048_8192_SHA256};
+    use std::collections::{BTreeSet, HashSet};
+
+    const APP_KEY_PEM: &str = include_str!("fixtures/throwaway-app-key.pem");
+    const APP_ID: &str = "424242";
+    const MIN: i64 = 60 * 1000;
+
+    // ---- mock GitHub
+
+    struct Repo {
+        id: u64,
+        full_name: String,
+        installation: u64,
+        /// user id -> `admin` | `maintain` | `write` | `triage` | `read`
+        access: HashMap<u64, &'static str>,
+    }
+
+    struct Data {
+        users: HashMap<u64, String>,
+        repos: Vec<Repo>,
+        gone: HashSet<u64>,
+        /// Installations that answer token requests with 403 (suspended).
+        suspended: HashSet<u64>,
+        /// Installations whose repository listing fails with 403.
+        failing_installations: HashSet<u64>,
+        /// Status for `/user/installations` and the per-installation repository listing.
+        list_status: u16,
+        /// `(status, throttled)` answer for the collaborator-permission endpoint.
+        permission_override: Option<(u16, bool)>,
+        token_ttl_secs: i64,
+        mints: HashMap<u64, usize>,
+        /// Token string -> repositories it is scoped to.
+        scopes: HashMap<String, Vec<u64>>,
+        /// Body of every installation-token request.
+        token_requests: Vec<Value>,
+    }
+
+    struct MockGh {
+        data: Mutex<Data>,
+        permission_calls: AtomicUsize,
+        id_lookups: AtomicUsize,
+        public_key: Vec<u8>,
+        jwt_failures: Mutex<Vec<String>>,
+        jwts_ok: AtomicUsize,
+        /// `(path, bearer)` of every request.
+        calls: Mutex<Vec<(String, String)>>,
+    }
+
+    impl MockGh {
+        fn mints(&self, installation: u64) -> usize {
+            self.data.lock().unwrap().mints.get(&installation).copied().unwrap_or(0)
+        }
+        fn permission_calls(&self) -> usize {
+            self.permission_calls.load(Ordering::SeqCst)
+        }
+        fn set_access(&self, repo: u64, user: u64, level: Option<&'static str>) {
+            let mut d = self.data.lock().unwrap();
+            let r = d.repos.iter_mut().find(|r| r.id == repo).unwrap();
+            match level {
+                Some(l) => r.access.insert(user, l),
+                None => r.access.remove(&user),
+            };
+        }
+    }
+
+    fn repo(id: u64, full_name: &str, installation: u64, access: &[(u64, &'static str)]) -> Repo {
+        Repo { id, full_name: full_name.into(), installation, access: access.iter().copied().collect() }
+    }
+
+    fn default_data() -> Data {
+        Data {
+            users: HashMap::from([
+                (1, "alice".to_string()),
+                (2, "bob".to_string()),
+                (3, "carol".to_string()),
+                (4, "octocat_acme".to_string()),
+            ]),
+            repos: vec![
+                repo(100, "acme/api", 10, &[(1, "admin"), (2, "write")]),
+                repo(101, "acme/web", 10, &[(1, "read"), (2, "read")]),
+                repo(200, "bob/tool", 11, &[(2, "admin")]),
+            ],
+            gone: HashSet::new(),
+            suspended: HashSet::new(),
+            failing_installations: HashSet::new(),
+            list_status: 200,
+            permission_override: None,
+            token_ttl_secs: 3600,
+            mints: HashMap::new(),
+            scopes: HashMap::new(),
+            token_requests: Vec::new(),
+        }
+    }
+
+    fn iso(secs: i64) -> String {
+        let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let y = yoe + era * 400 + i64::from(m <= 2);
+        format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
+    }
+
+    fn now_secs() -> i64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
+    }
+
+    fn bearer(headers: &HeaderMap) -> String {
+        headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    fn record(gh: &MockGh, uri: &Uri, headers: &HeaderMap) -> String {
+        let token = bearer(headers);
+        gh.calls.lock().unwrap().push((uri.path().to_string(), token.clone()));
+        token
+    }
+
+    fn unauthorized() -> Response {
+        (StatusCode::UNAUTHORIZED, Json(json!({"message": "Bad credentials"}))).into_response()
+    }
+
+    fn user_token(token: &str) -> Option<u64> {
+        token.strip_prefix("utok-")?.parse().ok()
+    }
+
+    fn installation_of(token: &str) -> Option<u64> {
+        token.strip_prefix("itok-")?.split('-').next()?.parse().ok()
+    }
+
+    fn page_of<T: Clone>(items: &[T], q: &HashMap<String, String>) -> Vec<T> {
+        let per: usize = q.get("per_page").and_then(|v| v.parse().ok()).unwrap_or(30);
+        let page: usize = q.get("page").and_then(|v| v.parse().ok()).unwrap_or(1);
+        items.iter().skip((page - 1) * per).take(per).cloned().collect()
+    }
+
+    fn permissions_of(level: &str) -> Value {
+        let rank = ["read", "triage", "write", "maintain", "admin"].iter().position(|l| *l == level).unwrap();
+        json!({"pull": true, "triage": rank >= 1, "push": rank >= 2, "maintain": rank >= 3, "admin": rank >= 4})
+    }
+
+    async fn gh_token(State(gh): State<Arc<MockGh>>, Form(form): Form<HashMap<String, String>>) -> Response {
+        let uid = form.get("code").and_then(|c| c.strip_prefix("code-")).and_then(|u| u.parse::<u64>().ok());
+        let valid = form.get("client_secret").map(String::as_str) == Some("client-secret")
+            && form.get("code_verifier").is_some_and(|v| v.len() >= 43);
+        match uid {
+            Some(uid) if valid && gh.data.lock().unwrap().users.contains_key(&uid) => {
+                Json(json!({"access_token": format!("utok-{uid}"), "token_type": "bearer"})).into_response()
+            }
+            _ => (StatusCode::BAD_REQUEST, Json(json!({"error": "bad_verification_code"}))).into_response(),
+        }
+    }
+
+    async fn gh_me(State(gh): State<Arc<MockGh>>, uri: Uri, headers: HeaderMap) -> Response {
+        let token = record(&gh, &uri, &headers);
+        let d = gh.data.lock().unwrap();
+        match user_token(&token).and_then(|id| d.users.get(&id).map(|l| (id, l.clone()))) {
+            Some((id, login)) => Json(json!({"id": id, "login": login, "name": login})).into_response(),
+            None => unauthorized(),
+        }
+    }
+
+    async fn gh_user_by_id(
+        State(gh): State<Arc<MockGh>>,
+        Path(id): Path<u64>,
+        uri: Uri,
+        headers: HeaderMap,
+    ) -> Response {
+        let token = record(&gh, &uri, &headers);
+        gh.id_lookups.fetch_add(1, Ordering::SeqCst);
+        let d = gh.data.lock().unwrap();
+        if installation_of(&token).is_none_or(|i| d.gone.contains(&i)) {
+            return unauthorized();
+        }
+        match d.users.get(&id) {
+            Some(login) => Json(json!({"id": id, "login": login, "type": "User"})).into_response(),
+            None => (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"}))).into_response(),
+        }
+    }
+
+    async fn gh_user_installations(
+        State(gh): State<Arc<MockGh>>,
+        Query(q): Query<HashMap<String, String>>,
+        uri: Uri,
+        headers: HeaderMap,
+    ) -> Response {
+        let token = record(&gh, &uri, &headers);
+        let d = gh.data.lock().unwrap();
+        let Some(uid) = user_token(&token) else { return unauthorized() };
+        if d.list_status != 200 {
+            return StatusCode::from_u16(d.list_status).unwrap().into_response();
+        }
+        let ids: Vec<u64> = d
+            .repos
+            .iter()
+            .filter(|r| r.access.contains_key(&uid))
+            .map(|r| r.installation)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let items: Vec<Value> = page_of(&ids, &q).into_iter().map(|id| json!({"id": id, "app_id": 424242})).collect();
+        Json(json!({"total_count": ids.len(), "installations": items})).into_response()
+    }
+
+    async fn gh_installation_repos(
+        State(gh): State<Arc<MockGh>>,
+        Path(installation): Path<u64>,
+        Query(q): Query<HashMap<String, String>>,
+        uri: Uri,
+        headers: HeaderMap,
+    ) -> Response {
+        let token = record(&gh, &uri, &headers);
+        let d = gh.data.lock().unwrap();
+        let Some(uid) = user_token(&token) else { return unauthorized() };
+        if d.list_status != 200 || d.failing_installations.contains(&installation) {
+            return StatusCode::from_u16(if d.list_status != 200 { d.list_status } else { 403 }).unwrap().into_response();
+        }
+        let repos: Vec<(u64, String, &str)> = d
+            .repos
+            .iter()
+            .filter(|r| r.installation == installation)
+            .filter_map(|r| r.access.get(&uid).map(|l| (r.id, r.full_name.clone(), *l)))
+            .collect();
+        let items: Vec<Value> = page_of(&repos, &q)
+            .into_iter()
+            .map(|(id, name, level)| json!({"id": id, "full_name": name, "permissions": permissions_of(level)}))
+            .collect();
+        Json(json!({"total_count": repos.len(), "repository_selection": "selected", "repositories": items}))
+            .into_response()
+    }
+
+    fn check_jwt(gh: &MockGh, jwt: &str) -> Result<(), String> {
+        let parts: Vec<&str> = jwt.split('.').collect();
+        if parts.len() != 3 {
+            return Err("not three parts".into());
+        }
+        let decode = |s: &str| -> Result<Value, String> {
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(s).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+        };
+        if decode(parts[0])? != json!({"alg": "RS256", "typ": "JWT"}) {
+            return Err("header".into());
+        }
+        let claims = decode(parts[1])?;
+        let (iat, exp) = (claims["iat"].as_i64().ok_or("iat")?, claims["exp"].as_i64().ok_or("exp")?);
+        let now = now_secs();
+        if claims["iss"] != APP_ID {
+            return Err("iss".into());
+        }
+        if !(now - 62..=now - 58).contains(&iat) {
+            return Err(format!("iat {iat} vs now {now}"));
+        }
+        if !(now + 538..=now + 542).contains(&exp) {
+            return Err(format!("exp {exp} vs now {now}"));
+        }
+        let signature = URL_SAFE_NO_PAD.decode(parts[2]).map_err(|e| e.to_string())?;
+        UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, &gh.public_key)
+            .verify(format!("{}.{}", parts[0], parts[1]).as_bytes(), &signature)
+            .map_err(|_| "signature".to_string())
+    }
+
+    async fn gh_access_token(
+        State(gh): State<Arc<MockGh>>,
+        Path(installation): Path<u64>,
+        uri: Uri,
+        headers: HeaderMap,
+        Json(request): Json<Value>,
+    ) -> Response {
+        let jwt = record(&gh, &uri, &headers);
+        if let Err(why) = check_jwt(&gh, &jwt) {
+            gh.jwt_failures.lock().unwrap().push(why);
+            return unauthorized();
+        }
+        gh.jwts_ok.fetch_add(1, Ordering::SeqCst);
+        let mut d = gh.data.lock().unwrap();
+        d.token_requests.push(request.clone());
+        if d.gone.contains(&installation) {
+            return (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"}))).into_response();
+        }
+        if d.suspended.contains(&installation) {
+            return (StatusCode::FORBIDDEN, Json(json!({"message": "This installation has been suspended"}))).into_response();
+        }
+        let scope: Vec<u64> = request["repository_ids"]
+            .as_array()
+            .map(|ids| ids.iter().filter_map(Value::as_u64).collect())
+            .unwrap_or_default();
+        if scope.iter().any(|id| !d.repos.iter().any(|r| r.id == *id && r.installation == installation)) {
+            return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"message": "repository not accessible"}))).into_response();
+        }
+        let n = d.mints.entry(installation).or_insert(0);
+        *n += 1;
+        let token = format!("itok-{installation}-{n}");
+        d.scopes.insert(token.clone(), scope);
+        let expires = iso(now_secs() + d.token_ttl_secs);
+        (StatusCode::CREATED, Json(json!({"token": token, "expires_at": expires}))).into_response()
+    }
+
+    async fn gh_permission(
+        State(gh): State<Arc<MockGh>>,
+        Path((repo_id, login)): Path<(u64, String)>,
+        uri: Uri,
+        headers: HeaderMap,
+    ) -> Response {
+        let token = record(&gh, &uri, &headers);
+        gh.permission_calls.fetch_add(1, Ordering::SeqCst);
+        let d = gh.data.lock().unwrap();
+        let Some(installation) = installation_of(&token).filter(|i| !d.gone.contains(i)) else {
+            return unauthorized();
+        };
+        if let Some((status, throttled)) = d.permission_override {
+            let mut res = (StatusCode::from_u16(status).unwrap(), Json(json!({"message": "nope"}))).into_response();
+            if throttled {
+                res.headers_mut().insert("x-ratelimit-remaining", "0".parse().unwrap());
+            }
+            return res;
+        }
+        let in_scope = d.scopes.get(&token).is_none_or(|ids| ids.is_empty() || ids.contains(&repo_id));
+        let Some(repo) = d.repos.iter().find(|r| r.id == repo_id && r.installation == installation).filter(|_| in_scope)
+        else {
+            return (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"}))).into_response();
+        };
+        let Some((uid, _)) = d.users.iter().find(|(_, l)| **l == login) else {
+            return (StatusCode::NOT_FOUND, Json(json!({"message": "Not Found"}))).into_response();
+        };
+        let (permission, role) = match repo.access.get(uid).copied() {
+            Some("admin") => ("admin", "admin"),
+            Some("maintain") => ("write", "maintain"),
+            Some("write") => ("write", "write"),
+            Some("triage") => ("read", "triage"),
+            Some("read") => ("read", "read"),
+            _ => ("none", "none"),
+        };
+        Json(json!({"permission": permission, "role_name": role, "user": {"id": uid, "login": login}}))
+            .into_response()
+    }
+
+    struct App {
+        srv: TestServer,
+        gh: Arc<MockGh>,
+    }
+
+    async fn start_app_with(configure: impl FnOnce(&mut ServerConfig), setup: impl FnOnce(&mut Data)) -> App {
+        start_app_full(configure, setup, |_| {}).await
+    }
+
+    async fn start_app_full(
+        configure: impl FnOnce(&mut ServerConfig),
+        setup: impl FnOnce(&mut Data),
+        tweak: impl FnOnce(&mut AppState),
+    ) -> App {
+        let mut data = default_data();
+        setup(&mut data);
+        let public_key = parse_private_key(APP_KEY_PEM).unwrap().public_key_der().to_vec();
+        let gh = Arc::new(MockGh {
+            data: Mutex::new(data),
+            permission_calls: AtomicUsize::new(0),
+            id_lookups: AtomicUsize::new(0),
+            public_key,
+            jwt_failures: Mutex::new(Vec::new()),
+            jwts_ok: AtomicUsize::new(0),
+            calls: Mutex::new(Vec::new()),
+        });
+        let router = Router::new()
+            .route("/login/oauth/access_token", post(gh_token))
+            .route("/user", get(gh_me))
+            .route("/user/{id}", get(gh_user_by_id))
+            .route("/user/installations", get(gh_user_installations))
+            .route("/user/installations/{id}/repositories", get(gh_installation_repos))
+            .route("/app/installations/{id}/access_tokens", post(gh_access_token))
+            .route("/repositories/{id}/collaborators/{login}/permission", get(gh_permission))
+            .with_state(gh.clone());
+        let base = format!("http://{}", serve(router).await);
+        let srv = start_custom(
+            |c| {
+                c.github_client_id = Some("client-id".into());
+                c.github_client_secret = Some("client-secret".into());
+                c.github_app = Some(GithubAppConfig::new(APP_ID, "coordinate-test", APP_KEY_PEM).unwrap());
+                configure(c);
+            },
+            |state| {
+                state.github_web_base = base.clone();
+                state.github_api_base = base.clone();
+                tweak(state);
+            },
+        )
+        .await;
+        App { srv, gh }
+    }
+
+    async fn start_app() -> App {
+        start_app_with(|_| {}, |_| {}).await
+    }
+
+    // ---- helpers
+
+    async fn login_gh(app: &App, uid: u64) -> (Browser, Value) {
+        let b = Browser::new(&app.srv);
+        let (_, state) = begin_login(&b, &app.srv, "github").await;
+        let res = callback(&b, &app.srv, "github", &state, &format!("code-{uid}")).await;
+        assert_eq!(res.status(), 302, "login as {uid}");
+        assert_eq!(location(&res), "/");
+        let me = b.get_json(&app.srv, "/auth/me").await;
+        assert_eq!(me["user"]["id"], format!("github:{uid}"), "{me}");
+        (b, me)
+    }
+
+    async fn mint(app: &App, b: &Browser, workspace: &str) -> reqwest::Response {
+        let url = app.srv.url(&format!("/api/workspaces/{workspace}/peers"));
+        b.send(b.post(&url).json(&json!({"displayName": "agent"}))).await
+    }
+
+    async fn mint_ok(app: &App, b: &Browser, workspace: &str) -> Value {
+        let res = mint(app, b, workspace).await;
+        assert_eq!(res.status(), 201, "mint on {workspace}");
+        res.json().await.unwrap()
+    }
+
+    fn workspace_ids(me: &Value) -> Vec<String> {
+        me["workspaces"].as_array().unwrap().iter().map(|w| w["workspaceId"].as_str().unwrap().to_string()).collect()
+    }
+
+    fn age_member(app: &App, workspace: &str, user: &str, minutes: i64) {
+        let n = app
+            .srv
+            .state
+            .store
+            .lock()
+            .execute(
+                "UPDATE workspace_members SET checked_at = ?3 WHERE workspace_id = ?1 AND user_id = ?2",
+                rusqlite::params![workspace, user, coordinate_server::store::now_ms() - minutes * MIN],
+            )
+            .unwrap();
+        assert_eq!(n, 1, "{workspace} {user}");
+    }
+
+    fn checked_at(app: &App, workspace: &str, user: &str) -> i64 {
+        app.srv.state.store.get_member(workspace, user).unwrap().unwrap().checked_at
+    }
+
+    fn peer_is_live(app: &App, secret: &str) -> bool {
+        app.srv.state.store.find_peer_by_secret_hash(&hash_secret(secret)).unwrap().is_some()
+    }
+
+    fn hello_frame() -> Value {
+        json!({"type": "hello", "protocolVersion": 1, "clientVersion": "e2e", "projectId": "proj", "branch": "main"})
+    }
+
+    /// Connects and says hello; `Ok(welcome)` or `Err(error frame)`.
+    async fn try_hello(app: &App, secret: &str) -> Result<Peer, Value> {
+        let mut peer = Peer::connect(app.srv.addr, secret).await;
+        peer.send(hello_frame()).await;
+        let frame = peer.recv().await;
+        if frame["type"] == "welcome" {
+            Ok(peer)
+        } else {
+            assert!(peer.recv_opt(Duration::from_secs(3)).await.is_none(), "socket closes after the error");
+            Err(frame)
+        }
+    }
+
+    async fn expect_kicked(peer: &mut Peer) {
+        let frame = peer.recv().await;
+        assert_eq!((frame["type"].as_str(), frame["code"].as_str()), (Some("error"), Some("ACCESS_REVOKED")), "{frame}");
+        assert!(peer.recv_opt(Duration::from_secs(3)).await.is_none(), "socket closes");
+    }
+
+    // ---- tests
+
+    #[tokio::test]
+    async fn login_syncs_repositories_into_workspaces_and_memberships() {
+        let app = start_app().await;
+        let (alice, me) = login_gh(&app, 1).await;
+        assert_eq!(
+            me["githubApp"],
+            json!({"enabled": true, "installUrl": "https://github.com/apps/coordinate-test/installations/new"})
+        );
+        assert_eq!(me["providers"], json!([{"id": "github", "name": "GitHub"}]));
+        let ws = me["workspaces"].as_array().unwrap();
+        assert_eq!(ws.len(), 2);
+        assert_eq!(
+            (ws[0]["workspaceId"].as_str(), ws[0]["name"].as_str(), ws[0]["fullName"].as_str(), ws[0]["permission"].as_str(), ws[0]["github"].as_bool()),
+            (Some("gh_100"), Some("acme/api"), Some("acme/api"), Some("admin"), Some(true))
+        );
+        assert_eq!((ws[1]["workspaceId"].as_str(), ws[1]["permission"].as_str()), (Some("gh_101"), Some("pull")));
+
+        let store = &app.srv.state.store;
+        let w = store.get_workspace("gh_100").unwrap().unwrap();
+        assert_eq!(
+            (w.github_repo_id, w.github_installation_id, w.github_full_name.as_deref(), w.owner_discord_id.as_deref()),
+            (Some(100), Some(10), Some("acme/api"), None)
+        );
+        assert_eq!(store.get_member("gh_100", "github:1").unwrap().unwrap().permission, "admin");
+        assert!(store.get_member("gh_200", "github:1").unwrap().is_none());
+
+        // The sync used the user's token on the user endpoints only, and the token is stored nowhere.
+        {
+            let calls = app.gh.calls.lock().unwrap();
+            let paths: Vec<&str> = calls.iter().map(|(p, _)| p.as_str()).collect();
+            assert_eq!(paths, ["/user", "/user/installations", "/user/installations/10/repositories"]);
+            assert!(calls.iter().all(|(_, t)| t == "utok-1"));
+        }
+        let leaked: i64 = store
+            .lock()
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM audit WHERE detail LIKE '%utok%')
+                      + (SELECT COUNT(*) FROM oauth_sessions WHERE username LIKE '%utok%' OR session_token_hash LIKE '%utok%')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(leaked, 0);
+        // No installation token was needed for the login.
+        assert_eq!(app.gh.mints(10), 0);
+
+        // Different users see different repositories, never each other's.
+        let (bob, bob_me) = login_gh(&app, 2).await;
+        assert_eq!(workspace_ids(&bob_me), ["gh_100", "gh_101", "gh_200"]);
+        let (carol, carol_me) = login_gh(&app, 3).await;
+        assert_eq!(carol_me["workspaces"], json!([]));
+        assert_eq!(workspace_ids(&alice.get_json(&app.srv, "/auth/me").await), ["gh_100", "gh_101"]);
+        assert_eq!(bob_me["workspaces"][0]["permission"], "push");
+        assert_eq!(bob_me["workspaces"][2]["fullName"], "bob/tool");
+        let _ = (bob, carol);
+    }
+    #[tokio::test]
+    async fn only_members_mint_and_workspaces_cannot_be_created_or_joined() {
+        let app = start_app().await;
+        let (alice, _) = login_gh(&app, 1).await;
+        let (bob, _) = login_gh(&app, 2).await;
+        let (carol, _) = login_gh(&app, 3).await;
+
+        // Any permission may mint, as the numeric-id identity.
+        let minted = mint_ok(&app, &alice, "gh_100").await;
+        assert_eq!(minted["workspaceId"], "gh_100");
+        assert_eq!(minted["name"], "acme/api");
+        let peer = app.srv.state.store.get_peer(minted["instanceId"].as_str().unwrap()).unwrap().unwrap();
+        assert_eq!((peer.owner_discord_id.as_str(), peer.workspace_id.as_str()), ("github:1", "gh_100"));
+        mint_ok(&app, &alice, "gh_101").await; // read-only
+        mint_ok(&app, &bob, "gh_100").await;
+
+        // Non-members, strangers' repositories and unknown workspaces are 403; no session is 401.
+        for (who, ws) in [(&alice, "gh_200"), (&carol, "gh_100"), (&bob, "gh_999"), (&carol, "ws_nope")] {
+            assert_eq!(mint(&app, who, ws).await.status(), 403, "{ws}");
+        }
+        let anon = Browser::new(&app.srv);
+        assert_eq!(mint(&app, &anon, "gh_100").await.status(), 401);
+        // Cross-origin cookie posts are refused.
+        let res = alice
+            .send(
+                alice
+                    .client
+                    .post(app.srv.url("/api/workspaces/gh_100/peers"))
+                    .header("cookie", alice.cookie_header().unwrap())
+                    .header("origin", "https://evil.example")
+                    .json(&json!({"displayName": "x"})),
+            )
+            .await;
+        assert_eq!(res.status(), 403);
+
+        // The secret works for a fresh membership without asking GitHub.
+        let secret = minted["peerSecret"].as_str().unwrap();
+        let mut socket = try_hello(&app, secret).await.expect("member connects");
+        assert!(socket.ok("status", json!({})).await.is_object());
+        assert_eq!(app.gh.permission_calls(), 0);
+
+        // No anonymous workspaces and no invite codes: 410 for everyone.
+        for who in [&alice, &anon] {
+            let res = who
+                .send(who.post(&app.srv.url("/api/workspaces")).json(&json!({"name": "x", "displayName": "y"})))
+                .await;
+            assert_eq!(res.status(), 410);
+            assert_eq!(res.json::<Value>().await.unwrap(), json!({"error": "Workspaces come from GitHub repositories"}));
+            let res = who
+                .send(who.post(&app.srv.url("/api/workspaces/join")).json(&json!({"inviteCode": "join_x", "displayName": "y"})))
+                .await;
+            assert_eq!(res.status(), 410);
+            assert_eq!(res.json::<Value>().await.unwrap(), json!({"error": "Workspaces come from GitHub repositories"}));
+        }
+        assert_eq!(app.srv.state.store.list_peers().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn only_github_is_offered_in_app_mode() {
+        let app = start_app_with(
+            |c| {
+                c.discord_client_id = Some("d".into());
+                c.discord_client_secret = Some("s".into());
+                c.google_client_id = Some("g".into());
+                c.google_client_secret = Some("s".into());
+            },
+            |_| {},
+        )
+        .await;
+        let only_github = json!({"providers": [{"id": "github", "name": "GitHub"}]});
+        assert_eq!(http().get(app.srv.url("/auth/providers")).send().await.unwrap().json::<Value>().await.unwrap(), only_github);
+        let me: Value = http().get(app.srv.url("/auth/me")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(me, json!({"authenticated": false, "providers": only_github["providers"]}));
+        let health: Value = http().get(app.srv.url("/health")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(health["oauthEnabled"], true);
+
+        // Without the App, nothing GitHub-specific shows up.
+        let (plain, _, _) = start_oauth(&["github"], |_| {}).await;
+        let b = seed_session(&plain, "github:1", "github");
+        let me = b.get_json(&plain, "/auth/me").await;
+        assert!(me.get("githubApp").is_none(), "{me}");
+    }
+
+    #[tokio::test]
+    async fn legacy_workspaces_stay_with_their_owner() {
+        let app = start_app().await;
+        let legacy = seed_session(&app.srv, "1234567890", "discord");
+        app.srv.state.store.create_workspace("ws_legacy", "Legacy", "hash", Some("1234567890")).unwrap();
+        let me = legacy.get_json(&app.srv, "/auth/me").await;
+        assert_eq!(me["workspaces"][0]["workspaceId"], "ws_legacy");
+        assert_eq!(me["workspaces"][0]["github"], false);
+        mint_ok(&app, &legacy, "ws_legacy").await;
+        let (alice, _) = login_gh(&app, 1).await;
+        assert_eq!(mint(&app, &alice, "ws_legacy").await.status(), 403);
+        let res = legacy
+            .send(legacy.post(&app.srv.url("/api/workspaces")).json(&json!({"name": "x", "displayName": "y"})))
+            .await;
+        assert_eq!(res.status(), 410);
+        // GitHub members cannot reach a legacy workspace and legacy owners cannot reach a repository.
+        assert_eq!(mint(&app, &legacy, "gh_100").await.status(), 403);
+    }
+
+    #[tokio::test]
+    async fn next_sync_removes_lost_repositories_and_revokes_their_peers() {
+        let app = start_app().await;
+        let (alice, _) = login_gh(&app, 1).await;
+        let (bob, _) = login_gh(&app, 2).await;
+        let a_web = mint_ok(&app, &alice, "gh_101").await;
+        let a_api = mint_ok(&app, &alice, "gh_100").await;
+        let b_web = mint_ok(&app, &bob, "gh_101").await;
+        let (a_web_secret, a_api_secret, b_web_secret) = (
+            a_web["peerSecret"].as_str().unwrap(),
+            a_api["peerSecret"].as_str().unwrap(),
+            b_web["peerSecret"].as_str().unwrap(),
+        );
+        let mut live = try_hello(&app, a_web_secret).await.unwrap();
+        let mut other_repo = try_hello(&app, a_api_secret).await.unwrap();
+        let mut bobs = try_hello(&app, b_web_secret).await.unwrap();
+
+        app.gh.set_access(101, 1, None);
+        let (_, me) = login_gh(&app, 1).await;
+        assert_eq!(workspace_ids(&me), ["gh_100"]);
+        assert!(app.srv.state.store.get_member("gh_101", "github:1").unwrap().is_none());
+        assert!(!peer_is_live(&app, a_web_secret), "peer on the lost repository is revoked");
+        expect_kicked(&mut live).await;
+        assert!(Peer::try_connect(app.srv.addr, a_web_secret).await.is_err(), "revoked secret cannot reconnect");
+        assert_eq!(mint(&app, &alice, "gh_101").await.status(), 403);
+
+        // Everything else is untouched.
+        assert!(peer_is_live(&app, a_api_secret) && peer_is_live(&app, b_web_secret));
+        assert!(other_repo.ok("status", json!({})).await.is_object());
+        assert!(bobs.ok("status", json!({})).await.is_object());
+        assert!(app.srv.state.store.get_member("gh_101", "github:2").unwrap().is_some());
+        let actions: Vec<String> = app.srv.state.store.list_audit(100).unwrap().into_iter().map(|r| r.action).collect();
+        assert!(actions.contains(&"github:member-removed".to_string()), "{actions:?}");
+    }
+
+    #[tokio::test]
+    async fn stale_membership_is_reverified_on_hello_and_revoked_when_access_is_lost() {
+        let app = start_app().await;
+        let (alice, _) = login_gh(&app, 1).await;
+        let secret = mint_ok(&app, &alice, "gh_100").await["peerSecret"].as_str().unwrap().to_string();
+
+        // Fresh: no GitHub traffic.
+        drop(try_hello(&app, &secret).await.unwrap());
+        assert_eq!(app.gh.permission_calls(), 0);
+
+        // Stale but still a member: one installation token, one lookup of the login by numeric id, one
+        // permission check, and the membership is stamped again.
+        age_member(&app, "gh_100", "github:1", 20);
+        let before = checked_at(&app, "gh_100", "github:1");
+        let mut socket = try_hello(&app, &secret).await.unwrap();
+        assert!(socket.ok("status", json!({})).await.is_object());
+        assert_eq!((app.gh.mints(10), app.gh.permission_calls(), app.gh.id_lookups.load(Ordering::SeqCst)), (1, 1, 1));
+        assert!(checked_at(&app, "gh_100", "github:1") > before + 10 * MIN);
+        drop(try_hello(&app, &secret).await.unwrap());
+        assert_eq!(app.gh.permission_calls(), 1, "fresh again");
+
+        // The permission follows GitHub.
+        app.gh.set_access(100, 1, Some("write"));
+        age_member(&app, "gh_100", "github:1", 20);
+        drop(try_hello(&app, &secret).await.unwrap());
+        assert_eq!(app.srv.state.store.get_member("gh_100", "github:1").unwrap().unwrap().permission, "push");
+
+        // Access lost on GitHub: the next stale hello is refused and the peer is gone for good.
+        app.gh.set_access(100, 1, None);
+        age_member(&app, "gh_100", "github:1", 20);
+        let err = try_hello(&app, &secret).await.err().expect("hello refused");
+        assert_eq!(err["code"], "ACCESS_REVOKED");
+        assert!(!peer_is_live(&app, &secret));
+        assert!(app.srv.state.store.get_member("gh_100", "github:1").unwrap().is_none());
+        expect_kicked(&mut socket).await;
+        assert!(Peer::try_connect(app.srv.addr, &secret).await.is_err());
+        assert!(app.gh.jwt_failures.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mint_reverifies_a_stale_membership() {
+        let app = start_app().await;
+        let (alice, _) = login_gh(&app, 1).await;
+        age_member(&app, "gh_100", "github:1", 20);
+        app.gh.set_access(100, 1, None);
+        assert_eq!(mint(&app, &alice, "gh_100").await.status(), 403);
+        assert!(app.srv.state.store.get_member("gh_100", "github:1").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn github_outages_keep_access_for_an_hour_then_fail_closed() {
+        let app = start_app().await;
+        let (alice, _) = login_gh(&app, 1).await;
+        let secret = mint_ok(&app, &alice, "gh_100").await["peerSecret"].as_str().unwrap().to_string();
+        app.gh.data.lock().unwrap().permission_override = Some((502, false));
+
+        // Within the grace the old answer stands and nothing is stamped.
+        age_member(&app, "gh_100", "github:1", 20);
+        let stamp = checked_at(&app, "gh_100", "github:1");
+        drop(try_hello(&app, &secret).await.expect("kept within the hour"));
+        assert_eq!(checked_at(&app, "gh_100", "github:1"), stamp);
+        assert!(app.gh.permission_calls() >= 1);
+
+        // Rate limiting (403 with an exhausted quota) says nothing about the user either.
+        app.gh.data.lock().unwrap().permission_override = Some((403, true));
+        drop(try_hello(&app, &secret).await.expect("rate limits are not revocations"));
+        assert!(peer_is_live(&app, &secret));
+
+        // Past the grace: refused, but nothing is deleted, so recovery restores access.
+        app.gh.data.lock().unwrap().permission_override = Some((502, false));
+        age_member(&app, "gh_100", "github:1", 70);
+        let err = try_hello(&app, &secret).await.err().expect("fails closed");
+        assert_eq!(err["code"], "ACCESS_REVOKED");
+        assert!(peer_is_live(&app, &secret));
+        assert!(app.srv.state.store.get_member("gh_100", "github:1").unwrap().is_some());
+
+        app.gh.data.lock().unwrap().permission_override = None;
+        drop(try_hello(&app, &secret).await.expect("GitHub is back"));
+        assert!(checked_at(&app, "gh_100", "github:1") > coordinate_server::store::now_ms() - MIN);
+
+        // A 403 proves nothing about the user (allow lists, secondary rate limits): it is an outage, not a revocation.
+        app.gh.data.lock().unwrap().permission_override = Some((403, false));
+        age_member(&app, "gh_100", "github:1", 20);
+        drop(try_hello(&app, &secret).await.expect("kept within the grace"));
+        assert!(peer_is_live(&app, &secret));
+
+        // Only an explicit "no access" revokes.
+        app.gh.data.lock().unwrap().permission_override = None;
+        app.gh.set_access(100, 1, None);
+        age_member(&app, "gh_100", "github:1", 20);
+        assert!(try_hello(&app, &secret).await.is_err());
+        assert!(!peer_is_live(&app, &secret));
+    }
+
+    #[tokio::test]
+    async fn installation_tokens_are_cached_until_shortly_before_expiry() {
+        let app = start_app_with(|_| {}, |d| {
+            // Installation 11 hands out tokens that are already inside the refresh margin.
+            d.repos.push(repo(300, "short/lived", 12, &[(1, "read"), (2, "read")]));
+            d.token_ttl_secs = 240;
+        })
+        .await;
+        let (alice, _) = login_gh(&app, 1).await;
+        let (bob, _) = login_gh(&app, 2).await;
+        let a = mint_ok(&app, &alice, "gh_300").await["peerSecret"].as_str().unwrap().to_string();
+        let b = mint_ok(&app, &bob, "gh_300").await["peerSecret"].as_str().unwrap().to_string();
+        for _ in 0..2 {
+            for (user, secret) in [("github:1", &a), ("github:2", &b)] {
+                age_member(&app, "gh_300", user, 20);
+                drop(try_hello(&app, secret).await.unwrap());
+            }
+        }
+        assert_eq!(app.gh.mints(12), 4, "a token inside the five-minute margin is never reused");
+
+        // One-hour tokens are reused across users and checks.
+        app.gh.data.lock().unwrap().token_ttl_secs = 3600;
+        let a = mint_ok(&app, &alice, "gh_100").await["peerSecret"].as_str().unwrap().to_string();
+        let b = mint_ok(&app, &bob, "gh_100").await["peerSecret"].as_str().unwrap().to_string();
+        for _ in 0..2 {
+            for (user, secret) in [("github:1", &a), ("github:2", &b)] {
+                age_member(&app, "gh_100", user, 20);
+                drop(try_hello(&app, secret).await.unwrap());
+            }
+        }
+        assert_eq!(app.gh.mints(10), 1);
+        assert_eq!(app.gh.permission_calls(), 8);
+        // Every minted token was requested with a valid RS256 App JWT.
+        assert!(app.gh.jwt_failures.lock().unwrap().is_empty(), "{:?}", app.gh.jwt_failures.lock().unwrap());
+        assert_eq!(app.gh.jwts_ok.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn a_bad_app_jwt_is_never_mistaken_for_a_revocation() {
+        // The relay is configured with a different key than the one GitHub knows.
+        let other = include_str!("fixtures/throwaway-other-key.pem");
+        let app = start_app_with(
+            |c| c.github_app = Some(GithubAppConfig::new(APP_ID, "coordinate-test", other).unwrap()),
+            |_| {},
+        )
+        .await;
+        let (alice, _) = login_gh(&app, 1).await;
+        let secret = mint_ok(&app, &alice, "gh_100").await["peerSecret"].as_str().unwrap().to_string();
+        age_member(&app, "gh_100", "github:1", 20);
+        drop(try_hello(&app, &secret).await.expect("signature failure is a GitHub-side error: grace applies"));
+        assert_eq!(app.gh.jwt_failures.lock().unwrap().as_slice(), ["signature"]);
+        assert!(peer_is_live(&app, &secret));
+    }
+
+    #[tokio::test]
+    async fn renaming_a_repository_keeps_its_workspace() {
+        let app = start_app().await;
+        let (alice, _) = login_gh(&app, 1).await;
+        let secret = mint_ok(&app, &alice, "gh_100").await["peerSecret"].as_str().unwrap().to_string();
+        app.gh.data.lock().unwrap().repos[0].full_name = "acme/api-v2".into();
+
+        let (_, me) = login_gh(&app, 1).await;
+        assert_eq!(workspace_ids(&me), ["gh_100", "gh_101"]);
+        let renamed = me["workspaces"].as_array().unwrap().iter().find(|w| w["workspaceId"] == "gh_100").unwrap().clone();
+        assert_eq!((renamed["name"].as_str(), renamed["fullName"].as_str()), (Some("acme/api-v2"), Some("acme/api-v2")));
+        let rows: i64 = app.srv.state.store.lock().query_row("SELECT COUNT(*) FROM workspaces WHERE github_repo_id = 100", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 1);
+        // The existing peer keeps working and later checks use the new name.
+        assert!(peer_is_live(&app, &secret));
+        age_member(&app, "gh_100", "github:1", 20);
+        drop(try_hello(&app, &secret).await.unwrap());
+        assert_eq!(app.gh.permission_calls(), 1);
+    }
+
+
+    #[tokio::test]
+    async fn a_vanished_installation_is_refused_but_revoked_only_when_gone_twice() {
+        let app = start_app_with(|_| {}, |d| d.repos.push(repo(300, "gone/repo", 12, &[(1, "read"), (2, "write")]))).await;
+        let (alice, _) = login_gh(&app, 1).await;
+        let (bob, _) = login_gh(&app, 2).await;
+        let a = mint_ok(&app, &alice, "gh_300").await["peerSecret"].as_str().unwrap().to_string();
+        let b = mint_ok(&app, &bob, "gh_300").await["peerSecret"].as_str().unwrap().to_string();
+        let keep = mint_ok(&app, &bob, "gh_100").await["peerSecret"].as_str().unwrap().to_string();
+        let mut bobs_socket = try_hello(&app, &b).await.unwrap();
+
+        // First sighting: alice is refused, nothing is revoked or deleted, bob is not disturbed.
+        app.gh.data.lock().unwrap().gone.insert(12);
+        age_member(&app, "gh_300", "github:1", 20);
+        assert_eq!(try_hello(&app, &a).await.err().expect("refused")["code"], "ACCESS_REVOKED");
+        assert!(peer_is_live(&app, &a) && peer_is_live(&app, &b));
+        assert!(app.srv.state.store.get_member("gh_300", "github:1").unwrap().is_some());
+        assert!(bobs_socket.ok("status", json!({})).await.is_object());
+        // Seen again within five minutes: still only refused.
+        assert!(try_hello(&app, &a).await.is_err());
+        assert!(peer_is_live(&app, &a));
+
+        // It comes back (suspension lifted): access is restored with the same secret.
+        app.gh.data.lock().unwrap().gone.remove(&12);
+        drop(try_hello(&app, &a).await.expect("restored"));
+        assert!(app.srv.state.store.get_member("gh_300", "github:1").unwrap().is_some());
+        assert!(app.srv.state.github.gone_since.lock().unwrap().is_empty(), "recovery forgets the sighting");
+
+        // Gone again, and still gone five minutes after the first sighting: now it is permanent for everyone.
+        app.gh.data.lock().unwrap().gone.insert(12);
+        age_member(&app, "gh_300", "github:1", 20);
+        assert!(try_hello(&app, &a).await.is_err());
+        assert!(peer_is_live(&app, &a));
+        let long_ago = coordinate_server::store::now_ms() - 6 * MIN;
+        *app.srv.state.github.gone_since.lock().unwrap().get_mut("gh_300").unwrap() = long_ago;
+        assert!(try_hello(&app, &a).await.is_err());
+        assert!(!peer_is_live(&app, &a) && !peer_is_live(&app, &b));
+        expect_kicked(&mut bobs_socket).await;
+        assert!(app.srv.state.store.get_member("gh_300", "github:2").unwrap().is_none());
+        assert!(peer_is_live(&app, &keep), "other repositories are unaffected");
+    }
+
+    #[tokio::test]
+    async fn a_suspended_installation_and_a_reinstall_are_recoverable() {
+        let app = start_app().await;
+        let (alice, _) = login_gh(&app, 1).await;
+        let secret = mint_ok(&app, &alice, "gh_100").await["peerSecret"].as_str().unwrap().to_string();
+
+        // Suspended (403 on the token endpoint): refused, nothing revoked.
+        app.gh.data.lock().unwrap().suspended.insert(10);
+        age_member(&app, "gh_100", "github:1", 20);
+        assert!(try_hello(&app, &secret).await.is_err());
+        assert!(peer_is_live(&app, &secret));
+        assert!(app.srv.state.store.get_member("gh_100", "github:1").unwrap().is_some());
+
+        // Uninstalled and reinstalled under a new installation id: the next login moves the workspaces
+        // to it and the old secret works again without minting a new one.
+        {
+            let mut d = app.gh.data.lock().unwrap();
+            d.suspended.clear();
+            d.gone.insert(10);
+            for r in d.repos.iter_mut().filter(|r| r.installation == 10) {
+                r.installation = 13;
+            }
+        }
+        assert!(try_hello(&app, &secret).await.is_err(), "the old installation id is gone");
+        assert!(peer_is_live(&app, &secret));
+        let (_, me) = login_gh(&app, 1).await;
+        assert_eq!(workspace_ids(&me), ["gh_100", "gh_101"]);
+        assert_eq!(app.srv.state.store.get_workspace("gh_100").unwrap().unwrap().github_installation_id, Some(13));
+        drop(try_hello(&app, &secret).await.expect("restored by the sync"));
+        age_member(&app, "gh_100", "github:1", 20);
+        drop(try_hello(&app, &secret).await.expect("verified through the new installation"));
+        assert_eq!(app.gh.mints(13), 1);
+    }
+
+    #[tokio::test]
+    async fn a_repository_missing_from_the_installation_is_revoked_only_when_gone_twice() {
+        let app = start_app().await;
+        let (alice, _) = login_gh(&app, 1).await;
+        let (bob, _) = login_gh(&app, 2).await;
+        let a = mint_ok(&app, &alice, "gh_101").await["peerSecret"].as_str().unwrap().to_string();
+        let b = mint_ok(&app, &bob, "gh_101").await["peerSecret"].as_str().unwrap().to_string();
+        app.gh.data.lock().unwrap().repos.retain(|r| r.id != 101);
+        age_member(&app, "gh_101", "github:1", 20);
+        // The scoped token request itself is refused (422): refused now, kept.
+        assert!(try_hello(&app, &a).await.is_err());
+        assert!(peer_is_live(&app, &a) && peer_is_live(&app, &b));
+        *app.srv.state.github.gone_since.lock().unwrap().get_mut("gh_101").unwrap() = coordinate_server::store::now_ms() - 6 * MIN;
+        assert!(try_hello(&app, &a).await.is_err());
+        assert!(!peer_is_live(&app, &a) && !peer_is_live(&app, &b));
+    }
+
+    #[tokio::test]
+    async fn the_sweep_reverifies_stale_members_with_live_peers_and_drops_their_sockets() {
+        let app = start_app().await;
+        let (alice, _) = login_gh(&app, 1).await;
+        let (bob, _) = login_gh(&app, 2).await;
+        let (_carol, _) = login_gh(&app, 3).await;
+        let a = mint_ok(&app, &alice, "gh_100").await["peerSecret"].as_str().unwrap().to_string();
+        let b = mint_ok(&app, &bob, "gh_100").await["peerSecret"].as_str().unwrap().to_string();
+        let mut alice_socket = try_hello(&app, &a).await.unwrap();
+        let mut bob_socket = try_hello(&app, &b).await.unwrap();
+
+        // Fresh members are left alone.
+        assert_eq!(sweep_once(&app.srv.state).await, 0);
+        assert_eq!(app.gh.permission_calls(), 0);
+
+        // Between the sweep threshold (10 min) and the hello threshold (15 min): the sweep catches
+        // alice's loss without waiting for her next hello; bob is confirmed and stamped.
+        app.gh.set_access(100, 1, None);
+        age_member(&app, "gh_100", "github:1", 12);
+        age_member(&app, "gh_100", "github:2", 12);
+        assert_eq!(sweep_once(&app.srv.state).await, 1);
+        expect_kicked(&mut alice_socket).await;
+        assert!(!peer_is_live(&app, &a) && peer_is_live(&app, &b));
+        assert!(bob_socket.ok("status", json!({})).await.is_object());
+        assert!(checked_at(&app, "gh_100", "github:2") > coordinate_server::store::now_ms() - MIN);
+        // Members without live peers cost nothing: carol (stale, no peers) was never looked up.
+        app.srv.state.store.lock().execute("UPDATE workspace_members SET checked_at = 1", []).unwrap();
+        let calls = app.gh.permission_calls();
+        assert_eq!(sweep_once(&app.srv.state).await, 0);
+        assert_eq!(app.gh.permission_calls(), calls + 1, "only bob");
+    }
+
+    #[tokio::test]
+    async fn a_failed_sync_changes_nothing_and_does_not_block_login() {
+        let app = start_app().await;
+        let (alice, _) = login_gh(&app, 1).await;
+        let secret = mint_ok(&app, &alice, "gh_100").await["peerSecret"].as_str().unwrap().to_string();
+        app.gh.data.lock().unwrap().list_status = 500;
+        let (b, me) = login_gh(&app, 1).await;
+        assert_eq!(workspace_ids(&me), ["gh_100", "gh_101"]);
+        assert!(peer_is_live(&app, &secret));
+        assert_eq!(mint(&app, &b, "gh_100").await.status(), 201);
+        app.gh.data.lock().unwrap().list_status = 200;
+    }
+
+    #[tokio::test]
+    async fn large_listings_are_paged_and_capped_without_revoking() {
+        let many = |from: u64, n: u64| (from..from + n).map(|i| repo(i, &format!("big/r{i}"), 20, &[(1, "read")])).collect::<Vec<_>>();
+        let app = start_app_with(|_| {}, |d| {
+            d.repos = many(1000, 150);
+        })
+        .await;
+        let (_, me) = login_gh(&app, 1).await;
+        assert_eq!(me["workspaces"].as_array().unwrap().len(), 150, "two pages");
+
+        let app = start_app_with(|_| {}, |d| {
+            d.repos = many(1000, 250);
+        })
+        .await;
+        app.srv
+            .state
+            .store
+            .sync_github_memberships(
+                "github:1",
+                &[coordinate_server::store::RepoGrant { repo_id: 7, installation_id: 20, full_name: "old/kept".into(), permission: "pull".into() }],
+                true,
+            )
+            .unwrap();
+        let (_, me) = login_gh(&app, 1).await;
+        // 200 workspaces per account and sync; the listing is partial, so the earlier membership survives.
+        assert_eq!(me["workspaces"].as_array().unwrap().len(), 201);
+        assert!(app.srv.state.store.get_member("gh_7", "github:1").unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn app_install_return_restarts_the_login() {
+        let app = start_app().await;
+        // GitHub's "request user authorization during installation" lands on the callback without our state.
+        let res = http().get(app.srv.url("/auth/github/callback?code=abc&installation_id=5&setup_action=install")).send().await.unwrap();
+        assert_eq!(res.status(), 302);
+        assert_eq!(res.headers()["location"], "/auth/github");
+        let res = http().get(app.srv.url("/auth/github/callback?code=abc")).send().await.unwrap();
+        assert_eq!(res.status(), 400);
+        // The restarted login is the ordinary consent redirect.
+        let res = http().get(app.srv.url("/auth/github")).send().await.unwrap();
+        assert_eq!(res.status(), 302);
+        assert!(location(&res).contains("/login/oauth/authorize?"));
+    }
+
+    #[tokio::test]
+    async fn github_workspaces_fail_closed_without_the_app() {
+        let (srv, _, _) = start_oauth(&["github"], |_| {}).await;
+        srv.state
+            .store
+            .sync_github_memberships(
+                "github:1",
+                &[coordinate_server::store::RepoGrant { repo_id: 5, installation_id: 1, full_name: "o/r".into(), permission: "admin".into() }],
+                true,
+            )
+            .unwrap();
+        let b = seed_session(&srv, "github:1", "github");
+        let mint = srv.url("/api/workspaces/gh_5/peers");
+        assert_eq!(b.send(b.post(&mint).json(&json!({"displayName": "x"}))).await.status(), 403);
+        // A peer that exists anyway cannot connect: nothing can vouch for the repository.
+        srv.state.store.issue_peer("inst_x", "github:1", "X", &hash_secret("s3cret"), "gh_5").unwrap();
+        let mut p = Peer::connect(srv.addr, "s3cret").await;
+        p.send(hello_frame()).await;
+        assert_eq!(p.recv().await["code"], "ACCESS_REVOKED");
+    }
+
+    #[tokio::test]
+    async fn landing_page_has_the_github_app_flow() {
+        let app = start_app().await;
+        let html = http().get(app.srv.url("/")).send().await.unwrap().text().await.unwrap();
+        for needle in ["Connect agent", "Add repository", "Refresh", "installation_id", "githubApp", "/auth/github"] {
+            assert!(html.contains(needle), "relay.html lacks {needle:?}");
+        }
+        for sink in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"] {
+            assert!(!html.contains(sink), "relay.html must not use {sink}");
+        }
+    }
+    #[tokio::test]
+    async fn verification_is_by_repository_id_with_least_privilege_tokens() {
+        let app = start_app_with(|_| {}, |d| {
+            // After the rename, another repository takes over the old name; alice cannot see it.
+            d.repos.push(repo(999, "acme/api", 10, &[(2, "admin")]));
+            d.repos[0].full_name = "acme/api-renamed".into();
+        })
+        .await;
+        let (alice, _) = login_gh(&app, 1).await;
+        // The stored name is stale: it still says acme/api, which is now someone else's repository.
+        app.srv
+            .state
+            .store
+            .lock()
+            .execute("UPDATE workspaces SET github_full_name = 'acme/api', name = 'acme/api' WHERE workspace_id = 'gh_100'", [])
+            .unwrap();
+        let secret = mint_ok(&app, &alice, "gh_100").await["peerSecret"].as_str().unwrap().to_string();
+        age_member(&app, "gh_100", "github:1", 20);
+        drop(try_hello(&app, &secret).await.expect("verified by id, not by the stale name"));
+        assert_eq!(app.srv.state.store.get_member("gh_100", "github:1").unwrap().unwrap().permission, "admin");
+
+        let paths: Vec<String> = app.gh.calls.lock().unwrap().iter().map(|(p, _)| p.clone()).collect();
+        assert!(paths.contains(&"/repositories/100/collaborators/alice/permission".to_string()), "{paths:?}");
+        assert!(paths.iter().all(|p| !p.starts_with("/repos/")), "no name-based endpoint: {paths:?}");
+
+        // Tokens are minted with metadata:read only, scoped to the one repository, and cached per repository.
+        assert_eq!(
+            app.gh.data.lock().unwrap().token_requests,
+            [json!({"permissions": {"metadata": "read"}, "repository_ids": [100]})]
+        );
+        let other = mint_ok(&app, &alice, "gh_101").await["peerSecret"].as_str().unwrap().to_string();
+        age_member(&app, "gh_101", "github:1", 20);
+        drop(try_hello(&app, &other).await.unwrap());
+        assert_eq!(app.gh.mints(10), 2);
+        assert_eq!(app.gh.data.lock().unwrap().token_requests[1]["repository_ids"], json!([101]));
+        // The sync refreshes the display name.
+        let (_, me) = login_gh(&app, 1).await;
+        assert_eq!(me["workspaces"][0]["fullName"], "acme/api-renamed");
+    }
+
+    #[tokio::test]
+    async fn enterprise_managed_user_logins_with_underscores_verify() {
+        let app = start_app_with(|_| {}, |d| d.repos.push(repo(500, "emu/repo", 10, &[(4, "read")]))).await;
+        let (emu, _) = login_gh(&app, 4).await;
+        let secret = mint_ok(&app, &emu, "gh_500").await["peerSecret"].as_str().unwrap().to_string();
+        age_member(&app, "gh_500", "github:4", 20);
+        drop(try_hello(&app, &secret).await.expect("octocat_acme verifies"));
+        assert_eq!(app.gh.permission_calls(), 1);
+        assert!(app.gh.calls.lock().unwrap().iter().any(|(p, _)| p == "/repositories/500/collaborators/octocat_acme/permission"));
+    }
+
+    #[tokio::test]
+    async fn members_stuck_on_errors_back_off_instead_of_starving_the_sweep() {
+        let app = start_app().await;
+        let (alice, _) = login_gh(&app, 1).await;
+        let (bob, _) = login_gh(&app, 2).await;
+        let a = mint_ok(&app, &alice, "gh_100").await["peerSecret"].as_str().unwrap().to_string();
+        let _ = mint_ok(&app, &bob, "gh_100").await;
+        age_member(&app, "gh_100", "github:1", 12);
+        age_member(&app, "gh_100", "github:2", 12);
+
+        app.gh.data.lock().unwrap().permission_override = Some((502, false));
+        assert_eq!(sweep_once(&app.srv.state).await, 0);
+        assert_eq!(app.gh.permission_calls(), 2);
+        // Within the backoff nobody is retried, so the same members do not keep eating the batch.
+        assert_eq!(sweep_once(&app.srv.state).await, 0);
+        assert_eq!(app.gh.permission_calls(), 2);
+        // A hello still tries (and a recovered GitHub clears the backoff).
+        app.gh.data.lock().unwrap().permission_override = None;
+        age_member(&app, "gh_100", "github:1", 20);
+        drop(try_hello(&app, &a).await.unwrap());
+        assert_eq!(app.gh.permission_calls(), 3);
+        // After the backoff the sweep tries again.
+        app.srv
+            .state
+            .store
+            .lock()
+            .execute("UPDATE workspace_members SET last_attempt = ?1", [coordinate_server::store::now_ms() - 11 * MIN])
+            .unwrap();
+        assert_eq!(sweep_once(&app.srv.state).await, 0);
+        assert_eq!(app.gh.permission_calls(), 4, "bob only: alice was just confirmed");
+    }
+
+    #[tokio::test]
+    async fn the_sweep_drains_a_large_backlog_within_its_budget() {
+        let app = start_app_with(|_| {}, |d| {
+            let mut access = HashMap::new();
+            for id in 1000..1250u64 {
+                d.users.insert(id, format!("user{id}"));
+                access.insert(id, "read");
+            }
+            d.repos.push(Repo { id: 600, full_name: "bulk/repo".into(), installation: 10, access });
+        })
+        .await;
+        let store = &app.srv.state.store;
+        for id in 1000..1250u64 {
+            let user = format!("github:{id}");
+            let grant = coordinate_server::store::RepoGrant { repo_id: 600, installation_id: 10, full_name: "bulk/repo".into(), permission: "pull".into() };
+            store.sync_github_memberships(&user, &[grant], true).unwrap();
+            store.issue_peer(&format!("inst_{id}"), &user, "n", &hash_secret(&format!("s{id}")), "gh_600").unwrap();
+        }
+        store.lock().execute("UPDATE workspace_members SET checked_at = ?1", [coordinate_server::store::now_ms() - 12 * MIN]).unwrap();
+
+        // No budget, no work.
+        assert_eq!(coordinate_server::github_app::sweep_with_budget(&app.srv.state, Duration::ZERO).await, 0);
+        assert_eq!(app.gh.permission_calls(), 0);
+        // More members than the old 200-per-tick cap are all re-verified in one tick.
+        assert_eq!(sweep_once(&app.srv.state).await, 0);
+        assert_eq!(app.gh.permission_calls(), 250);
+        assert!(store.list_stale_members(coordinate_server::store::now_ms() - 10 * MIN, 0, 10).unwrap().is_empty());
+        // One scoped token serves the backlog; only the first concurrent wave (4) can race to mint it.
+        assert!((1..=4).contains(&app.gh.mints(10)), "{}", app.gh.mints(10));
+    }
+
+    #[tokio::test]
+    async fn me_does_not_list_repositories_the_user_lost() {
+        let app = start_app().await;
+        let (alice, _) = login_gh(&app, 1).await;
+        age_member(&app, "gh_101", "github:1", 20);
+        age_member(&app, "gh_100", "github:1", 20);
+        app.gh.set_access(101, 1, None);
+        let me = alice.get_json(&app.srv, "/auth/me").await;
+        assert_eq!(workspace_ids(&me), ["gh_100"]);
+        assert!(app.srv.state.store.get_member("gh_101", "github:1").unwrap().is_none());
+        // GitHub down: stale rows are kept within the grace window.
+        age_member(&app, "gh_100", "github:1", 20);
+        app.gh.data.lock().unwrap().permission_override = Some((502, false));
+        assert_eq!(workspace_ids(&alice.get_json(&app.srv, "/auth/me").await), ["gh_100"]);
+    }
+
+    #[tokio::test]
+    async fn me_rechecks_a_bounded_number_of_stale_rows_per_call() {
+        let app = start_app_with(|_| {}, |d| {
+            d.repos = (1000..1012u64).map(|i| repo(i, &format!("big/r{i}"), 20, &[(1, "read")])).collect();
+        })
+        .await;
+        let (alice, me) = login_gh(&app, 1).await;
+        assert_eq!(me["workspaces"].as_array().unwrap().len(), 12);
+        app.srv.state.store.lock().execute("UPDATE workspace_members SET checked_at = ?1", [coordinate_server::store::now_ms() - 20 * MIN]).unwrap();
+        let me = alice.get_json(&app.srv, "/auth/me").await;
+        assert_eq!(me["workspaces"].as_array().unwrap().len(), 10);
+        assert_eq!(app.gh.permission_calls(), 10);
+        let me = alice.get_json(&app.srv, "/auth/me").await;
+        assert_eq!(me["workspaces"].as_array().unwrap().len(), 12);
+        assert_eq!(app.gh.permission_calls(), 12);
+    }
+
+    #[tokio::test]
+    async fn one_failing_installation_does_not_abort_the_login_sync() {
+        let app = start_app_with(|_| {}, |d| d.repos.push(repo(400, "alice/own", 11, &[(1, "admin")]))).await;
+        let (_, me) = login_gh(&app, 1).await;
+        assert_eq!(workspace_ids(&me), ["gh_100", "gh_101", "gh_400"]);
+
+        // Installation 11 starts failing; alice meanwhile lost acme/web. The healthy installation is
+        // synced, nothing is removed from an incomplete listing.
+        {
+            let mut d = app.gh.data.lock().unwrap();
+            d.failing_installations.insert(11);
+        }
+        app.gh.set_access(101, 1, None);
+        app.gh.set_access(100, 1, Some("write"));
+        let (_, me) = login_gh(&app, 1).await;
+        assert!(workspace_ids(&me).contains(&"gh_400".to_string()), "kept: its listing failed");
+        assert!(workspace_ids(&me).contains(&"gh_101".to_string()), "not removed from an incomplete listing");
+        assert_eq!(app.srv.state.store.get_member("gh_100", "github:1").unwrap().unwrap().permission, "push", "the healthy installation was applied");
+
+        // Once the installation answers again the stale membership goes.
+        app.gh.data.lock().unwrap().failing_installations.clear();
+        let (_, me) = login_gh(&app, 1).await;
+        assert_eq!(workspace_ids(&me), ["gh_100", "gh_400"]);
+    }
+
+    #[tokio::test]
+    async fn minting_is_rate_limited_per_user() {
+        let app = start_app().await;
+        let (alice, _) = login_gh(&app, 1).await;
+        let (bob, _) = login_gh(&app, 2).await;
+        for _ in 0..20 {
+            assert_eq!(mint(&app, &alice, "gh_100").await.status(), 201);
+        }
+        assert_eq!(mint(&app, &alice, "gh_100").await.status(), 429);
+        assert_eq!(mint(&app, &alice, "gh_101").await.status(), 429, "per user, not per workspace");
+        assert_eq!(mint(&app, &bob, "gh_100").await.status(), 201, "other users are unaffected");
+        assert_eq!(app.srv.state.store.list_peers().unwrap().len(), 21);
+    }
+
+    #[tokio::test]
+    async fn waiting_too_long_for_a_verification_slot_counts_as_an_outage() {
+        let app = start_app_full(|_| {}, |_| {}, |state| state.github.check_wait = Duration::from_millis(100)).await;
+        let (alice, _) = login_gh(&app, 1).await;
+        let secret = mint_ok(&app, &alice, "gh_100").await["peerSecret"].as_str().unwrap().to_string();
+        // Every slot taken (the relay has 8).
+        let slots = app.srv.state.github.checks.acquire_many(8).await.unwrap();
+        age_member(&app, "gh_100", "github:1", 20);
+        drop(try_hello(&app, &secret).await.expect("grace applies instead of hanging"));
+        assert_eq!(app.gh.permission_calls(), 0);
+        age_member(&app, "gh_100", "github:1", 70);
+        assert!(try_hello(&app, &secret).await.is_err());
+        assert!(peer_is_live(&app, &secret), "a timeout never revokes");
+        drop(slots);
+        drop(try_hello(&app, &secret).await.expect("slots free again"));
+    }
+}

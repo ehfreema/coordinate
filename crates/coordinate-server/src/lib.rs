@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod board;
 pub mod config;
+pub mod github_app;
 pub mod http;
 pub mod oauth;
 pub mod store;

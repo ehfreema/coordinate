@@ -58,6 +58,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let store = Arc::new(Store::open(&config.db_path)?);
     let board = Arc::new(BoardService::new(config.clone(), store.clone()));
     let state = Arc::new(AppState::new(config.clone(), store, board));
+    if let Some(app) = config.github_app.as_ref().filter(|_| config.app_mode()) {
+        tracing::info!("[coordinate] GitHub App mode (app {}): workspaces are repositories", app.app_id);
+        coordinate_server::github_app::spawn_sweeper(state.clone());
+    }
     let app = build_router(state);
 
     let listener = tokio::net::TcpListener::bind((config.host.as_str(), config.port)).await?;

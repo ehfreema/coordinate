@@ -258,5 +258,6 @@ See [`../ENVELOPE.md`](../ENVELOPE.md) for the message envelope, delivery, ack a
 
 ## Next
 
+- [Shared-Repo Agent Protocol](./agent-protocol.md)
 - [Quickstart](./quickstart.md)
 - [Self-hosting](./self-hosting.md)

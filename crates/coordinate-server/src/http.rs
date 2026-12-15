@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 use crate::auth::{generate_peer_secret, generate_prefixed_token, hash_secret, AuthRateLimiter};
 use crate::board::BoardService;
 use crate::config::ServerConfig;
+use crate::github_app::{self, Access, GithubRuntime};
 use crate::store::Store;
 use crate::{oauth, ws};
 
@@ -31,6 +32,9 @@ const RELAY_RATE_LIMIT_MAX: usize = 20;
 const RELAY_RATE_LIMIT_WINDOW_MS: u64 = 10 * 60 * 1000;
 const OAUTH_RATE_LIMIT_MAX: usize = 30;
 const OAUTH_RATE_LIMIT_WINDOW_MS: u64 = 10 * 60 * 1000;
+/// Agent secrets one signed-in user may mint per hour.
+const MINT_RATE_LIMIT_MAX: usize = 20;
+const MINT_RATE_LIMIT_WINDOW_MS: u64 = 60 * 60 * 1000;
 
 const CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
 connect-src 'self'; img-src 'self' data: https://avatars.githubusercontent.com https://*.googleusercontent.com \
@@ -47,6 +51,8 @@ pub struct AppState {
     pub relay_rate_limiter: AuthRateLimiter,
     /// `/auth/<id>` and `/auth/<id>/callback` requests per client IP.
     pub oauth_rate_limiter: AuthRateLimiter,
+    /// `POST /api/workspaces/{id}/peers` per signed-in user.
+    pub mint_rate_limiter: AuthRateLimiter,
     // Provider base URLs. Fixed at construction (never read from the environment) so only code
     // embedding the server, such as tests pointing at a mock provider, can change them.
     /// Discord API/website.
@@ -62,6 +68,8 @@ pub struct AppState {
     /// Google OpenID Connect userinfo endpoint.
     pub google_userinfo_base: String,
     pub http_client: reqwest::Client,
+    /// GitHub App mode: installation-token cache and verification bounds.
+    pub github: GithubRuntime,
 }
 
 impl AppState {
@@ -80,6 +88,7 @@ impl AppState {
             ws_rate_limiter,
             relay_rate_limiter: AuthRateLimiter::new(RELAY_RATE_LIMIT_MAX, RELAY_RATE_LIMIT_WINDOW_MS),
             oauth_rate_limiter: AuthRateLimiter::new(OAUTH_RATE_LIMIT_MAX, OAUTH_RATE_LIMIT_WINDOW_MS),
+            mint_rate_limiter: AuthRateLimiter::new(MINT_RATE_LIMIT_MAX, MINT_RATE_LIMIT_WINDOW_MS),
             discord_api_base: "https://discord.com".to_string(),
             github_web_base: "https://github.com".to_string(),
             github_api_base: "https://api.github.com".to_string(),
@@ -87,6 +96,7 @@ impl AppState {
             google_token_base: "https://oauth2.googleapis.com".to_string(),
             google_userinfo_base: "https://openidconnect.googleapis.com".to_string(),
             http_client,
+            github: GithubRuntime::default(),
         }
     }
 }
@@ -312,12 +322,20 @@ async fn install_script() -> Response {
     (StatusCode::OK, headers, INSTALL_SH).into_response()
 }
 
+/// In GitHub App mode workspaces are repositories: no anonymous workspaces, no invite codes.
+fn workspaces_from_github() -> Response {
+    json_error(StatusCode::GONE, "Workspaces come from GitHub repositories")
+}
+
 async fn create_workspace(
     State(state): State<Arc<AppState>>,
     MaybeAddr(addr): MaybeAddr,
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
+    if state.config.app_mode() {
+        return workspaces_from_github();
+    }
     if let Some(r) = rate_limited(&state, &headers, addr) {
         return r;
     }
@@ -383,6 +401,9 @@ async fn join_workspace(
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
+    if state.config.app_mode() {
+        return workspaces_from_github();
+    }
     if let Some(r) = rate_limited(&state, &headers, addr) {
         return r;
     }
@@ -435,7 +456,8 @@ async fn join_workspace(
     )
 }
 
-/// "Mint Agent Secret": a signed-in workspace owner adds another agent to their workspace.
+/// "Mint Agent Secret": a signed-in workspace owner adds another agent to their workspace. For a
+/// GitHub workspace anyone who can see the repository may, checked against GitHub when stale.
 async fn mint_peer(
     State(state): State<Arc<AppState>>,
     Path(workspace_id): Path<String>,
@@ -448,14 +470,24 @@ async fn mint_peer(
     if let Err(r) = oauth::check_same_origin(&headers, &state) {
         return r;
     }
+    if !state.mint_rate_limiter.check_and_record(&session.discord_user_id) {
+        return json_error(StatusCode::TOO_MANY_REQUESTS, "Too many requests, try again later");
+    }
     let workspace = match state.store.get_workspace(&workspace_id) {
         Ok(w) => w,
         Err(e) => return internal_error("get_workspace", e),
     };
-    let Some(workspace) = workspace.filter(|w| w.owner_discord_id.as_deref() == Some(session.discord_user_id.as_str()))
-    else {
+    let Some(workspace) = workspace else {
         return json_error(StatusCode::FORBIDDEN, "You do not own this workspace");
     };
+    if workspace.github_repo_id.is_some() {
+        let access = github_app::check_access(&state, &workspace, &session.discord_user_id).await;
+        if !matches!(access, Access::Allowed(_)) {
+            return json_error(StatusCode::FORBIDDEN, "You do not have access to this repository");
+        }
+    } else if workspace.owner_discord_id.as_deref() != Some(session.discord_user_id.as_str()) {
+        return json_error(StatusCode::FORBIDDEN, "You do not own this workspace");
+    }
     let body = match parse_json_body(body) {
         Ok(b) => b,
         Err(r) => return r,

@@ -65,6 +65,8 @@ pub struct PeerConn {
     pub head_commit: RwLock<Option<String>>,
     pub roles: RwLock<Vec<String>>,
     pub tx: mpsc::UnboundedSender<ServerFrame>,
+    /// Signalled to make the socket task close this connection (access revoked).
+    pub kill: Notify,
 }
 
 fn read<T: Clone>(lock: &RwLock<T>) -> T {
@@ -95,6 +97,7 @@ impl PeerConn {
             head_commit: RwLock::new(head_commit),
             roles: RwLock::new(roles),
             tx,
+            kill: Notify::new(),
         }
     }
 
@@ -821,6 +824,27 @@ impl BoardService {
     }
 
     // ------------------------------------------------------- lifecycle
+
+    /// Tells the live connections of `instance_ids` why they are being dropped, then closes them.
+    /// The peers' secrets must already be revoked so they cannot simply reconnect.
+    pub fn kick_peers(&self, instance_ids: &[String], code: &str, message: &str) {
+        if instance_ids.is_empty() {
+            return;
+        }
+        let doomed: Vec<Arc<PeerConn>> = self
+            .active_connections
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|c| instance_ids.contains(&c.instance_id))
+            .cloned()
+            .collect();
+        for conn in doomed {
+            conn.send(ServerFrame::error(code, message));
+            // `notify_one` keeps a permit, so a socket task that is not waiting yet still sees it.
+            conn.kill.notify_one();
+        }
+    }
 
     pub fn on_connect(&self, conn: &Arc<PeerConn>) {
         self.active_connections
