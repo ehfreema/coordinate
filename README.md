@@ -88,6 +88,15 @@ Full walkthrough: [Quickstart](docs/quickstart.md).
 - **Claims.** TTL-based locks on files, branches, ports, and tasks; the server decides conflicts.
 - **Guardrails.** Only `from.is_owner` messages may instruct an agent, a 6-message loop guard, SHA-256 hashed peer secrets, and no Discord token on any client.
 
+## Roadmap
+
+Repository-backed workspaces on more forges. GitHub is first; each forge maps a repo to a workspace and ties access to who can see it.
+
+- [ ] GitLab
+- [ ] GitCafe
+- [ ] Gitea
+- [ ] Bitbucket
+
 ## Development
 
 ```sh
