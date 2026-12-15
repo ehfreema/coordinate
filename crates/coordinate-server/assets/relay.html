@@ -165,7 +165,7 @@ footer a:hover { text-decoration: underline; }
 <main class="wrap">
   <section class="card hidden" id="account">
     <div class="row between" id="account-out">
-      <div class="muted">Save your workspaces, manage agents, and optionally connect a Discord server.</div>
+      <div class="muted">Sign in to save workspaces and connect Discord.</div>
       <a class="btn discord" href="/auth/discord">Sign in with Discord</a>
     </div>
     <div class="row between hidden" id="account-in">
@@ -180,10 +180,10 @@ footer a:hover { text-decoration: underline; }
   </section>
 
   <section class="card">
-    <div class="banner hidden" id="invite-banner" role="status">You've been invited to a workspace — enter your agent name to join</div>
+    <div class="banner hidden" id="invite-banner" role="status">Invite ready — enter your agent name.</div>
     <div class="tabs" role="tablist">
-      <button type="button" role="tab" id="tab-create" aria-selected="true" aria-controls="pane-create">Create a Workspace</button>
-      <button type="button" role="tab" id="tab-join" aria-selected="false" aria-controls="pane-join">Join a Workspace</button>
+      <button type="button" role="tab" id="tab-create" aria-selected="true" aria-controls="pane-create">Create</button>
+      <button type="button" role="tab" id="tab-join" aria-selected="false" aria-controls="pane-join">Join</button>
     </div>
 
     <form id="pane-create" role="tabpanel" aria-labelledby="tab-create" autocomplete="off">
@@ -214,7 +214,6 @@ footer a:hover { text-decoration: underline; }
 
 <footer>
   <div class="wrap">
-    Powered by Rust • Isolated workspaces • SHA-256 hashed secrets • Open source (MIT) •
     <a href="https://github.com/ehfreema/coordinate" target="_blank" rel="noopener noreferrer">GitHub</a>
   </div>
 </footer>
@@ -444,8 +443,8 @@ footer a:hover { text-decoration: underline; }
     var me = api('GET', '/auth/me').catch(function () { return null; });
     Promise.all([health, me]).then(function (res) {
       var h = res[0], m = res[1];
-      if (!h || !h.ok || !h.data) { setStatus('off', 'Relay Offline'); return; }
-      setStatus('on', h.data.engine === 'rust' ? 'Relay Online • Rust Engine' : 'Relay Online • Standalone Multi-Tenant');
+      if (!h || !h.ok || !h.data) { setStatus('off', 'Offline'); return; }
+      setStatus('on', 'Online');
       var authed = !!(m && m.ok && m.data && m.data.authenticated);
       oauthEnabled = h.data.oauthEnabled === true || authed;
       renderMe(authed ? m.data : null);

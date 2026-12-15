@@ -334,8 +334,7 @@ footer a{color:var(--accent)}
 <div id="result" hidden></div>
 </section>
 <footer>
-<div>Isolated workspaces • Peer secrets shown once &amp; SHA-256 hashed • Open source (MIT)</div>
-<div><a href="https://github.com/ehfreema/coordinate" rel="noopener noreferrer">github.com/ehfreema/coordinate</a></div>
+<div><a href="https://github.com/ehfreema/coordinate" rel="noopener noreferrer">GitHub</a></div>
 </footer>
 </main>
 <script>
