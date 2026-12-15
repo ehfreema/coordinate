@@ -6,13 +6,6 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /app/crates/coordinate-server
-# Dependencies first: this layer is reused until Cargo.toml / Cargo.lock change.
-COPY crates/coordinate-server/Cargo.toml crates/coordinate-server/Cargo.lock ./
-RUN mkdir src \
- && echo 'fn main() {}' > src/main.rs \
- && : > src/lib.rs \
- && cargo build --release \
- && rm -rf src target/release/coordinate-server target/release/deps/coordinate_server* target/release/deps/libcoordinate_server* target/release/.fingerprint/coordinate-server-*
 COPY crates/coordinate-server/ ./
 RUN cargo build --release
 
