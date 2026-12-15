@@ -485,6 +485,37 @@ impl Store {
         rows
     }
 
+    /// Recent audit events belonging to one workspace. Audit rows carry no
+    /// workspace column: peer lifecycle rows name the workspace in their
+    /// detail ("{instance} in {workspace}"), and board events (claims,
+    /// invites) are acted by a peer instance of the workspace.
+    pub fn list_audit_for_workspace(&self, workspace_id: &str, limit: usize) -> rusqlite::Result<Vec<AuditRow>> {
+        // Escape LIKE wildcards in the (already authorised) workspace id.
+        let pattern = workspace_id.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+        let db = self.lock();
+        let mut stmt = db.prepare(
+            "SELECT a.id, a.ts, a.actor, a.action, a.detail FROM audit a
+             WHERE a.detail = ?1
+                OR a.detail LIKE '% in ' || ?2 ESCAPE '\\'
+                OR a.actor IN (SELECT instance_id FROM peers WHERE workspace_id = ?1)
+                OR EXISTS (SELECT 1 FROM peers p WHERE p.workspace_id = ?1
+                            AND instr(a.detail, p.instance_id) > 0)
+             ORDER BY a.id DESC LIMIT ?3",
+        )?;
+        let rows = stmt
+            .query_map(params![workspace_id, pattern, limit as i64], |r| {
+                Ok(AuditRow {
+                    id: r.get(0)?,
+                    ts: r.get(1)?,
+                    actor: r.get(2)?,
+                    action: r.get(3)?,
+                    detail: r.get(4)?,
+                })
+            })?
+            .collect();
+        rows
+    }
+
     // ---------------------------------------------------------- projects
 
     pub fn upsert_project(&self, project_id: &str, forum_channel_id: &str) -> rusqlite::Result<()> {
@@ -1369,6 +1400,27 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].action, "did:other");
         assert_eq!(rows[1].detail.as_deref(), Some("detail"));
+    }
+
+    #[test]
+    fn audit_for_workspace_matches_peer_and_workspace_events_only() {
+        let store = Store::open_in_memory().unwrap();
+        store.create_workspace("ws_1", "One", "inv1", Some("user-1")).unwrap();
+        store.create_workspace("ws_2", "Two", "inv2", Some("user-2")).unwrap();
+        store.issue_peer("inst_a", "user-1", "Ann", "ha", "ws_1").unwrap();
+        store.issue_peer("inst_b", "user-2", "Bob", "hb", "ws_2").unwrap();
+        store.audit("relay", "workspace:created", Some("ws_1"));
+        store.audit("user-1", "peer:minted", Some("inst_a in ws_1"));
+        store.audit("inst_a", "claim:acquired", Some("src/main.rs"));
+        store.audit("user-2", "peer:minted", Some("inst_b in ws_2"));
+        store.audit("inst_b", "claim:acquired", Some("src/lib.rs"));
+        store.audit("relay", "relay:rate-limited", Some("203.0.113.1"));
+
+        let rows = store.list_audit_for_workspace("ws_1", 100).unwrap();
+        let actions: Vec<&str> = rows.iter().map(|r| r.action.as_str()).collect();
+        assert_eq!(actions, ["claim:acquired", "peer:minted", "workspace:created"], "{rows:?}");
+        assert_eq!(store.list_audit_for_workspace("ws_2", 100).unwrap().len(), 2);
+        assert!(store.list_audit_for_workspace("ws_missing", 100).unwrap().is_empty());
     }
 
     #[test]

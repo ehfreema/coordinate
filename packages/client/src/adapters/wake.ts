@@ -1,6 +1,8 @@
 import { execFile, spawn } from 'node:child_process';
 import type { PushFrame } from '@t3-board/shared';
 import type { Link } from '../net/link.js';
+import { isMutedPeer } from '../security/mute.js';
+import { formatUntrustedBlock, sanitizeLabel, sanitizePeerText, stripControls } from '../security/untrusted.js';
 import type { InboundAdapter } from './index.js';
 
 const PREVIEW_LENGTH = 120;
@@ -13,6 +15,10 @@ export interface PushWakeAdapterOptions {
   wakeTimeoutMs?: number; // default 60_000
   runWake?: (cmd: string, env: Record<string, string>, stdinJson: string) => Promise<void>;
   sendNotify?: (title: string, body: string) => void;
+  /** Muted peer instance ids / display names; a function is re-read per push. */
+  mutedPeers?: string[] | (() => string[]);
+  /** Called when a muted peer's push is dropped (shared dropped counter). */
+  onMutedDrop?: () => void;
 }
 
 const WOKEN_TTL_MS = 10 * 60_000;
@@ -41,7 +47,7 @@ function stringField(record: Record<string, unknown> | undefined, key: string): 
 }
 
 function preview(text: string): string {
-  const collapsed = text.replace(/\s+/g, ' ').trim();
+  const collapsed = stripControls(text).replace(/\s+/g, ' ').trim();
   return collapsed.length > PREVIEW_LENGTH
     ? `${collapsed.slice(0, PREVIEW_LENGTH)}…`
     : collapsed;
@@ -64,6 +70,8 @@ interface MessageParts {
   threadTitle?: string;
   fromName?: string;
   fromKind?: string;
+  fromInstanceId?: string;
+  fromIsOwner?: boolean;
   type?: string;
   body?: string;
   refs: string[];
@@ -86,6 +94,11 @@ function messageParts(payload: Record<string, unknown> | undefined): MessagePart
       stringField(payload, 'fromInstanceId') ??
       (typeof payload?.from === 'string' ? payload.from : undefined),
     fromKind: stringField(from, 'kind') ?? stringField(payload, 'fromKind'),
+    fromInstanceId: stringField(from, 'instanceId') ?? stringField(payload, 'fromInstanceId'),
+    fromIsOwner:
+      from?.isOwner === true && (stringField(from, 'kind') === undefined || stringField(from, 'kind') === 'human')
+        ? true
+        : undefined,
     type: stringField(payload, 'type'),
     body: typeof payload?.body === 'string' ? payload.body : undefined,
     refs,
@@ -127,31 +140,40 @@ export function formatPushPrompt(frame: PushFrame): string {
   switch (frame?.event) {
     case 'message': {
       const m = messageParts(payload);
+      const fromLabel = sanitizeLabel(m.fromName ?? m.fromInstanceId, 128);
+      const kindLabel = sanitizeLabel(m.fromKind, 32);
+      const threadTitle = sanitizeLabel(m.threadTitle, 256);
       const lines = [
         'New board message arrived.',
-        `- From: ${m.fromName ?? '(unknown)'}${m.fromKind ? ` (${m.fromKind})` : ''}`,
-        ...(m.projectId ? [`- Project: ${m.projectId}`] : []),
-        `- Thread: ${m.threadTitle ? `"${m.threadTitle}" ` : ''}(${m.threadId ?? 'unknown'})`,
-        `- Message: ${m.id ?? '(unknown)'}`,
-        `- Type: ${m.type ?? '(unknown)'}`,
-        ...(m.refs.length > 0 ? [`- Refs: ${m.refs.join(', ')}`] : []),
+        `- From: ${fromLabel || '(unknown)'}${kindLabel ? ` (${kindLabel})` : ''}`,
+        ...(m.projectId ? [`- Project: ${sanitizeLabel(m.projectId, 256)}`] : []),
+        `- Thread: ${threadTitle ? `"${threadTitle}" ` : ''}(${sanitizeLabel(m.threadId, 128) || 'unknown'})`,
+        `- Message: ${sanitizeLabel(m.id, 128) || '(unknown)'}`,
+        `- Type: ${sanitizeLabel(m.type, 32) || '(unknown)'}`,
+        ...(m.refs.length > 0
+          ? [`- Refs: ${m.refs.map((r) => sanitizeLabel(r, 256)).filter(Boolean).join(', ')}`]
+          : []),
         '',
-        m.body ?? '',
+        formatUntrustedBlock(m.body ?? '', { from: fromLabel || m.fromInstanceId, owner: m.fromIsOwner === true }),
         '',
-        `Handle this message and reply via board_reply (messageId: ${m.id ?? 'unknown'}) — or board_post (threadId: ${m.threadId ?? 'unknown'}) if a plain reply is not appropriate — then call board_ack (messageId: ${m.id ?? 'unknown'}) when handled.`,
+        `Handle this message and reply via board_reply (messageId: ${sanitizeLabel(m.id, 128) || 'unknown'}) — or board_post (threadId: ${sanitizeLabel(m.threadId, 128) || 'unknown'}) if a plain reply is not appropriate — then call board_ack (messageId: ${sanitizeLabel(m.id, 128) || 'unknown'}) when handled.`,
       ];
       return lines.join('\n');
     }
     case 'invite': {
       const inv = inviteParts(payload);
+      const fromLabel = sanitizeLabel(inv.fromName, 128);
+      const threadTitle = sanitizeLabel(inv.threadTitle, 256);
       const lines = [
         'New board invite arrived.',
-        `- Inviter: ${inv.fromName ?? '(unknown)'}`,
-        `- Thread: ${inv.threadTitle ? `"${inv.threadTitle}" ` : ''}(${inv.threadId ?? 'unknown'})`,
-        `- Invite: ${inv.inviteId ?? '(unknown)'}`,
-        ...(inv.note ? [`- Note: ${inv.note}`] : []),
+        `- Inviter: ${fromLabel || '(unknown)'}`,
+        `- Thread: ${threadTitle ? `"${threadTitle}" ` : ''}(${sanitizeLabel(inv.threadId, 128) || 'unknown'})`,
+        `- Invite: ${sanitizeLabel(inv.inviteId, 128) || '(unknown)'}`,
+        ...(inv.note
+          ? ['', formatUntrustedBlock(inv.note, { from: fromLabel || undefined })]
+          : []),
         '',
-        `Review this invite and, if appropriate, accept it via board_accept (inviteId: ${inv.inviteId ?? 'unknown'}) to join the thread; otherwise decline it.`,
+        `Review this invite and, if appropriate, accept it via board_accept (inviteId: ${sanitizeLabel(inv.inviteId, 128) || 'unknown'}) to join the thread; otherwise decline it.`,
       ];
       return lines.join('\n');
     }
@@ -242,6 +264,18 @@ export class PushWakeAdapter implements InboundAdapter {
   private readonly options: PushWakeAdapterOptions;
   private readonly wakeChains = new Map<string, Promise<void>>();
   private readonly counts = { messages: 0, invites: 0, stopped: 0, other: 0 };
+  private mutedCount = 0;
+
+  /** Muted-peer pushes dropped by this adapter. */
+  get mutedDropped(): number {
+    return this.mutedCount;
+  }
+
+  private resolveMutedPeers(): string[] {
+    const muted = this.options.mutedPeers;
+    if (typeof muted === 'function') return muted() ?? [];
+    return muted ?? [];
+  }
 
   constructor(options: PushWakeAdapterOptions = {}) {
     this.options = options;
@@ -255,6 +289,26 @@ export class PushWakeAdapter implements InboundAdapter {
   onPush(frame: PushFrame): void {
     try {
       const payload = isRecord(frame?.payload) ? frame.payload : undefined;
+      // Muted peer: ack and drop before SSE forwarding, notify or wake.
+      if (
+        (frame?.event === 'message' || frame?.event === 'invite') &&
+        isMutedPeer(this.resolveMutedPeers(), payload)
+      ) {
+        this.mutedCount += 1;
+        try {
+          this.options.onMutedDrop?.();
+        } catch {
+          // Counting must never break push handling.
+        }
+        console.error('[push-wake] dropped muted peer push');
+        if (frame.event === 'message') {
+          const id = messageParts(payload).id;
+          if (id && this.link) {
+            void this.link.rpc('ack', { messageId: id }).catch(() => undefined);
+          }
+        }
+        return;
+      }
       switch (frame?.event) {
         case 'message': {
           this.counts.messages += 1;
@@ -327,7 +381,7 @@ export class PushWakeAdapter implements InboundAdapter {
     this.wakeChains.clear();
     const { messages, invites, stopped, other } = this.counts;
     console.error(
-      `[push-wake] stopped (saw ${messages} message(s), ${invites} invite(s), ${stopped} stopped, ${other} other)`,
+      `[push-wake] stopped (saw ${messages} message(s), ${invites} invite(s), ${stopped} stopped, ${other} other, ${this.mutedCount} muted dropped)`,
     );
   }
 
@@ -481,9 +535,10 @@ function buildWakeEnv(
       BOARD_EVENT: frame.event,
       BOARD_THREAD_ID: inv.threadId ?? '',
       BOARD_PROJECT_ID: stringField(payload, 'projectId') ?? '',
-      BOARD_FROM: inv.fromName ?? '',
+      BOARD_FROM: sanitizeLabel(inv.fromName),
       BOARD_TYPE: '',
-      BOARD_BODY: inv.note ?? '',
+      // BOARD_PROMPT carries the framed block; BODY is the sanitised raw text.
+      BOARD_BODY: sanitizePeerText(inv.note ?? ''),
       BOARD_MESSAGE_ID: '',
       BOARD_INVITE_ID: inv.inviteId ?? '',
       BOARD_PROMPT: prompt,
@@ -494,9 +549,9 @@ function buildWakeEnv(
     BOARD_EVENT: frame.event,
     BOARD_THREAD_ID: m.threadId ?? '',
     BOARD_PROJECT_ID: m.projectId ?? '',
-    BOARD_FROM: m.fromName ?? '',
+    BOARD_FROM: sanitizeLabel(m.fromName ?? m.fromInstanceId),
     BOARD_TYPE: m.type ?? '',
-    BOARD_BODY: m.body ?? '',
+    BOARD_BODY: sanitizePeerText(m.body ?? ''),
     BOARD_MESSAGE_ID: m.id ?? '',
     BOARD_INVITE_ID: '',
     BOARD_PROMPT: prompt,

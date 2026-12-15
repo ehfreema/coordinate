@@ -71,8 +71,13 @@ fn admin(args: &[String]) -> Result<bool, Box<dyn std::error::Error>> {
             println!("{instance_id} {secret}");
         }
         ("revoke-peer", [instance_id]) => {
+            let workspace_id = store.get_peer(instance_id)?.map(|p| p.workspace_id);
             let revoked = store.revoke_peer(instance_id)?;
-            store.audit("admin", "peer:revoked", Some(instance_id));
+            let detail = match &workspace_id {
+                Some(ws) => format!("{instance_id} in {ws}"),
+                None => instance_id.clone(),
+            };
+            store.audit("admin", "peer:revoked", Some(&detail));
             println!("{}", if revoked { "revoked" } else { "not found or already revoked" });
         }
         _ => return Err("usage: workspaces | mint-peer <workspace_id> <owner_id> <name> | revoke-peer <instance_id>".into()),

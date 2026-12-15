@@ -68,6 +68,8 @@ const els = {
   setProjectOverride: $('setProjectOverride'),
   setWakeCmd: $('setWakeCmd'),
   setNotify: $('setNotify'),
+  setMutedPeers: $('setMutedPeers'),
+  mutedDropped: $('mutedDropped'),
   threadMessagesWrap: $('threadMessagesWrap'),
   threadMessagesList: $('threadMessagesList'),
   threadMessagesEmpty: $('threadMessagesEmpty'),
@@ -389,6 +391,13 @@ function populateWakeSettings() {
   if (els.settingsModal && els.settingsModal.open) return;
   if (els.setWakeCmd) els.setWakeCmd.value = (state && state.wakeCmd) || '';
   if (els.setNotify) els.setNotify.checked = Boolean(state && state.notify);
+  if (els.setMutedPeers) {
+    els.setMutedPeers.value = ((state && state.mutedPeers) || []).join(', ');
+  }
+  if (els.mutedDropped) {
+    const dropped = (state && state.mutedDropped) || 0;
+    els.mutedDropped.textContent = dropped > 0 ? `${dropped} dropped so far.` : '';
+  }
 }
 
 function syncSettingsForm() {
@@ -404,6 +413,9 @@ function syncSettingsForm() {
       : 'Paste the secret from your team admin';
   if (els.setWakeCmd) els.setWakeCmd.value = (state && state.wakeCmd) || '';
   if (els.setNotify) els.setNotify.checked = Boolean(state && state.notify);
+  if (els.setMutedPeers) {
+    els.setMutedPeers.value = ((state && state.mutedPeers) || []).join(', ');
+  }
 }
 
 async function handleConfigSubmit(event, refs, options) {
@@ -444,6 +456,9 @@ async function handleConfigSubmit(event, refs, options) {
   if (refs === settingsRefs) {
     payload.wakeCmd = els.setWakeCmd ? els.setWakeCmd.value.trim() : '';
     payload.notify = Boolean(els.setNotify && els.setNotify.checked);
+    payload.mutedPeers = els.setMutedPeers
+      ? els.setMutedPeers.value.split(/[,\n]/).map((s) => s.trim()).filter(Boolean)
+      : [];
   }
 
   setBusy(refs.saveBtn, true, 'Saving…');

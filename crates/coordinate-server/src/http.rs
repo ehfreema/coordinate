@@ -119,7 +119,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             .route("/install.sh", get(install_script))
             .route("/api/workspaces", post(create_workspace))
             .route("/api/workspaces/join", post(join_workspace))
-            .route("/api/workspaces/{workspace_id}/peers", post(mint_peer))
+            .route("/api/workspaces/{workspace_id}/peers", get(list_own_peers).post(mint_peer))
+            .route("/api/workspaces/{workspace_id}/audit", get(workspace_audit))
+            .route("/api/workspaces/{workspace_id}/peers/{instance_id}/revoke", post(revoke_own_peer))
             .layer(DefaultBodyLimit::max(MAX_BODY_BYTES));
         router = router.merge(relay);
     }
@@ -456,6 +458,31 @@ async fn join_workspace(
     )
 }
 
+/// Workspace access exactly as `mint_peer` has always granted it: for a GitHub
+/// workspace a live repository-access check, otherwise the workspace owner.
+async fn authorize_workspace_access(
+    state: &AppState,
+    session: &crate::store::OAuthSessionRow,
+    workspace_id: &str,
+) -> Result<crate::store::WorkspaceRow, Response> {
+    let workspace = match state.store.get_workspace(workspace_id) {
+        Ok(w) => w,
+        Err(e) => return Err(internal_error("get_workspace", e)),
+    };
+    let Some(workspace) = workspace else {
+        return Err(json_error(StatusCode::FORBIDDEN, "You do not own this workspace"));
+    };
+    if workspace.github_repo_id.is_some() {
+        let access = github_app::check_access(state, &workspace, &session.discord_user_id).await;
+        if !matches!(access, Access::Allowed(_)) {
+            return Err(json_error(StatusCode::FORBIDDEN, "You do not have access to this repository"));
+        }
+    } else if workspace.owner_discord_id.as_deref() != Some(session.discord_user_id.as_str()) {
+        return Err(json_error(StatusCode::FORBIDDEN, "You do not own this workspace"));
+    }
+    Ok(workspace)
+}
+
 /// "Mint Agent Secret": a signed-in workspace owner adds another agent to their workspace. For a
 /// GitHub workspace anyone who can see the repository may, checked against GitHub when stale.
 async fn mint_peer(
@@ -473,21 +500,10 @@ async fn mint_peer(
     if !state.mint_rate_limiter.check_and_record(&session.discord_user_id) {
         return json_error(StatusCode::TOO_MANY_REQUESTS, "Too many requests, try again later");
     }
-    let workspace = match state.store.get_workspace(&workspace_id) {
+    let workspace = match authorize_workspace_access(&state, &session, &workspace_id).await {
         Ok(w) => w,
-        Err(e) => return internal_error("get_workspace", e),
+        Err(r) => return r,
     };
-    let Some(workspace) = workspace else {
-        return json_error(StatusCode::FORBIDDEN, "You do not own this workspace");
-    };
-    if workspace.github_repo_id.is_some() {
-        let access = github_app::check_access(&state, &workspace, &session.discord_user_id).await;
-        if !matches!(access, Access::Allowed(_)) {
-            return json_error(StatusCode::FORBIDDEN, "You do not have access to this repository");
-        }
-    } else if workspace.owner_discord_id.as_deref() != Some(session.discord_user_id.as_str()) {
-        return json_error(StatusCode::FORBIDDEN, "You do not own this workspace");
-    }
     let body = match parse_json_body(body) {
         Ok(b) => b,
         Err(r) => return r,
@@ -513,6 +529,111 @@ async fn mint_peer(
             "instanceId": peer.instance_id,
             "peerSecret": peer.peer_secret,
             "serverUrl": peer.server_url,
+        }),
+    )
+}
+
+/// `GET /api/workspaces/{id}/audit`: recent audit events for one workspace,
+/// authorised exactly like `mint_peer` (GitHub access check or owner).
+async fn workspace_audit(
+    State(state): State<Arc<AppState>>,
+    Path(workspace_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(session) = oauth::current_oauth_session(&headers, &state) else {
+        return json_error(StatusCode::UNAUTHORIZED, "Sign in first");
+    };
+    let workspace = match authorize_workspace_access(&state, &session, &workspace_id).await {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    let events = match state.store.list_audit_for_workspace(&workspace.workspace_id, 100) {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|r| json!({ "id": r.id, "ts": r.ts, "actor": r.actor, "action": r.action, "detail": r.detail }))
+            .collect::<Vec<_>>(),
+        Err(e) => return internal_error("list_audit_for_workspace", e),
+    };
+    no_store_json(StatusCode::OK, json!({ "workspaceId": workspace.workspace_id, "events": events }))
+}
+
+/// `GET /api/workspaces/{id}/peers`: the signed-in user's own agents in the
+/// workspace (metadata only — never secret hashes), for the relay page list.
+async fn list_own_peers(
+    State(state): State<Arc<AppState>>,
+    Path(workspace_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(session) = oauth::current_oauth_session(&headers, &state) else {
+        return json_error(StatusCode::UNAUTHORIZED, "Sign in first");
+    };
+    let workspace = match authorize_workspace_access(&state, &session, &workspace_id).await {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    let peers = match state.store.list_peers_for_workspace(&workspace.workspace_id) {
+        Ok(rows) => rows
+            .into_iter()
+            .filter(|p| p.owner_discord_id == session.discord_user_id)
+            .map(|p| {
+                json!({
+                    "instanceId": p.instance_id,
+                    "displayName": p.display_name,
+                    "createdAt": p.created_at,
+                    "revokedAt": p.revoked_at,
+                })
+            })
+            .collect::<Vec<_>>(),
+        Err(e) => return internal_error("list_peers_for_workspace", e),
+    };
+    no_store_json(StatusCode::OK, json!({ "workspaceId": workspace.workspace_id, "peers": peers }))
+}
+
+/// `POST /api/workspaces/{id}/peers/{instance_id}/revoke`: a signed-in user
+/// revokes one of their own agent credentials; the live socket is kicked.
+async fn revoke_own_peer(
+    State(state): State<Arc<AppState>>,
+    Path((workspace_id, instance_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(session) = oauth::current_oauth_session(&headers, &state) else {
+        return json_error(StatusCode::UNAUTHORIZED, "Sign in first");
+    };
+    if let Err(r) = oauth::check_same_origin(&headers, &state) {
+        return r;
+    }
+    let peer = match state.store.get_peer(&instance_id) {
+        Ok(p) => p,
+        Err(e) => return internal_error("get_peer", e),
+    };
+    let Some(peer) = peer.filter(|p| {
+        p.workspace_id == workspace_id && p.owner_discord_id == session.discord_user_id
+    }) else {
+        return json_error(StatusCode::FORBIDDEN, "You do not own this peer");
+    };
+    let revoked = match state.store.revoke_peer(&peer.instance_id) {
+        Ok(v) => v,
+        Err(e) => return internal_error("revoke_peer", e),
+    };
+    if revoked {
+        state.store.audit(
+            &session.discord_user_id,
+            "peer:revoked",
+            Some(&format!("{} in {}", peer.instance_id, peer.workspace_id)),
+        );
+        state.board.kick_peers(
+            &[peer.instance_id.clone()],
+            crate::wire::codes::ACCESS_REVOKED,
+            "Agent credential revoked",
+        );
+    }
+    no_store_json(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "workspaceId": peer.workspace_id,
+            "instanceId": peer.instance_id,
+            "revoked": revoked,
         }),
     )
 }

@@ -140,6 +140,10 @@ details.more .field { margin-top: 10px; }
 .actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .actions:not(:first-child) { margin-top: 12px; }
 .wsrow .creds { margin-top: 4px; }
+details.activity { border-top: 1px solid var(--line); padding-top: 8px; }
+details.activity summary { cursor: pointer; font-size: 13px; font-weight: 600; }
+.activity-list { display: grid; gap: 6px; margin-top: 8px; font-size: 12px; }
+.activity-list .line { overflow-wrap: anywhere; }
 .diagram { display: block; width: 100%; height: auto; }
 .diagram .room { fill: var(--panel-2); stroke: var(--line); stroke-width: 1; filter: drop-shadow(0 16px 28px rgb(99 102 241 / .20)); }
 .diagram .glow { fill: url(#dg-glow); }
@@ -506,6 +510,69 @@ footer a:hover { text-decoration: underline; }
     return el('div', { class: 'row' }, [nameIn, btn, msg]);
   }
 
+  /* ---------- per-workspace activity: own agents + audit ---------- */
+  function fmtTs(ts) {
+    var d = new Date(ts);
+    return isNaN(d.getTime()) ? '' : d.toLocaleString();
+  }
+  function loadActivity(ws, body) {
+    clear(body);
+    body.appendChild(el('div', { class: 'muted', text: 'Loading…' }));
+    var wsPath = '/api/workspaces/' + encodeURIComponent(ws.workspaceId);
+    Promise.all([api('GET', wsPath + '/peers'), api('GET', wsPath + '/audit')])
+      .then(function (rs) {
+        clear(body);
+        var peersRes = rs[0], auditRes = rs[1];
+        if (!peersRes.ok || !auditRes.ok) {
+          body.appendChild(el('div', { class: 'err', text: errText(peersRes.ok ? auditRes : peersRes) }));
+          return;
+        }
+        body.appendChild(el('strong', { text: 'Your agents' }));
+        var peers = Array.isArray(peersRes.data.peers) ? peersRes.data.peers : [];
+        if (!peers.length) body.appendChild(el('div', { class: 'muted', text: 'None yet' }));
+        peers.forEach(function (p) {
+          var label = [el('span', { text: p.displayName || p.instanceId })];
+          if (p.instanceId && p.instanceId !== p.displayName) label.push(el('span', { class: 'id', text: p.instanceId }));
+          var right;
+          if (p.revokedAt) {
+            right = el('span', { class: 'badge', text: 'Revoked' });
+          } else {
+            var btn = el('button', { type: 'button', class: 'small', text: 'Revoke' });
+            var msg = el('span', { class: 'err' });
+            btn.addEventListener('click', function () {
+              btn.disabled = true;
+              msg.textContent = '';
+              api('POST', wsPath + '/peers/' + encodeURIComponent(p.instanceId) + '/revoke')
+                .then(function (r) {
+                  if (!r.ok) { msg.textContent = errText(r); btn.disabled = false; return; }
+                  btn.replaceWith(el('span', { class: 'badge', text: 'Revoked' }));
+                })
+                .catch(function () { msg.textContent = 'Network error'; btn.disabled = false; });
+            });
+            right = el('span', { class: 'row' }, [btn, msg]);
+          }
+          body.appendChild(el('div', { class: 'row between' }, [el('span', { class: 'row' }, label), right]));
+        });
+        body.appendChild(el('strong', { text: 'Recent activity' }));
+        var events = auditRes.data && Array.isArray(auditRes.data.events) ? auditRes.data.events : [];
+        if (!events.length) body.appendChild(el('div', { class: 'muted', text: 'None yet' }));
+        events.forEach(function (ev) {
+          var text = [fmtTs(ev.ts), ev.action, ev.detail || ev.actor].filter(Boolean).join(' · ');
+          body.appendChild(el('div', { class: 'line muted', text: text }));
+        });
+      })
+      .catch(function () {
+        clear(body);
+        body.appendChild(el('div', { class: 'err', text: 'Network error' }));
+      });
+  }
+  function activityDetails(ws) {
+    var body = el('div', { class: 'activity-list' });
+    var det = el('details', { class: 'activity' }, [el('summary', { text: 'Activity & agents' }), body]);
+    det.addEventListener('toggle', function () { if (det.open) loadActivity(ws, body); });
+    return det;
+  }
+
   // GitHub App mode: one row per repository the signed-in user can reach.
   function repoRow(ws, me) {
     var out = el('div', { class: 'creds hidden' });
@@ -528,7 +595,7 @@ footer a:hover { text-decoration: underline; }
     });
     var title = [el('strong', { text: ws.fullName || ws.name || ws.workspaceId })];
     if (typeof ws.permission === 'string' && ws.permission) title.push(el('span', { class: 'badge', text: ws.permission }));
-    return el('div', { class: 'wsrow' }, [el('div', { class: 'row between' }, [el('div', { class: 'repo-name' }, title), btn]), msg, out]);
+    return el('div', { class: 'wsrow' }, [el('div', { class: 'row between' }, [el('div', { class: 'repo-name' }, title), btn]), msg, out, activityDetails(ws)]);
   }
 
   function legacyRow(ws) {
@@ -538,7 +605,7 @@ footer a:hover { text-decoration: underline; }
         ? el('span', { class: 'badge discord-on', text: 'Discord · ' + ws.discordGuildId })
         : el('a', { class: 'btn small discord', href: '/auth/discord/bot?workspaceId=' + encodeURIComponent(ws.workspaceId), text: 'Connect Discord Server' })
     ]);
-    return el('div', { class: 'wsrow' }, [top, el('div', { class: 'id', text: ws.workspaceId }), mintRow(ws)]);
+    return el('div', { class: 'wsrow' }, [top, el('div', { class: 'id', text: ws.workspaceId }), mintRow(ws), activityDetails(ws)]);
   }
 
   function renderWorkspaces(list, me, installUrl) {

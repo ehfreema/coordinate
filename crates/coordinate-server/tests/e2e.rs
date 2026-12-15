@@ -1436,6 +1436,85 @@ async fn namespaced_identities_own_workspaces_exclusively() {
 }
 
 #[tokio::test]
+async fn workspace_audit_and_own_peer_revocation() {
+    let (srv, _, _) = start_oauth(&["github"], |_| {}).await;
+    let owner = seed_session(&srv, "github:42", "github");
+
+    // Workspace + first agent via the relay API, then a second minted agent.
+    let created: Value = owner
+        .send(owner.post(&srv.url("/api/workspaces")).json(&json!({"name": "W", "displayName": "first"})))
+        .await
+        .json()
+        .await
+        .unwrap();
+    let ws = created["workspaceId"].as_str().unwrap().to_string();
+    let first = created["instanceId"].as_str().unwrap().to_string();
+    let mint = srv.url(&format!("/api/workspaces/{ws}/peers"));
+    let ci: Value = owner.send(owner.post(&mint).json(&json!({"displayName": "CI"}))).await.json().await.unwrap();
+    let ci_id = ci["instanceId"].as_str().unwrap().to_string();
+
+    // A peer belonging to somebody else in the same workspace, issued directly.
+    srv.state.store.issue_peer("inst_other", "github:99", "Other", &hash_secret("other-secret"), &ws).unwrap();
+
+    // Audit: owner sees this workspace's minted/created events, nothing else.
+    let audit_url = srv.url(&format!("/api/workspaces/{ws}/audit"));
+    let audit: Value = owner.send(owner.get(&audit_url)).await.json().await.unwrap();
+    assert_eq!(audit["workspaceId"], ws.as_str());
+    let events = audit["events"].as_array().unwrap();
+    let text: Vec<String> = events.iter().map(|e| format!("{} {}", e["action"], e["detail"])).collect();
+    assert!(text.iter().any(|t| t.contains("peer:minted") && t.contains(&ci_id)), "{text:?}");
+    assert!(text.iter().any(|t| t.contains("workspace:created")), "{text:?}");
+    assert!(!text.iter().any(|t| t.contains("inst_other")), "{text:?} must not leak other workspaces' peers");
+
+    // Anonymous and non-owner sessions are refused like mint_peer.
+    let anon = Browser::new(&srv);
+    assert_eq!(anon.send(anon.get(&audit_url)).await.status(), 401);
+    let other = seed_session(&srv, "github:99", "github");
+    assert_eq!(other.send(other.get(&audit_url)).await.status(), 403);
+    assert_eq!(owner.send(owner.get(&srv.url("/api/workspaces/ws_missing/audit"))).await.status(), 403);
+
+    // Own-peers list: metadata for the owner's agents only, never secret material.
+    let peers: Value = owner.send(owner.get(&mint)).await.json().await.unwrap();
+    let ids: Vec<&str> = peers["peers"].as_array().unwrap().iter().map(|p| p["instanceId"].as_str().unwrap()).collect();
+    assert!(ids.contains(&first.as_str()) && ids.contains(&ci_id.as_str()), "{ids:?}");
+    assert!(!ids.contains(&"inst_other"));
+    let raw = peers.to_string();
+    assert!(!raw.contains("secretHash") && !raw.contains("secret_hash"), "{raw}");
+    let ci_hash = srv.state.store.get_peer(&ci_id).unwrap().unwrap().secret_hash;
+    assert!(!raw.contains(&ci_hash), "secret hash must not be exposed");
+    assert_eq!(other.send(other.get(&srv.url(&format!("/api/workspaces/{ws}/peers")))).await.status(), 403);
+    assert_eq!(anon.send(anon.get(&mint)).await.status(), 401);
+
+    // Revoke: only the peer's owner, same-origin only.
+    let revoke = srv.url(&format!("/api/workspaces/{ws}/peers/{ci_id}/revoke"));
+    assert_eq!(other.send(other.post(&revoke)).await.status(), 403, "non-owner must not revoke");
+    assert!(srv.state.store.get_peer(&ci_id).unwrap().unwrap().revoked_at.is_none());
+    assert_eq!(owner.send(owner.post(&srv.url(&format!("/api/workspaces/{ws}/peers/inst_other/revoke")))).await.status(), 403, "someone else's peer");
+    let evil = owner.post_raw(&revoke).header("origin", "https://evil.example");
+    assert_eq!(owner.send(evil).await.status(), 403, "cross-origin revoke");
+
+    let res: Value = owner.send(owner.post(&revoke)).await.json().await.unwrap();
+    assert_eq!(res, json!({"ok": true, "workspaceId": ws, "instanceId": ci_id, "revoked": true}));
+    assert!(srv.state.store.get_peer(&ci_id).unwrap().unwrap().revoked_at.is_some());
+    // Idempotent: a second revoke reports revoked=false rather than erroring.
+    let res: Value = owner.send(owner.post(&revoke)).await.json().await.unwrap();
+    assert_eq!(res["revoked"], false);
+
+    // The revocation lands in the workspace audit exactly once.
+    let audit: Value = owner.send(owner.get(&audit_url)).await.json().await.unwrap();
+    let revoked_events: Vec<&Value> = audit["events"].as_array().unwrap().iter()
+        .filter(|e| e["action"] == "peer:revoked" && e["detail"].as_str().unwrap_or("").contains(&ci_id))
+        .collect();
+    assert_eq!(revoked_events.len(), 1, "{audit}");
+
+    // The relay page wires the audit list and revoke control.
+    let html = http().get(srv.url("/")).send().await.unwrap().text().await.unwrap();
+    for needle in ["/audit", "/revoke", "Activity & agents", "Your agents"] {
+        assert!(html.contains(needle), "relay page missing {needle}");
+    }
+}
+
+#[tokio::test]
 async fn cross_origin_cookie_posts_are_rejected() {
     let (srv, _, _) = start_oauth(&["github"], |_| {}).await;
     let owner = seed_session(&srv, "github:5", "github");
@@ -2915,6 +2994,26 @@ mod github_app_mode {
             assert!(!html.contains(sink), "relay.html must not use {sink}");
         }
     }
+    #[tokio::test]
+    async fn github_workspace_audit_follows_repo_access() {
+        let app = start_app().await;
+        let (alice, _) = login_gh(&app, 1).await;
+        let minted = mint_ok(&app, &alice, "gh_100").await;
+        let inst = minted["instanceId"].as_str().unwrap();
+
+        // A repository member sees the workspace audit and their own peers.
+        let audit_url = app.srv.url("/api/workspaces/gh_100/audit");
+        let audit: Value = alice.send(alice.get(&audit_url)).await.json().await.unwrap();
+        let text: Vec<String> = audit["events"].as_array().unwrap().iter()
+            .map(|e| format!("{} {}", e["action"], e["detail"])).collect();
+        assert!(text.iter().any(|t| t.contains("peer:minted") && t.contains(inst)), "{text:?}");
+
+        // A user without repository access is refused, exactly like mint_peer.
+        let (mallory, _) = login_gh(&app, 3).await;
+        assert_eq!(mallory.send(mallory.get(&audit_url)).await.status(), 403);
+        assert_eq!(mint(&app, &mallory, "gh_100").await.status(), 403);
+    }
+
     #[tokio::test]
     async fn verification_is_by_repository_id_with_least_privilege_tokens() {
         let app = start_app_with(|_| {}, |d| {

@@ -2,6 +2,7 @@ import { chmodSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { config as loadEnv } from 'dotenv';
+import { normalizeMutedPeers } from './security/mute.js';
 
 export interface ClientConfig {
   serverUrl: string;
@@ -10,7 +11,32 @@ export interface ClientConfig {
   projectIdOverride?: string;
   wakeCmd?: string;
   notify: boolean;
+  /** Peer instance ids / display names whose messages are dropped+acked. */
+  mutedPeers: string[];
   envFile: string;
+}
+
+/**
+ * `BOARD_MUTED_PEERS` env encoding: comma-separated, each entry
+ * percent-encoded so display names with spaces/commas/quotes round-trip
+ * through dotenv. Plain hand-written comma lists (no escapes) parse the same.
+ */
+export function parseMutedPeersEnv(value: string | undefined): string[] {
+  if (!value) return [];
+  const decoded = value.split(',').map((part) => {
+    try {
+      return decodeURIComponent(part.trim());
+    } catch {
+      return part.trim();
+    }
+  });
+  return normalizeMutedPeers(decoded);
+}
+
+export function formatMutedPeersEnv(peers: readonly string[]): string {
+  return normalizeMutedPeers(peers)
+    .map((peer) => encodeURIComponent(peer))
+    .join(',');
 }
 
 const DEFAULT_SERVER_URL = 'ws://127.0.0.1:4320/link';
@@ -25,6 +51,7 @@ export function saveClientEnv(
     projectIdOverride?: string;
     wakeCmd?: string;
     notify?: boolean;
+    mutedPeers?: string[];
   },
 ): void {
   mkdirSync(dirname(envFile), { recursive: true, mode: 0o700 });
@@ -49,6 +76,10 @@ export function saveClientEnv(
   }
   if (values.notify) {
     lines.push('BOARD_NOTIFY=1');
+  }
+  if (values.mutedPeers !== undefined) {
+    const muted = formatMutedPeersEnv(values.mutedPeers);
+    if (muted) lines.push(`BOARD_MUTED_PEERS=${muted}`);
   }
   writeFileSync(envFile, `${lines.join('\n')}\n`, { mode: 0o600 });
   chmodSync(envFile, 0o600);
@@ -85,6 +116,7 @@ export function loadClientConfig(): ClientConfig {
   const notify =
     process.env.BOARD_NOTIFY === '1' ||
     process.env.BOARD_NOTIFY?.toLowerCase() === 'true';
+  const mutedPeers = parseMutedPeersEnv(process.env.BOARD_MUTED_PEERS);
 
   return {
     serverUrl,
@@ -93,6 +125,7 @@ export function loadClientConfig(): ClientConfig {
     projectIdOverride: projectIdOverride ? projectIdOverride : undefined,
     wakeCmd,
     notify,
+    mutedPeers,
     envFile,
   };
 }

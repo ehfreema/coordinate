@@ -626,7 +626,10 @@ describe('e2e: MCP tools over real Link connections', () => {
     assert.ok(!textBlock.text.includes('dataBase64'), 'text JSON must not carry dataBase64');
     const parsed = JSON.parse(textBlock.text);
     assert.equal(parsed.status, 'message');
-    assert.equal(parsed.message.body, 'screenshot attached');
+    // MCP results carry bodies framed by sender: this author is B's own human.
+    assert.ok(parsed.message.body.startsWith('<owner_message '), parsed.message.body);
+    assert.match(parsed.message.body, /screenshot attached/);
+    assert.ok(parsed.message.body.endsWith('</owner_message>'));
     assert.equal(parsed.message.attachments[0].name, 'inbound.png');
     assert.equal(parsed.message.attachments[0].mimeType, 'image/png');
     assert.ok(!('dataBase64' in parsed.message.attachments[0]));

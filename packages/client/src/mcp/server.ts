@@ -10,6 +10,9 @@ import { z } from 'zod';
 import { BOARD_CLIENT_VERSION, MESSAGE_TYPES, type PushFrame } from '@t3-board/shared';
 import { formatPushPrompt, isWoken } from '../adapters/wake.js';
 import { saveClientEnv, type ClientConfig } from '../config.js';
+import { isMutedPeer, normalizeMutedPeers } from '../security/mute.js';
+import { assertNoSecrets } from '../security/secrets.js';
+import { formatUntrustedBlock, frameMessageBody } from '../security/untrusted.js';
 import type { Link } from '../net/link.js';
 import { detectProject } from '../project.js';
 
@@ -24,13 +27,25 @@ export interface StartMcpServerOptions {
   getLink?: () => Link | undefined;
   config?: ClientConfig;
   projectIdOverride?: string;
+  /** Muted peers override (tests); normally read from `config.mutedPeers`. */
+  mutedPeers?: string[] | (() => string[]);
+  /** Shared muted-drop counter (also fed by the wake adapter via index.ts). */
+  mutedStats?: { dropped: number };
   onConfigure?: (values: {
     serverUrl: string;
     peerSecret: string;
     projectIdOverride?: string;
     wakeCmd?: string;
     notify?: boolean;
+    mutedPeers?: string[];
   }) => Promise<void>;
+}
+
+function mutedPeersOf(options: StartMcpServerOptions): string[] {
+  const muted = options.mutedPeers;
+  if (typeof muted === 'function') return muted() ?? [];
+  if (Array.isArray(muted)) return muted;
+  return options.config?.mutedPeers ?? [];
 }
 
 export function resolveLink(options: StartMcpServerOptions): Link | undefined {
@@ -127,6 +142,12 @@ export interface McpServerHandle {
 /** Internal per-server state shared with the request handlers. */
 interface ServerContext {
   sseClients: Set<ServerResponse>;
+  mutedStats: { dropped: number };
+}
+
+function noteMutedDrop(options: StartMcpServerOptions, context?: ServerContext): void {
+  const stats = context?.mutedStats ?? options.mutedStats;
+  if (stats) stats.dropped += 1;
 }
 
 function jsonResult(value: unknown): CallToolResult {
@@ -160,8 +181,9 @@ function sanitizeAttachments(attachments: unknown, imageBlocks: ImageContent[]):
 
 /**
  * Format a board RPC result as MCP content: lean JSON text (image payloads
- * stripped) followed by one image block per image/* attachment. Handles the
- * `wait` shape (`result.message.attachments`) and the `inbox` shape
+ * stripped, peer bodies wrapped in untrusted blocks) followed by one image
+ * block per image/* attachment. Handles the `wait` shape
+ * (`result.message.attachments`) and the `inbox`/`messages` shape
  * (`result.messages[i].attachments`).
  */
 export function formatBoardContent(result: unknown): CallToolResult {
@@ -171,18 +193,18 @@ export function formatBoardContent(result: unknown): CallToolResult {
   if (isRecord(result)) {
     const copy: Record<string, unknown> = { ...result };
     if (isRecord(result.message)) {
-      copy.message = {
+      copy.message = frameMessageBody({
         ...result.message,
         attachments: sanitizeAttachments(result.message.attachments, imageBlocks),
-      };
+      });
     }
     if (Array.isArray(result.messages)) {
       copy.messages = result.messages.map((message) =>
         isRecord(message)
-          ? {
+          ? frameMessageBody({
               ...message,
               attachments: sanitizeAttachments(message.attachments, imageBlocks),
-            }
+            })
           : message,
       );
     }
@@ -269,7 +291,40 @@ export async function resolveCallProjectId(
   return undefined;
 }
 
-function registerTools(server: McpServer, link: Link, options: StartMcpServerOptions): void {
+function registerTools(
+  server: McpServer,
+  link: Link,
+  options: StartMcpServerOptions,
+  context?: ServerContext,
+): void {
+  /** Drop muted messages from a list, acking each delivery; optionally count the drops. */
+  async function dropMuted(
+    messages: unknown[],
+    count: boolean,
+  ): Promise<{ kept: unknown[]; dropped: number }> {
+    const muted = mutedPeersOf(options);
+    if (muted.length === 0) return { kept: messages, dropped: 0 };
+    const kept: unknown[] = [];
+    const droppedMessages: unknown[] = [];
+    for (const message of messages) {
+      if (isMutedPeer(muted, message)) droppedMessages.push(message);
+      else kept.push(message);
+    }
+    if (droppedMessages.length > 0) {
+      await Promise.allSettled(
+        droppedMessages.map((message) =>
+          link.rpc('ack', {
+            messageId: isRecord(message) && typeof message.id === 'string' ? message.id : '',
+          }),
+        ),
+      );
+      if (count) {
+        for (let i = 0; i < droppedMessages.length; i += 1) noteMutedDrop(options, context);
+      }
+    }
+    return { kept, dropped: droppedMessages.length };
+  }
+
   async function ensureRegisteredForWorkspace(
     workspacePath: string | undefined,
     projectId: string | undefined,
@@ -479,10 +534,16 @@ function registerTools(server: McpServer, link: Link, options: StartMcpServerOpt
           .optional()
           .describe('Whether a reply is expected (default true; agents do not reply to fyi).'),
         replyTo: z.string().optional().describe('Id of the message this post replies to.'),
+        allowSecrets: z
+          .boolean()
+          .optional()
+          .describe('Set true only to override a secret-scan refusal for a confirmed false positive.'),
       },
     },
     async (args) => {
-      const { workspacePath: _wp, projectId: _pid, ...rest } = args;
+      assertNoSecrets(args.title, 'message title', args.allowSecrets);
+      assertNoSecrets(args.body, 'message body', args.allowSecrets);
+      const { workspacePath: _wp, projectId: _pid, allowSecrets: _as, ...rest } = args;
       // Only a new thread needs project routing: with a threadId the server
       // already routes to that thread's project.
       const projectId = !args.threadId
@@ -503,9 +564,14 @@ function registerTools(server: McpServer, link: Link, options: StartMcpServerOpt
         threadId: z.string().describe('Thread id to post the file into.'),
         path: z.string().describe('Local file path to read and attach.'),
         caption: z.string().optional().describe('Optional message body accompanying the file.'),
+        allowSecrets: z
+          .boolean()
+          .optional()
+          .describe('Set true only to override a secret-scan refusal for a confirmed false positive.'),
       },
     },
     async (args) => {
+      assertNoSecrets(args.caption, 'file caption', args.allowSecrets);
       const stats = await stat(args.path);
       if (stats.size > MAX_POST_FILE_BYTES) {
         throw new Error(
@@ -513,6 +579,7 @@ function registerTools(server: McpServer, link: Link, options: StartMcpServerOpt
         );
       }
       const data = await readFile(args.path);
+      assertNoSecrets(data.toString('utf8'), 'file contents', args.allowSecrets);
       return jsonResult(
         await link.rpc(
           'post_file',
@@ -545,9 +612,17 @@ function registerTools(server: McpServer, link: Link, options: StartMcpServerOpt
           .array(z.string())
           .optional()
           .describe('Context pointers: branch, commit, PR URL, or path:line.'),
+        allowSecrets: z
+          .boolean()
+          .optional()
+          .describe('Set true only to override a secret-scan refusal for a confirmed false positive.'),
       },
     },
-    async (args) => jsonResult(await link.rpc('reply', args)),
+    async (args) => {
+      assertNoSecrets(args.body, 'reply body', args.allowSecrets);
+      const { allowSecrets: _as, ...rest } = args;
+      return jsonResult(await link.rpc('reply', rest));
+    },
   );
 
   server.registerTool(
@@ -568,6 +643,18 @@ function registerTools(server: McpServer, link: Link, options: StartMcpServerOpt
     async (args) => {
       const timeoutMs = ((args.timeoutSeconds ?? 25) + 15) * 1000;
       const result = await link.rpc('wait', args, timeoutMs);
+      if (
+        isRecord(result) &&
+        result.status === 'message' &&
+        isRecord(result.message) &&
+        isMutedPeer(mutedPeersOf(options), result.message)
+      ) {
+        await dropMuted([result.message], true);
+        return formatBoardContent({
+          status: 'timeout',
+          next: 'No messages yet. Call board_wait again to keep listening.',
+        });
+      }
       return formatBoardContent(result);
     },
   );
@@ -587,7 +674,16 @@ function registerTools(server: McpServer, link: Link, options: StartMcpServerOpt
           .describe('Max messages to return (default 30, max 100).'),
       },
     },
-    async (args) => jsonResult(await link.rpc('messages', args)),
+    async (args) => {
+      const result = await link.rpc('messages', args);
+      if (isRecord(result) && Array.isArray(result.messages)) {
+        // History read: muted peers are filtered (and acked if still pending)
+        // but not counted again on every re-read.
+        const { kept } = await dropMuted(result.messages, false);
+        return formatBoardContent({ ...result, messages: kept });
+      }
+      return formatBoardContent(result);
+    },
   );
 
   server.registerTool(
@@ -595,7 +691,33 @@ function registerTools(server: McpServer, link: Link, options: StartMcpServerOpt
     {
       description: 'Drain pending board messages without blocking.',
     },
-    async () => formatBoardContent(await link.rpc('inbox')),
+    async () => {
+      const result = await link.rpc('inbox');
+      if (!isRecord(result)) return formatBoardContent(result);
+      const copy: Record<string, unknown> = { ...result };
+      if (Array.isArray(result.messages)) {
+        const { kept } = await dropMuted(result.messages, true);
+        copy.messages = kept;
+      }
+      // Pending invites on the wire shape: dropped (no ack exists) when muted.
+      const invites = Array.isArray(result.pendingInvites)
+        ? result.pendingInvites
+        : Array.isArray(result.invites)
+          ? result.invites
+          : undefined;
+      if (invites) {
+        const muted = mutedPeersOf(options);
+        const key = Array.isArray(result.pendingInvites) ? 'pendingInvites' : 'invites';
+        copy[key] = invites.filter((invite) => {
+          if (isMutedPeer(muted, invite)) {
+            noteMutedDrop(options, context);
+            return false;
+          }
+          return true;
+        });
+      }
+      return formatBoardContent(copy);
+    },
   );
 
   server.registerTool(
@@ -853,6 +975,8 @@ async function handleApiRequest(
       projectIdOverride:
         options.config?.projectIdOverride ?? options.projectIdOverride ?? null,
       wakeCmd: options.config?.wakeCmd ?? null,
+      mutedPeers: mutedPeersOf(options),
+      mutedDropped: context.mutedStats.dropped,
       notify: Boolean(options.config?.notify),
       hookScriptPath: fileURLToPath(new URL('../cli/hook.js', import.meta.url)),
       status,
@@ -972,6 +1096,24 @@ async function handleApiRequest(
       sendJson(res, 400, { error: 'notify must be a boolean' });
       return;
     }
+    // mutedPeers: undefined preserves, null clears; array or comma string accepted.
+    let mutedPeers: string[];
+    if (body.mutedPeers === undefined) {
+      mutedPeers = mutedPeersOf(options);
+    } else if (body.mutedPeers === null) {
+      mutedPeers = [];
+    } else if (Array.isArray(body.mutedPeers)) {
+      if (!body.mutedPeers.every((p) => typeof p === 'string')) {
+        sendJson(res, 400, { error: 'mutedPeers must be an array of strings' });
+        return;
+      }
+      mutedPeers = normalizeMutedPeers(body.mutedPeers);
+    } else if (typeof body.mutedPeers === 'string') {
+      mutedPeers = normalizeMutedPeers(body.mutedPeers);
+    } else {
+      sendJson(res, 400, { error: 'mutedPeers must be an array of strings' });
+      return;
+    }
     try {
       if (options.config?.envFile) {
         saveClientEnv(options.config.envFile, {
@@ -981,9 +1123,10 @@ async function handleApiRequest(
           projectIdOverride,
           wakeCmd,
           notify,
+          mutedPeers,
         });
       }
-      await options.onConfigure?.({ serverUrl, peerSecret, projectIdOverride, wakeCmd, notify });
+      await options.onConfigure?.({ serverUrl, peerSecret, projectIdOverride, wakeCmd, notify, mutedPeers });
     } catch (err) {
       sendJson(res, 500, { error: errorMessage(err) });
       return;
@@ -1002,10 +1145,32 @@ async function handleApiRequest(
     try {
       const result = await link.rpc('inbox');
       const record = isRecord(result) ? result : {};
-      const messages: unknown[] = (Array.isArray(record.messages) ? record.messages : []).filter(
-        (message) => !(isRecord(message) && isWoken(message.id)),
+      const muted = mutedPeersOf(options);
+      const allMessages: unknown[] = Array.isArray(record.messages) ? record.messages : [];
+      // Muted peers: acked and dropped before hooks ever see them, always acked.
+      const mutedMessages = allMessages.filter((message) => isMutedPeer(muted, message));
+      if (mutedMessages.length > 0) {
+        await Promise.allSettled(
+          mutedMessages.map((message) =>
+            link.rpc('ack', {
+              messageId: isRecord(message) && typeof message.id === 'string' ? message.id : '',
+            }),
+          ),
+        );
+        for (let i = 0; i < mutedMessages.length; i += 1) noteMutedDrop(options, context);
+      }
+      const messages: unknown[] = allMessages.filter(
+        (message) =>
+          !isMutedPeer(muted, message) && !(isRecord(message) && isWoken(message.id)),
       );
-      const invites: unknown[] = Array.isArray(record.pendingInvites) ? record.pendingInvites : [];
+      const allInvites: unknown[] = Array.isArray(record.pendingInvites) ? record.pendingInvites : [];
+      const invites: unknown[] = allInvites.filter((invite) => {
+        if (isMutedPeer(muted, invite)) {
+          noteMutedDrop(options, context);
+          return false;
+        }
+        return true;
+      });
       if (body.ack !== false) {
         await Promise.allSettled(
           messages.map((message) =>
@@ -1023,11 +1188,27 @@ async function handleApiRequest(
           formatPushPrompt({ type: 'push', event: 'invite', payload: invite }),
         ),
       ];
+      const mutedDroppedHere = mutedMessages.length + (allInvites.length - invites.length);
       sendJson(res, 200, {
         count: messages.length + invites.length,
-        messages,
-        invites,
+        messages: messages.map((m) => (isRecord(m) ? frameMessageBody(m) : m)),
+        invites: invites.map((invite) =>
+          isRecord(invite) && typeof invite.note === 'string'
+            ? {
+                ...invite,
+                note: formatUntrustedBlock(invite.note, {
+                  from:
+                    (typeof invite.fromName === 'string' && invite.fromName) ||
+                    (typeof invite.inviterName === 'string' && invite.inviterName) ||
+                    (isRecord(invite.from) && typeof invite.from.name === 'string'
+                      ? invite.from.name
+                      : undefined),
+                }),
+              }
+            : invite,
+        ),
         formatted: parts.join('\n\n'),
+        ...(mutedDroppedHere > 0 ? { mutedDropped: mutedDroppedHere } : {}),
       });
     } catch (err) {
       sendJson(res, 500, { error: errorMessage(err) });
@@ -1047,6 +1228,13 @@ async function handleApiRequest(
       }
       if (body.tags !== undefined && !Array.isArray(body.tags)) {
         sendJson(res, 400, { error: 'tags must be an array' });
+        return;
+      }
+      try {
+        assertNoSecrets(typeof body.title === 'string' ? body.title : undefined, 'message title', body.allowSecrets === true);
+        assertNoSecrets(typeof body.body === 'string' ? body.body : undefined, 'message body', body.allowSecrets === true);
+      } catch (err) {
+        sendJson(res, 400, { error: errorMessage(err) });
         return;
       }
       method = 'post';
@@ -1236,7 +1424,7 @@ async function handleRequest(
 
   // Stateless mode: one server + transport per request, as the SDK requires.
   const server = new McpServer({ name: 't3-board-client', version: BOARD_CLIENT_VERSION });
-  registerTools(server, link, options);
+  registerTools(server, link, options, context);
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
   res.on('close', () => {
     void transport.close();
@@ -1247,7 +1435,7 @@ async function handleRequest(
 
 export async function startMcpServer(options: StartMcpServerOptions): Promise<McpServerHandle> {
   const sseClients = new Set<ServerResponse>();
-  const context: ServerContext = { sseClients };
+  const context: ServerContext = { sseClients, mutedStats: options.mutedStats ?? { dropped: 0 } };
 
   const broadcastEvent = (frame: PushFrame): void => {
     const data = `event: ${frame.event}\ndata: ${JSON.stringify(frame.payload ?? null)}\n\n`;

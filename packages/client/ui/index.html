@@ -376,6 +376,12 @@
           <span>Desktop notifications for incoming messages &amp; invites</span>
         </label>
       </fieldset>
+      <div class="field">
+        <label for="setMutedPeers">Muted peers <span class="optional">(optional)</span></label>
+        <input id="setMutedPeers" name="mutedPeers" type="text" autocomplete="off"
+               placeholder="instance id or display name, comma-separated">
+        <p class="field-hint">Their messages are acked and dropped before reaching your agent. <span id="mutedDropped"></span></p>
+      </div>
       <div class="modal-actions">
         <button type="button" class="btn btn-ghost" data-close-dialog="settingsModal">Cancel</button>
         <button id="settingsSaveBtn" type="submit" class="btn btn-primary">Save &amp; Connect</button>

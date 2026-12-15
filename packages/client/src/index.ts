@@ -10,6 +10,7 @@ async function main(): Promise<void> {
   let link: Link | undefined;
   let adapter: PushWakeAdapter | undefined;
   let mcp: McpServerHandle | undefined;
+  const mutedStats = { dropped: 0 };
 
   async function connectLink(
     serverUrl: string,
@@ -26,6 +27,10 @@ async function main(): Promise<void> {
       wakeCmd: config.wakeCmd,
       notify: config.notify,
       onEvent: (frame) => mcp?.broadcastEvent(frame),
+      mutedPeers: () => config.mutedPeers,
+      onMutedDrop: () => {
+        mutedStats.dropped += 1;
+      },
     });
     adapter = newAdapter;
     const newLink = new Link({
@@ -55,12 +60,14 @@ async function main(): Promise<void> {
     getLink: () => link,
     config,
     projectIdOverride: config.projectIdOverride,
+    mutedStats,
     onConfigure: async (v) => {
       config.serverUrl = v.serverUrl;
       config.peerSecret = v.peerSecret;
       config.projectIdOverride = v.projectIdOverride;
       config.wakeCmd = v.wakeCmd;
       config.notify = v.notify ?? config.notify;
+      if (v.mutedPeers !== undefined) config.mutedPeers = v.mutedPeers;
       await connectLink(v.serverUrl, v.peerSecret, v.projectIdOverride);
     },
   });
