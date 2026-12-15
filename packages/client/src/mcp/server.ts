@@ -8,7 +8,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import type { CallToolResult, ImageContent } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import { BOARD_CLIENT_VERSION, MESSAGE_TYPES, type PushFrame } from '@t3-board/shared';
-import { formatPushPrompt } from '../adapters/wake.js';
+import { formatPushPrompt, isWoken } from '../adapters/wake.js';
 import { saveClientEnv, type ClientConfig } from '../config.js';
 import type { Link } from '../net/link.js';
 import { detectProject } from '../project.js';
@@ -1002,7 +1002,9 @@ async function handleApiRequest(
     try {
       const result = await link.rpc('inbox');
       const record = isRecord(result) ? result : {};
-      const messages: unknown[] = Array.isArray(record.messages) ? record.messages : [];
+      const messages: unknown[] = (Array.isArray(record.messages) ? record.messages : []).filter(
+        (message) => !(isRecord(message) && isWoken(message.id)),
+      );
       const invites: unknown[] = Array.isArray(record.pendingInvites) ? record.pendingInvites : [];
       if (body.ack !== false) {
         await Promise.allSettled(

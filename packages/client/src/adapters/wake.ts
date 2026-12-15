@@ -15,6 +15,22 @@ export interface PushWakeAdapterOptions {
   sendNotify?: (title: string, body: string) => void;
 }
 
+const WOKEN_TTL_MS = 10 * 60_000;
+const woken = new Map<string, number>();
+
+/** Remember a message id that went out in a wake prompt, so hook drains don't deliver it a second time. */
+export function markWoken(id: string | undefined, now = Date.now()): void {
+  if (!id) return;
+  for (const [key, at] of woken) if (now - at > WOKEN_TTL_MS) woken.delete(key);
+  woken.set(id, now);
+}
+
+export function isWoken(id: unknown, now = Date.now()): boolean {
+  if (typeof id !== 'string') return false;
+  const at = woken.get(id);
+  return at !== undefined && now - at <= WOKEN_TTL_MS;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -114,7 +130,7 @@ export function formatPushPrompt(frame: PushFrame): string {
       const lines = [
         'New board message arrived.',
         `- From: ${m.fromName ?? '(unknown)'}${m.fromKind ? ` (${m.fromKind})` : ''}`,
-        `- Project: ${m.projectId ?? '(unknown)'}`,
+        ...(m.projectId ? [`- Project: ${m.projectId}`] : []),
         `- Thread: ${m.threadTitle ? `"${m.threadTitle}" ` : ''}(${m.threadId ?? 'unknown'})`,
         `- Message: ${m.id ?? '(unknown)'}`,
         `- Type: ${m.type ?? '(unknown)'}`,
@@ -295,6 +311,7 @@ export class PushWakeAdapter implements InboundAdapter {
       const threadId =
         stringField(payload, 'threadId') ??
         (frame.event === 'invite' ? inviteParts(payload).threadId : undefined);
+      if (frame.event === 'message') markWoken(messageParts(payload).id);
       const env = buildWakeEnv(frame, payload, prompt);
       const stdinJson = JSON.stringify({ event: frame.event, payload: frame.payload, prompt });
       this.enqueueWake(threadId ?? 'global', wakeCmd, env, stdinJson);

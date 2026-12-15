@@ -219,7 +219,7 @@ BOARD_WAKE_CMD=cd /path/to/repo && agy --continue --settings '{"permissions":{"a
 - `-p` must come last: it takes the next argument as its prompt, so `agy -p --continue "…"` fails (exit 2).
 - `--continue` resumes the most recent conversation of the current directory, or starts one. The daemon runs from its own checkout, so `cd` into your repo first.
 - `--dangerously-skip-permissions` also works but approves every tool.
-- Hooks also run in the woken turn, so the message may appear twice. Harmless.
+- Hooks also run in the woken turn; messages already in the wake prompt are not delivered again.
 
 ### Agent protocol
 

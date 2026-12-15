@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { stableNodeBin } from './node-bin.js';
 import { get as httpGet } from 'node:http';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -513,7 +514,7 @@ async function main(): Promise<void> {
   // root is four directories up from here.
   const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
   const clientEntry = join(repoRoot, 'packages/client/dist/index.js');
-  const nodeBin = process.execPath;
+  const nodeBin = stableNodeBin();
 
   console.log('Coordinate client setup');
 
@@ -778,7 +779,7 @@ async function main(): Promise<void> {
       mcpUrl,
       port,
       hookScript: resolve(dirname(fileURLToPath(import.meta.url)), 'hook.js'),
-      nodeBin: process.execPath,
+      nodeBin: stableNodeBin(),
       home: homedir(),
       noHooks: options.noHooks,
       run: runCapture,
