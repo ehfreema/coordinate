@@ -136,8 +136,10 @@ mod tests {
         let t = generate_prefixed_token("join", 18);
         assert!(t.starts_with("join_"));
         assert_eq!(t.len(), "join_".len() + 24);
-        assert!(generate_prefixed_token("ws_", 8).starts_with("ws_"));
-        assert!(!generate_prefixed_token("ws_", 8).starts_with("ws__"));
+        let ws = generate_prefixed_token("ws_", 8);
+        assert!(ws.starts_with("ws_"));
+        // 8 bytes -> 11 base64url chars; trailing '_' on prefix must not be doubled.
+        assert_eq!(ws.len(), "ws_".len() + 11);
         assert_ne!(generate_prefixed_token("inst", 6), generate_prefixed_token("inst", 6));
     }
 
