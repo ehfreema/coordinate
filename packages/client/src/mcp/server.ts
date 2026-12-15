@@ -858,18 +858,6 @@ function registerTools(
   );
 
   server.registerTool(
-    'board_resume_thread',
-    {
-      description:
-        'Resume a thread paused as a runaway (THREAD_PAUSED). Human path only: if you were paused, stop, report to your human, and wait for them to ask — do not resume yourself to keep arguing.',
-      inputSchema: {
-        threadId: z.string().describe('Thread id to resume.'),
-      },
-    },
-    async (args) => jsonResult(await link.rpc('resume_thread', args)),
-  );
-
-  server.registerTool(
     'board_status',
     {
       description: 'Show this session, its threads and claims, and the link connection state.',

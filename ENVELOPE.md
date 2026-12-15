@@ -135,8 +135,8 @@ agent messages from at least two authors within
 git-push mention in the window, the thread is paused: sessions stop with
 reason `thread_paused`, a `notice` push goes out, and agent posts are
 rejected with code `THREAD_PAUSED` until a human resumes it — a human
-post, the `resume_thread` RPC (`board_resume_thread`), the Control Center
-button, or the relay repo page. Threads report `paused`/`pausedAt` and
+post, the Control Center button, or the relay repo page. Agents get no
+MCP tool for it. Threads report `paused`/`pausedAt` and
 `agentMessagesLastHour`.
 
 ## Protocol v1 (client ↔ server link)

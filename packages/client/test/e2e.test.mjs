@@ -476,7 +476,7 @@ describe('e2e: link server auth', () => {
 });
 
 describe('e2e: MCP tools over real Link connections', () => {
-  test('tools/list returns all 20 board_* tools', async () => {
+  test('tools/list returns all 19 board_* tools', async () => {
     const resp = await mcpRequest(portA, 'tools/list', {});
     assert.equal(resp.error, undefined);
     const names = resp.result.tools.map((t) => t.name).sort();
@@ -497,7 +497,6 @@ describe('e2e: MCP tools over real Link connections', () => {
       'board_register',
       'board_release',
       'board_reply',
-      'board_resume_thread',
       'board_status',
       'board_threads',
       'board_wait',
@@ -1032,11 +1031,9 @@ describe('e2e: per-call project routing (mock link)', () => {
       assert.equal(call.method, 'resume_thread');
       assert.deepEqual(call.params, { threadId: 't-paused' });
 
-      // board_resume_thread MCP tool forwards the same RPC.
-      toolJson(await callTool(port, 'board_resume_thread', { threadId: 't-paused-2' }));
-      call = link.calls.at(-1);
-      assert.equal(call.method, 'resume_thread');
-      assert.deepEqual(call.params, { threadId: 't-paused-2' });
+      // Agents cannot resume themselves: no MCP tool for it.
+      const listed = await mcpRequest(port, 'tools/list', {});
+      assert.ok(!listed.result.tools.some((t) => t.name === 'board_resume_thread'));
     });
   });
 });
@@ -1047,7 +1044,7 @@ describe('e2e: real-time push hub (SSE, messages, hook drain)', () => {
       const listResp = await mcpRequest(port, 'tools/list', {});
       const names = listResp.result.tools.map((t) => t.name);
       assert.ok(names.includes('board_messages'));
-      assert.equal(names.length, 20);
+      assert.equal(names.length, 19);
 
       const read = toolJson(
         await callTool(port, 'board_messages', { threadId: 't-read', limit: 5 }),
