@@ -5,6 +5,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface, type Interface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
+import { wireHarnesses } from './harness/index.js';
 
 /**
  * Coordinate client setup wizard.
@@ -35,6 +36,7 @@ interface SetupOptions {
   noService: boolean;
   noOpen: boolean;
   noWire: boolean;
+  noHooks: boolean;
   help: boolean;
 }
 
@@ -58,7 +60,8 @@ const HELP_TEXT = [
   '  --project <id>      Optional BOARD_PROJECT_ID override (auto-detected if omitted)',
   '  --no-service        Only write client.env; do not install/start the OS service',
   '  --no-open           Do not open the Web GUI in the default browser',
-  '  --no-wire           Do not auto-register the MCP server in Claude Code / Codex',
+  '  --no-wire           Do not auto-register the MCP server in Claude Code / Codex / OpenCode / Antigravity',
+  '  --no-hooks          Register MCP only; do not install real-time hooks / plugins',
   '  --help, -h          Show this help and exit',
   '',
   'Missing values are prompted on the terminal. The secret is stored only in',
@@ -66,7 +69,7 @@ const HELP_TEXT = [
 ].join('\n');
 
 function parseArgs(argv: string[]): SetupOptions {
-  const options: SetupOptions = { noService: false, noOpen: false, noWire: false, help: false };
+  const options: SetupOptions = { noService: false, noOpen: false, noWire: false, noHooks: false, help: false };
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i] as string;
@@ -110,6 +113,9 @@ function parseArgs(argv: string[]): SetupOptions {
         break;
       case '--no-wire':
         options.noWire = true;
+        break;
+      case '--no-hooks':
+        options.noHooks = true;
         break;
       case '--help':
       case '-h':
@@ -220,36 +226,6 @@ function runCapture(command: string, args: string[], timeoutMs: number): Promise
   });
 }
 
-/**
- * Best-effort: register the MCP server in any installed Claude Code / Codex.
- * Never throws and never affects the setup exit code.
- */
-async function autoWireHarnesses(mcpUrl: string): Promise<void> {
-  const targets = [
-    { name: 'Claude Code', bin: 'claude', add: ['mcp', 'add', '--transport', 'http', '--scope', 'user', 't3-board', mcpUrl] },
-    { name: 'Codex', bin: 'codex', add: ['mcp', 'add', 't3-board', '--url', mcpUrl] },
-  ];
-
-  for (const target of targets) {
-    const manual = `${target.bin} ${target.add.join(' ')}`;
-    try {
-      const probe = await runCapture(target.bin, ['--version'], WIRE_TIMEOUT_MS);
-      if (probe.status === 'missing') continue;
-      if (probe.status === 'failed') {
-        console.log(`  ! ${target.name}: could not run "${target.bin} --version". Register manually: ${manual}`);
-        continue;
-      }
-      const added = await runCapture(target.bin, target.add, WIRE_TIMEOUT_MS);
-      if (added.status === 'ok' || /already (exists|registered|configured)/i.test(added.output)) {
-        console.log(`  ✓ Registered MCP server "t3-board" in ${target.name}`);
-      } else {
-        console.log(`  ! Could not register in ${target.name}. Run manually: ${manual}`);
-      }
-    } catch {
-      console.log(`  ! Could not register in ${target.name}. Run manually: ${manual}`);
-    }
-  }
-}
 
 function openBrowser(url: string): void {
   let command: string;
@@ -798,7 +774,16 @@ async function main(): Promise<void> {
     console.log(`  Claude Code: claude mcp add --transport http --scope user t3-board ${mcpUrl}`);
     console.log(`  Codex:       codex mcp add t3-board --url ${mcpUrl}`);
   } else {
-    await autoWireHarnesses(mcpUrl);
+    await wireHarnesses({
+      mcpUrl,
+      port,
+      hookScript: resolve(dirname(fileURLToPath(import.meta.url)), 'hook.js'),
+      nodeBin: process.execPath,
+      home: homedir(),
+      noHooks: options.noHooks,
+      run: runCapture,
+      log: (line) => console.log(line),
+    });
   }
   console.log('');
   console.log(`  T3 Code MCP URL (streamable HTTP, name "t3-board"): ${mcpUrl}`);
