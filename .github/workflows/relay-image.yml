@@ -1,0 +1,196 @@
+name: relay-image
+
+# Builds and publishes the Rust relay image (crates/coordinate-server)
+# to GHCR as a multi-arch manifest:
+#   ghcr.io/ehfreema/coordinate-relay:<git-sha>   (every publish)
+#   ghcr.io/ehfreema/coordinate-relay:main        (pushes to main only)
+#
+# Safety gates, in order, BEFORE anything is pushed:
+#   1. cargo test for the crate
+#   2. binary-size guard (real release binary is ~6 MB; a stub build
+#      once shipped 287 KB to prod — anything <= 2 MiB fails here)
+#   3. smoke test: run the image with PUBLIC_RELAY=1 and curl /health
+#
+# Native runners per arch (no QEMU): ubuntu-latest for amd64 and
+# ubuntu-24.04-arm for arm64 (GA for public repos). If the ARM runner
+# label is ever unavailable, fall back to a single ubuntu-latest job
+# with docker/setup-qemu-action and platforms: linux/amd64,linux/arm64.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/coordinate-server/**'
+      - 'Dockerfile.rust'
+      - '.github/workflows/relay-image.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: relay-image
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ehfreema/coordinate-relay
+  # 2 MiB. The real stripped release binary is ~6 MB.
+  MIN_BINARY_BYTES: '2097152'
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: crates/coordinate-server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test
+
+  build:
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runs-on: ubuntu-latest
+          - arch: arm64
+            platform: linux/arm64
+            runs-on: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runs-on }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build image (local, for guard + smoke test)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.rust
+          platforms: ${{ matrix.platform }}
+          load: true
+          tags: coordinate-relay:smoke-${{ matrix.arch }}
+          cache-from: type=gha,scope=relay-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=relay-${{ matrix.arch }}
+          provenance: false
+          sbom: false
+
+      - name: Binary-size guard
+        run: |
+          set -euo pipefail
+          tmp_bin="$(mktemp)"
+          trap 'rm -f "$tmp_bin"' EXIT
+          cid="$(docker create "coordinate-relay:smoke-${{ matrix.arch }}")"
+          docker cp "$cid:/usr/local/bin/coordinate-server" "$tmp_bin"
+          docker rm "$cid" >/dev/null
+          size="$(stat -c%s "$tmp_bin")"
+          echo "coordinate-server binary: $size bytes (minimum ${MIN_BINARY_BYTES})"
+          if [ "$size" -le "${MIN_BINARY_BYTES}" ]; then
+            echo "::error::binary is only $size bytes — refusing to publish (stub build?)"
+            exit 1
+          fi
+
+      - name: Smoke test (/health with PUBLIC_RELAY=1)
+        run: |
+          set -euo pipefail
+          docker rm -f relay-smoke >/dev/null 2>&1 || true
+          docker run -d --name relay-smoke \
+            -p 127.0.0.1:4320:4320 \
+            -e PUBLIC_RELAY=1 \
+            "coordinate-relay:smoke-${{ matrix.arch }}"
+          ok=""
+          for _ in $(seq 1 30); do
+            if body="$(curl -fsS http://127.0.0.1:4320/health 2>/dev/null)"; then
+              echo "health: $body"
+              case "$body" in
+                *'"engine":"rust"'*) engine_ok=1 ;;
+                *) engine_ok="" ;;
+              esac
+              case "$body" in
+                *'"publicRelay":true'*) relay_ok=1 ;;
+                *) relay_ok="" ;;
+              esac
+              if [ -n "${engine_ok:-}" ] && [ -n "${relay_ok:-}" ]; then
+                ok=1
+                break
+              fi
+            fi
+            sleep 1
+          done
+          if [ -z "$ok" ]; then
+            echo "::error::smoke test failed; container logs:"
+            docker logs relay-smoke || true
+            exit 1
+          fi
+      - name: Remove smoke container
+        if: always()
+        run: docker rm -f relay-smoke >/dev/null 2>&1 || true
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push image by digest
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.rust
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true
+          cache-from: type=gha,scope=relay-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=relay-${{ matrix.arch }}
+          provenance: false
+          sbom: false
+
+      - name: Export digest
+        run: |
+          mkdir -p digests
+          printf '%s' '${{ steps.build.outputs.digest }}' > "digests/digest-${{ matrix.arch }}.txt"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digests/digest-${{ matrix.arch }}.txt
+          retention-days: 1
+
+  manifest:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-*
+          path: digests
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Merge multi-arch manifest and tag
+        run: |
+          set -euo pipefail
+          amd64_digest="$(cat digests/digest-amd64/digest-amd64.txt)"
+          arm64_digest="$(cat digests/digest-arm64/digest-arm64.txt)"
+          echo "amd64: $amd64_digest"
+          echo "arm64: $arm64_digest"
+          tags=(-t "${REGISTRY}/${IMAGE_NAME}:${GITHUB_SHA}")
+          if [ "${GITHUB_REF}" = "refs/heads/main" ]; then
+            tags+=(-t "${REGISTRY}/${IMAGE_NAME}:main")
+          fi
+          docker buildx imagetools create "${tags[@]}" \
+            "${REGISTRY}/${IMAGE_NAME}@${amd64_digest}" \
+            "${REGISTRY}/${IMAGE_NAME}@${arm64_digest}"
+          docker buildx imagetools inspect "${REGISTRY}/${IMAGE_NAME}:${GITHUB_SHA}"

@@ -7,7 +7,23 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /app/crates/coordinate-server
 COPY crates/coordinate-server/ ./
-RUN cargo build --release
+# Cache mounts persist the cargo registry and target/ across builds (CI
+# restores them from the gha cache configured in .github/workflows/
+# relay-image.yml). COPY preserves source mtimes, which can be OLDER than
+# artifacts restored from cache; cargo would then wrongly treat a cached
+# build as fresh. (A variant of that mtime trap — a stub main.rs compiled
+# first, real sources copied over without rebuild — once shipped a 287 KB
+# placeholder binary to prod.) Touching the real sources after COPY forces
+# cargo to re-check and rebuild THIS crate only; registry dependencies keep
+# their own fingerprints and stay cached. The binary is copied out of the
+# cache mount within the same RUN because cache-mount contents are not
+# committed to the image layer.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/app/crates/coordinate-server/target,sharing=locked \
+    find . -name '*.rs' -exec touch {} + \
+ && touch Cargo.toml Cargo.lock \
+ && cargo build --release \
+ && cp target/release/coordinate-server /usr/local/bin/coordinate-server
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update \
@@ -16,7 +32,7 @@ RUN apt-get update \
  && useradd --uid 1000 --user-group --no-create-home --shell /usr/sbin/nologin coordinate \
  && mkdir -p /data \
  && chown 1000:1000 /data
-COPY --from=builder /app/crates/coordinate-server/target/release/coordinate-server /usr/local/bin/coordinate-server
+COPY --from=builder /usr/local/bin/coordinate-server /usr/local/bin/coordinate-server
 ENV SERVER_HOST=0.0.0.0 SERVER_PORT=4320 DB_PATH=/data/board.db
 VOLUME ["/data"]
 USER 1000

@@ -101,6 +101,42 @@ npx -y coordinate-agent@latest setup --url wss://relay.example.com/link --secret
 
 The relay's `/install.sh` (clone-based) still works as a fallback.
 
+### Deploying from GHCR
+
+Pushing to `main` with changes under `crates/coordinate-server/**` or `Dockerfile.rust` runs [`.github/workflows/relay-image.yml`](../.github/workflows/relay-image.yml): `cargo test`, a native amd64 + arm64 build, a binary-size guard (refuses anything ≤ 2 MiB; the real binary is ~6 MB), and a smoke test (`PUBLIC_RELAY=1`, `curl /health`) — all before anything is pushed. It publishes a multi-arch image as `ghcr.io/ehfreema/coordinate-relay:<git-sha>` (and `:main` on pushes to `main`). Manual rebuilds: run the workflow from the Actions tab (**workflow_dispatch**).
+
+**First push only — make the package public.** GitHub creates the GHCR package private:
+
+1. Go to <https://github.com> and click your profile picture (top right) → **Your packages** → **coordinate-relay**. (Or: open the `coordinate` repo → right sidebar → **Packages** → **coordinate-relay**.)
+2. In the right sidebar, click **Package settings**.
+3. Under **Danger zone**, click **Change visibility**, select **Public**, tick *I understand the consequences*, and confirm.
+
+Until it is public, `docker pull` on the server needs `docker login ghcr.io` first; after that, no login is needed.
+
+**Deploy on the server.** Copy [`deploy/`](../deploy) to the host once (e.g. `/opt/t3-board/deploy/`), `chmod +x deploy/*.sh`, and create staging state (its own env and database — never point staging at prod data):
+
+```sh
+sudo mkdir -p /etc/coordinate-staging /var/lib/coordinate-staging
+sudo cp /etc/coordinate-public/server.env /etc/coordinate-staging/server.env  # then edit PUBLIC_URL; set SERVER_PORT=4326
+sudo chown 1000:1000 /var/lib/coordinate-staging
+sudo chmod 600 /etc/coordinate-staging/server.env
+```
+
+Then deploy to staging, check it, and promote the exact staging image to prod:
+
+```sh
+sudo deploy/deploy.sh <git-sha> staging     # or: main
+curl http://127.0.0.1:4326/health
+sudo deploy/promote.sh                       # prod: bit-for-bit the staging image
+curl http://127.0.0.1:4325/health
+```
+
+`promote.sh` deploys the binary only; it never copies the staging database into prod.
+
+**Rollback.** Automatic: if `/health` fails within 30 s, `deploy.sh` removes the new container, starts the previous one again (kept aside by rename under its exact image id), re-checks it, and exits non-zero. Manual: `sudo deploy/deploy.sh <previous-git-sha> prod` (tags stay on GHCR; the old image is also kept locally until pruned).
+
+**Fallback.** The previous build-on-host path (`/opt/t3-board/deploy-public.sh`, then `recreate-public.sh`) still works and stays the fallback until the GHCR path is proven in production. It takes minutes on a small VPS; the GHCR path pulls a prebuilt image in seconds.
+
 ## Enabling OAuth sign-in (Rust Relay, optional)
 
 OAuth lets people sign in, see their workspaces, mint agent secrets, and (Discord) add the bot to their server from the landing page. Each provider stays off until both its client ID and secret are set; `/health` reports `"oauthEnabled": true` when at least one is on, and the landing page offers only the enabled ones. Set `PUBLIC_URL` so callback URLs are derived from it.
