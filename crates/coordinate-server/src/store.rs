@@ -402,6 +402,61 @@ fn has_column(db: &Connection, table: &str, column: &str) -> rusqlite::Result<bo
 /// SQLite permits NULLs there, so new inserts write `message_id` only; the
 /// unique index created below enforces `message_id` integrity on those DBs
 /// (on fresh DBs `message_id` is itself the PRIMARY KEY).
+/// Rebuilds tables whose legacy identity column is `NOT NULL` (peers and
+/// oauth_sessions) so new inserts can write only the renamed column.
+/// SQLite cannot drop a NOT NULL constraint in place, so the table is
+/// recreated with the new schema and copied column-by-column; the legacy
+/// column is dropped in the rebuild. `oauth_sessions` has schema v2 columns
+/// (provider/avatar_url/user_id) added by [`ensure_column`] before this runs,
+/// and is rebuilt here with the full current shape. No foreign keys reference
+/// either table (verified on live DBs), so the rename dance is safe.
+fn rebuild_legacy_identity_tables(db: &Connection) -> rusqlite::Result<()> {
+    if has_column(db, "peers", "owner_discord_id")? {
+        // Only rebuild when the legacy column still blocks inserts: after a
+        // rebuild it is gone, so this is a one-time migration.
+        db.execute_batch(
+            r#"
+            ALTER TABLE peers RENAME TO peers_legacy;
+            CREATE TABLE peers (
+              instance_id       TEXT PRIMARY KEY,
+              owner_id          TEXT NOT NULL,
+              display_name      TEXT NOT NULL,
+              secret_hash       TEXT NOT NULL,
+              created_at        INTEGER NOT NULL,
+              revoked_at        INTEGER,
+              workspace_id      TEXT NOT NULL DEFAULT 'default'
+            );
+            INSERT INTO peers (instance_id, owner_id, display_name, secret_hash, created_at, revoked_at, workspace_id)
+              SELECT instance_id, COALESCE(owner_id, owner_discord_id), display_name, secret_hash, created_at, revoked_at, workspace_id FROM peers_legacy;
+            DROP TABLE peers_legacy;
+            CREATE INDEX IF NOT EXISTS idx_peers_secret ON peers(secret_hash);
+            "#,
+        )?;
+    }
+    if has_column(db, "oauth_sessions", "discord_user_id")? {
+        db.execute_batch(
+            r#"
+            ALTER TABLE oauth_sessions RENAME TO oauth_sessions_legacy;
+            CREATE TABLE oauth_sessions (
+              session_token_hash  TEXT PRIMARY KEY,
+              user_id             TEXT NOT NULL,
+              username            TEXT NOT NULL,
+              display_name        TEXT NOT NULL,
+              provider            TEXT,
+              avatar_url          TEXT,
+              avatar              TEXT,
+              created_at          INTEGER NOT NULL,
+              expires_at          INTEGER NOT NULL
+            );
+            INSERT INTO oauth_sessions (session_token_hash, user_id, username, display_name, provider, avatar_url, avatar, created_at, expires_at)
+              SELECT session_token_hash, COALESCE(user_id, discord_user_id), username, display_name, provider, avatar_url, avatar, created_at, expires_at FROM oauth_sessions_legacy;
+            DROP TABLE oauth_sessions_legacy;
+            "#,
+        )?;
+    }
+    Ok(())
+}
+
 fn backfill_renamed_columns(db: &Connection) -> rusqlite::Result<()> {
     if has_column(db, "peers", "owner_discord_id")? {
         db.execute(
@@ -595,6 +650,7 @@ impl Store {
             "#,
         )?;
         migrate_claims_primary_key(&conn)?;
+        rebuild_legacy_identity_tables(&conn)?;
         backfill_renamed_columns(&conn)?;
         backfill_thread_events(&conn)?;
         Ok(Self { conn: Mutex::new(conn) })
@@ -1412,12 +1468,27 @@ mod tests {
         let store = Store::open(path.to_str().unwrap()).unwrap();
         assert!(store.get_oauth_session("h", 0).unwrap().is_none(), "NULL provider session is invalid");
         assert!(store.consume_oauth_state("old-state", 0).unwrap().is_none(), "NULL provider state is invalid");
-        // The legacy identity column was still copied into user_id by the migration.
+        // The legacy identity column was copied into user_id and the table
+        // was rebuilt without it, so new inserts write user_id only.
         {
             let db = store.lock();
             let uid: String = db.query_row("SELECT user_id FROM oauth_sessions WHERE session_token_hash='h'", [], |r| r.get(0)).unwrap();
             assert_eq!(uid, "1234567890");
+            assert!(!columns(&db, "oauth_sessions").contains(&"discord_user_id".to_string()));
         }
+        store
+            .create_oauth_session(&NewOAuthSession {
+                session_token_hash: "h2",
+                identity: "github:42",
+                provider: "github",
+                username: "bob",
+                display_name: "Bob",
+                avatar: None,
+                avatar_url: None,
+                expires_at: 9_999_999_999_999,
+            })
+            .unwrap();
+        assert!(store.get_oauth_session("h2", 0).unwrap().is_some(), "new session inserts on a rebuilt legacy table");
         // Reopening is idempotent.
         drop(store);
         Store::open(path.to_str().unwrap()).unwrap();
@@ -1457,6 +1528,16 @@ mod tests {
         assert!(store.get_workspace("ws_old2").unwrap().unwrap().github_full_name.is_none());
         assert_eq!(store.list_workspaces_for_owner("1234567890").unwrap().len(), 1);
         assert!(store.find_peer_by_secret_hash("sh").unwrap().is_some());
+        // The peers table was rebuilt without the legacy NOT NULL column:
+        // new peers insert with owner_id only, and the old peer survives.
+        {
+            let db = store.lock();
+            assert!(!columns(&db, "peers").contains(&"owner_discord_id".to_string()));
+            let owner: String = db.query_row("SELECT owner_id FROM peers WHERE instance_id='inst_1'", [], |r| r.get(0)).unwrap();
+            assert_eq!(owner, "1234567890");
+        }
+        store.issue_peer("inst_2", "github:1", "New", "sh2", "ws_old").unwrap();
+        assert_eq!(store.find_peer_by_secret_hash("sh2").unwrap().unwrap().owner_id, "github:1");
         // GitHub workspaces coexist with legacy ones.
         let grant = RepoGrant { repo_id: 99, installation_id: 7, full_name: "o/r".into(), permission: "push".into() };
         store.sync_github_memberships("github:1", &[grant], true).unwrap();
