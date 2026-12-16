@@ -30,7 +30,7 @@ pub const COOKIE_NAME: &str = "coordinate_session";
 const NONCE_COOKIE_NAME: &str = "coordinate_oauth";
 const HOST_PREFIX: &str = "__Host-";
 const SESSION_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
-const STATE_TTL_MS: i64 = 10 * 60 * 1000;
+const STATE_TTL_MS: i64 = 30 * 60 * 1000;
 const PROVIDER_TIMEOUT: Duration = Duration::from_secs(10);
 /// Upper bound for a provider response body.
 const MAX_PROVIDER_BODY: usize = 64 * 1024;
@@ -201,6 +201,12 @@ fn internal_error() -> Response {
 
 fn bad_state() -> Response {
     json_error(StatusCode::BAD_REQUEST, "Invalid or expired state")
+}
+
+/// A callback that arrives without a usable state (expired, already consumed, or the browser
+/// lost the nonce cookie) should restart sign-in instead of dead-ending the user on JSON.
+fn restart_login(provider: ProviderId) -> Response {
+    redirect(&format!("/auth/{}", provider.as_str()))
 }
 
 fn with_cookie(mut response: Response, cookie: &str) -> Response {
@@ -537,12 +543,12 @@ async fn finish_callback(
     query: CallbackQuery,
 ) -> (Response, bool) {
     let Some(state_token) = query.state.as_deref().filter(|s| !s.is_empty() && s.len() <= 256) else {
-        return (bad_state(), false);
+        return (restart_login(provider), false);
     };
     // Consuming first makes the state single-use even when a later check fails.
     let row = match state.store.consume_oauth_state(&hash_secret(state_token), now_ms()) {
         Ok(Some(row)) => row,
-        Ok(None) => return (bad_state(), false),
+        Ok(None) => return (restart_login(provider), false),
         Err(e) => {
             tracing::error!("consume_oauth_state: {e}");
             return (internal_error(), false);
@@ -570,7 +576,7 @@ async fn complete_flow(
         _ => false,
     };
     if !nonce_ok {
-        return bad_state();
+        return restart_login(provider);
     }
     if query.error.is_some() {
         // The user declined on the consent screen.

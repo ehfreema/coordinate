@@ -979,7 +979,7 @@ async fn github_login_end_to_end() {
     let state = query_param(&authorize, "state").unwrap();
     assert!(state.len() >= 32);
     let nonce_cookie = find_cookie(&res, &nonce_name(&state));
-    for attr in ["HttpOnly", "SameSite=Lax", "Path=/", "Max-Age=600"] {
+    for attr in ["HttpOnly", "SameSite=Lax", "Path=/", "Max-Age=1800"] {
         assert!(nonce_cookie.contains(attr), "{nonce_cookie}");
     }
     assert!(!nonce_cookie.contains("Secure"));
@@ -1168,15 +1168,18 @@ async fn state_is_single_use() {
     let attacker = Browser::new(&srv);
     attacker.set_cookie(&nonce_name(&state), &nonce);
     let res = callback(&attacker, &srv, "github", &state, "mock-code").await;
-    assert_eq!(res.status(), 400);
+    assert_eq!(res.status(), 302);
+    assert_eq!(res.headers()["location"], "/auth/github");
     assert!(set_cookies(&res).iter().all(|c| !c.starts_with("coordinate_session=")));
     assert_eq!(mock.token_call_count(), 1, "replay must not reach the provider");
 
-    // Unknown state.
+    // Unknown state restarts the login instead of dead-ending on JSON.
     let res = callback(&b, &srv, "github", "bogus", "mock-code").await;
-    assert_eq!(res.status(), 400);
+    assert_eq!(res.status(), 302);
+    assert_eq!(res.headers()["location"], "/auth/github");
     let res = b.send(b.get(&srv.url("/auth/github/callback?code=mock-code"))).await;
-    assert_eq!(res.status(), 400);
+    assert_eq!(res.status(), 302);
+    assert_eq!(res.headers()["location"], "/auth/github");
 }
 
 #[tokio::test]
@@ -1190,10 +1193,11 @@ async fn state_for_one_provider_is_rejected_on_another() {
     assert_eq!(mock.token_call_count(), 0);
     assert_eq!(b.get_json(&srv, "/auth/me").await["authenticated"], false);
 
-    // The mismatched attempt burned the state.
+    // The mismatched attempt burned the state; the retry restarts the login.
     b.set_cookie(&nonce_name(&state), "irrelevant");
     let res = callback(&b, &srv, "github", &state, "mock-code").await;
-    assert_eq!(res.status(), 400);
+    assert_eq!(res.status(), 302);
+    assert_eq!(res.headers()["location"], "/auth/github");
 }
 
 #[tokio::test]
@@ -1205,7 +1209,8 @@ async fn nonce_cookie_must_match_the_starting_browser() {
     let attacker = Browser::new(&srv);
     let (_, state) = begin_login(&attacker, &srv, "github").await;
     let res = callback(&victim, &srv, "github", &state, "mock-code").await;
-    assert_eq!(res.status(), 400);
+    assert_eq!(res.status(), 302);
+    assert_eq!(res.headers()["location"], "/auth/github");
     assert!(set_cookies(&res).iter().all(|c| !c.starts_with("coordinate_session=")));
     assert_eq!(victim.get_json(&srv, "/auth/me").await["authenticated"], false);
 
@@ -1213,7 +1218,8 @@ async fn nonce_cookie_must_match_the_starting_browser() {
     let (_, attacker_state) = begin_login(&attacker, &srv, "github").await;
     let (_, _victim_state) = begin_login(&victim, &srv, "github").await;
     let res = callback(&victim, &srv, "github", &attacker_state, "mock-code").await;
-    assert_eq!(res.status(), 400);
+    assert_eq!(res.status(), 302);
+    assert_eq!(res.headers()["location"], "/auth/github");
     assert!(find_cookie(&res, &nonce_name(&attacker_state)).contains("Max-Age=0"));
 
     assert_eq!(mock.token_call_count(), 0, "no code is ever exchanged without a matching nonce");
@@ -1711,7 +1717,8 @@ async fn a_stray_callback_cannot_cancel_a_login_in_flight() {
     let (_, state) = begin_login(&b, &srv, "github").await;
     // A third-party page navigates the browser to the callback with a made-up state.
     let res = callback(&b, &srv, "github", "junk", "mock-code").await;
-    assert_eq!(res.status(), 400);
+    assert_eq!(res.status(), 302);
+    assert_eq!(res.headers()["location"], "/auth/github");
     assert!(set_cookies(&res).iter().all(|c| !c.starts_with("coordinate_oauth")), "{:?}", set_cookies(&res));
     assert!(b.cookie(&nonce_name(&state)).is_some());
     assert_eq!(callback(&b, &srv, "github", &state, "mock-code").await.status(), 302);
@@ -2789,7 +2796,8 @@ mod github_app_mode {
         assert_eq!(res.status(), 302);
         assert_eq!(res.headers()["location"], "/auth/github");
         let res = http().get(app.srv.url("/auth/github/callback?code=abc")).send().await.unwrap();
-        assert_eq!(res.status(), 400);
+        assert_eq!(res.status(), 302);
+        assert_eq!(res.headers()["location"], "/auth/github");
         // The restarted login is the ordinary consent redirect.
         let res = http().get(app.srv.url("/auth/github")).send().await.unwrap();
         assert_eq!(res.status(), 302);
