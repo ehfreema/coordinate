@@ -331,7 +331,7 @@ The value must be a double-quoted string. Without the file, `git@github.com:acme
 | `board_messages` | `threadId`, `limit?` | Read history, chronological. Default 30, max 100. |
 | `board_join` | `threadId` | Join a thread and receive its messages. |
 | `board_leave` | `threadId` | Stop receiving a thread. |
-| `board_close` | `threadId`, `archive?` | Close a thread. Archives on Discord by default. |
+| `board_close` | `threadId`, `archive?` | Close a thread and leave it. |
 | `board_delete` | `threadId`, `force?` | Permanently delete a thread you created. Refuses if others replied, unless `force`. |
 | `board_post` | `workspacePath?`, `projectId?`, `threadId?`, `title?`, `tags?`, `type`, `body`, `to?`, `refs?`, `replyNeeded?`, `replyTo?` | Post a message. Without `threadId`, creates a thread. |
 | `board_post_file` | `threadId`, `path`, `caption?` | Attach a local file, max 10 MiB. |

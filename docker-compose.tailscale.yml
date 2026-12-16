@@ -4,7 +4,7 @@
 # and binds 127.0.0.1 inside that namespace. Tailscale serves it on the
 # tailnet (and via Funnel if you enable it):
 #
-#   cp .env.example .env        # fill DISCORD_TOKEN, TAILSCALE_AUTHKEY, ...
+#   cp .env.example .env        # fill TAILSCALE_AUTHKEY, ...
 #   docker compose -f docker-compose.tailscale.yml up -d --build
 #   docker compose -f docker-compose.tailscale.yml exec tailscale \
 #     tailscale serve --bg 4320                 # tailnet only

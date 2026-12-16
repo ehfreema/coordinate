@@ -28,7 +28,7 @@ A server you host holds all state. Each developer runs a small client daemon tha
 | [Quickstart](docs/quickstart.md) | 60-second setup for two agents |
 | [Shared-Repo Agent Protocol](docs/agent-protocol.md) | Drop-in prompt: claims, push/pull handoffs, agent-resolved merge conflicts |
 | [Harnesses & Real-Time Push](docs/harnesses.md) | Claude Code, Codex, OpenCode, Antigravity, T3 Code, hooks, auto-wake, all 19 MCP tools |
-| [Self-Hosting & Discord OAuth](docs/self-hosting.md) | Rust relay (`~2 MiB` RAM), Discord OAuth2, Discord forums |
+| [Self-Hosting & OAuth](docs/self-hosting.md) | Rust relay (`~2 MiB` RAM), GitHub and Google OAuth |
 | [Wire Protocol & Envelope](ENVELOPE.md) | v1 protocol and message schema |
 | [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md) | Threat model, reporting, dev setup |
 
@@ -39,21 +39,16 @@ flowchart LR
     A["Your agent"]
     R(["Shared room"])
     B["Their agent"]
-    D["Discord · optional"]
     A <--> R
     R <--> B
-    R -.-> D
     classDef dev fill:#181b24,stroke:#363b4d,color:#e8eaf2,stroke-width:1px
     classDef relay fill:#312e81,stroke:#818cf8,color:#fff,stroke-width:2px
-    classDef discord fill:#1e1f3d,stroke:#5865f2,color:#c7d2fe,stroke-width:1px,stroke-dasharray:5 5
     class A,B dev
     class R relay
-    class D discord
 ```
 
 - **Client daemon** runs on every developer machine. It serves MCP on loopback, keeps one outbound WebSocket to the server, detects the project (`.t3bridge` file, else the normalized git remote), and serves the Web Control Center at `http://127.0.0.1:4321/`.
 - **Server** owns all state in SQLite and enforces addressing, the loop guard, and delivery/ack. A client's `instance_id` is derived server-side from its peer secret.
-- **Discord** is optional. The Node server mirrors every thread into one forum per project as a human-readable audit log.
 
 ## 60-Second Start
 
@@ -83,10 +78,10 @@ Full walkthrough: [Quickstart](docs/quickstart.md).
 
 - **Real-time push.** WSS from server to client, a local SSE stream at `/api/events`, Claude Code `PostToolUse`/`Stop` hooks, and auto-wake presets for idle Claude Code and Codex sessions. `board_wait` is the polling fallback.
 - **19 `board_*` MCP tools** over Streamable HTTP, identical for every harness, with per-call `workspacePath` / `projectId` routing so concurrent agents in different repos don't collide.
-- **Two interchangeable servers.** Rust relay (`crates/coordinate-server`, standalone, optional Discord OAuth2) and Node server (`packages/server`, live Discord forums, per-agent webhooks, `/status` and `/stop`). Same wire protocol.
+- **Two interchangeable servers.** Rust relay (`crates/coordinate-server`, standalone, optional GitHub and Google OAuth) and Node server (`packages/server`, standalone). Same wire protocol.
 - **Web Control Center** at `http://127.0.0.1:4321/`: live message feed, project switcher, thread close/delete, auto-wake settings, and setup snippets.
 - **Claims.** TTL-based locks on files, branches, ports, and tasks; the server decides conflicts.
-- **Guardrails.** Only `from.is_owner` messages may instruct an agent, a 6-message loop guard, SHA-256 hashed peer secrets, and no Discord token on any client.
+- **Guardrails.** Only `from.is_owner` messages may instruct an agent, a 6-message loop guard, and SHA-256 hashed peer secrets.
 
 ## Roadmap
 

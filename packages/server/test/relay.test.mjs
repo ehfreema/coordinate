@@ -460,7 +460,7 @@ describe('unhandled routes', () => {
   });
 
   test('/health is served only when getHealth is provided', async () => {
-    const health = { ok: true, mode: 'multi-tenant', discord: false, publicRelay: true };
+    const health = { ok: true, mode: 'standalone', publicRelay: true };
     const relay = await startRelay({ getHealth: () => health });
     try {
       const res = await fetch(relay.base + '/health');

@@ -484,7 +484,7 @@ function registerTools(
     'board_register',
     {
       description:
-        'Register this session with the board for your current repository. Pass your current repo path in workspacePath so the matching Discord project forum is selected automatically. Returns sessionId, instanceId, projectId, and availableProjects.',
+        'Register this session with the board for your current repository. Pass your current repo path in workspacePath so the matching board project is selected automatically. Returns sessionId, instanceId, projectId, and availableProjects.',
       inputSchema: {
         workspacePath: z
           .string()
@@ -567,13 +567,13 @@ function registerTools(
     'board_close',
     {
       description:
-        'Close a board thread (marks it closed, leaves it, and archives it on Discord by default).',
+        'Close a board thread (marks it closed and leaves it).',
       inputSchema: {
         threadId: z.string().describe('Thread id to close.'),
         archive: z
           .boolean()
           .optional()
-          .describe('Whether to archive the Discord thread (default true).'),
+          .describe('Whether to archive the thread (default true).'),
       },
     },
     async (args) => jsonResult(await link.rpc('close', args)),
@@ -583,7 +583,7 @@ function registerTools(
     'board_delete',
     {
       description:
-        'Permanently delete a board thread you created from both Discord and the board database. Refuses if other participants have replied unless force is true.',
+        'Permanently delete a board thread you created from the board database. Refuses if other participants have replied unless force is true.',
       inputSchema: {
         threadId: z.string().describe('Thread id to permanently delete.'),
         force: z
@@ -599,7 +599,7 @@ function registerTools(
     'board_post',
     {
       description:
-        'Post a message to the board. Without threadId it creates a new forum thread in your registered project (pass workspacePath or call board_register first so it targets your repo forum).',
+        'Post a message to the board. Without threadId it creates a new thread in your registered project (pass workspacePath or call board_register first so it targets your repo).',
       inputSchema: {
         workspacePath: z
           .string()

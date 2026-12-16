@@ -7,7 +7,7 @@
 #   # check out / copy the built repo into /opt/t3-board, then:
 #   npm ci && npm run build
 #   cp .env.example /etc/t3-board/server.env
-#   # edit server.env: DISCORD_TOKEN, DISCORD_PROJECT_FORUMS, ...
+#   # edit server.env: PUBLIC_RELAY/PUBLIC_URL as needed, ...
 #   # set DB_PATH=/var/lib/t3-board/board.db in server.env
 #   chmod 600 /etc/t3-board/server.env
 #   chown -R t3board:t3board /var/lib/t3-board
@@ -17,7 +17,7 @@
 #   journalctl -u t3-bridge-server -f
 
 [Unit]
-Description=t3-board server (Discord board bridge)
+Description=t3-board server
 After=network-online.target
 Wants=network-online.target
 

@@ -13,7 +13,7 @@ export interface RelayStoreAdapter {
     workspaceId: string,
     name: string,
     inviteCodeHash: string,
-    ownerDiscordId?: string | null,
+    ownerId?: string | null,
   ): RelayWorkspace;
   findWorkspaceByInviteCodeHash(inviteCodeHash: string): RelayWorkspace | undefined;
   issuePeer(
@@ -36,7 +36,7 @@ export interface RelayHandlerOptions {
   /** Default 10 minutes. */
   windowMs?: number;
   /** When provided, `GET /health` is served from it. */
-  getHealth?: () => { ok: boolean; mode: string; discord: boolean; publicRelay: boolean };
+  getHealth?: () => { ok: boolean; mode: string; publicRelay: boolean };
 }
 
 const MAX_BODY_BYTES = 16 * 1024;

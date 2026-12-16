@@ -7,7 +7,6 @@ import {
   issuePeer,
   openStore,
 } from './db/store.js';
-import { BoardDiscord } from './discord/client.js';
 import { createRelayHandler } from './http/relay.js';
 import { attachLinkServer } from './net/wss.js';
 import { BoardService } from './core/board.js';
@@ -15,28 +14,19 @@ import { BoardService } from './core/board.js';
 async function main(): Promise<void> {
   const config = loadServerConfig();
   const store = openStore(config.dbPath);
-  const discord = config.discordEnabled ? new BoardDiscord(config, store) : undefined;
-  const board = new BoardService(config, store, discord);
-  if (discord) {
-    discord.setMessageHandler((message) => board.onDiscordMessage(message));
-    discord.setStatusHandler(() => board.handleSlashStatus());
-    discord.setStopHandler((userId, threadId, agent) =>
-      board.handleSlashStop(userId, threadId, agent),
-    );
-  }
+  const board = new BoardService(config, store);
 
   const getHealth = () => ({
     ok: true,
-    mode: board.standalone ? 'standalone' : 'discord',
-    discord: discord?.client?.isReady() ?? false,
+    mode: 'standalone',
     publicRelay: config.publicRelay,
   });
 
   const relayHandler = config.publicRelay
     ? createRelayHandler({
         store: {
-          createWorkspace(workspaceId, name, inviteCodeHash, ownerDiscordId) {
-            const row = createWorkspace(store, workspaceId, name, inviteCodeHash, ownerDiscordId);
+          createWorkspace(workspaceId, name, inviteCodeHash, ownerId) {
+            const row = createWorkspace(store, workspaceId, name, inviteCodeHash, ownerId);
             return { workspaceId: row.workspace_id, name: row.name };
           },
           findWorkspaceByInviteCodeHash(inviteCodeHash) {
@@ -96,12 +86,8 @@ async function main(): Promise<void> {
     });
   });
   console.log(
-    `[board] link server on ws://${config.host}:${config.port}/link (mode=${board.standalone ? 'standalone' : 'discord'}${config.publicRelay ? ', publicRelay=on' : ''})`,
+    `[board] link server on ws://${config.host}:${config.port}/link (mode=standalone${config.publicRelay ? ', publicRelay=on' : ''})`,
   );
-
-  if (discord) {
-    await discord.start();
-  }
 
   let shuttingDown = false;
   const shutdown = (signal: string): void => {
@@ -110,13 +96,11 @@ async function main(): Promise<void> {
     console.log(`[board] ${signal} received, shutting down`);
     httpServer.close();
     for (const socket of linkServer.clients) socket.terminate();
-    void (discord?.client ? discord.stop() : Promise.resolve()).finally(() => {
-      // Give ws close handlers a tick to finish their audit writes.
-      setTimeout(() => {
-        store.close();
-        process.exit(0);
-      }, 50);
-    });
+    // Give ws close handlers a tick to finish their audit writes.
+    setTimeout(() => {
+      store.close();
+      process.exit(0);
+    }, 50);
   };
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));

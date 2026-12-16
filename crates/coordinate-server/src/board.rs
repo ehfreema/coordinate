@@ -2,7 +2,7 @@
 //! room budget, and runaway thread pause.
 //!
 //! Behaviourally identical to `packages/server/src/core/board.ts` running in
-//! standalone mode (no Discord transport), with strict per-workspace isolation.
+//! standalone mode, with strict per-workspace isolation.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
@@ -25,7 +25,7 @@ use crate::wire::{
 const MAX_WAIT_SECONDS: f64 = 50.0;
 const MAX_FILE_BYTES: usize = 10 * 1024 * 1024;
 
-const MESSAGE_COLUMNS: &str = r#"m.discord_message_id, m.thread_id, m.author_kind, m.author_id, m.author_name,
+const MESSAGE_COLUMNS: &str = r#"m.message_id, m.thread_id, m.author_kind, m.author_id, m.author_name,
   m.type, m."to" AS "to", m.body, m.refs, m.attachments, m.reply_needed, m.reply_to, m.envelope_version, m.created_at"#;
 
 // ------------------------------------------------------------------ errors
@@ -457,11 +457,11 @@ fn get_session(db: &Connection, session_id: &str) -> Res<Option<SessionRow>> {
         .optional()?)
 }
 
-/// `(display_name, owner_discord_id)` of a peer.
+/// `(display_name, owner_id)` of a peer.
 fn get_peer(db: &Connection, instance_id: &str) -> Res<Option<(String, String)>> {
     Ok(db
         .query_row(
-            "SELECT display_name, owner_discord_id FROM peers WHERE instance_id = ?1",
+            "SELECT display_name, owner_id FROM peers WHERE instance_id = ?1",
             [instance_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -753,7 +753,7 @@ fn insert_message(db: &Connection, m: &NewMessage<'_>) -> Res<bool> {
     let now = now_ms();
     let n = db.execute(
         r#"INSERT OR IGNORE INTO messages
-             (discord_message_id, thread_id, author_kind, author_id, author_name, type, "to", body, refs, attachments,
+             (message_id, thread_id, author_kind, author_id, author_name, type, "to", body, refs, attachments,
               reply_needed, reply_to, envelope_version, created_at)
            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"#,
         params![
@@ -960,14 +960,14 @@ fn prune_expired_queue(db: &Connection, now: i64) -> Res<usize> {
     Ok(db.execute("DELETE FROM claim_queue WHERE expires_at <= ?1", [now])?)
 }
 
-/// The workspace owner is the peer whose `owner_discord_id` matches
-/// `workspaces.owner_discord_id`. Workspaces without an owner recorded
+/// The workspace owner is the peer whose `owner_id` matches
+/// `workspaces.owner_id`. Workspaces without an owner recorded
 /// give nobody priority.
 fn is_workspace_owner(db: &Connection, workspace_id: &str, instance_id: &str) -> bool {
     db.query_row(
         "SELECT 1 FROM workspaces w
          JOIN peers p ON p.instance_id = ?1 AND p.workspace_id = w.workspace_id
-         WHERE w.workspace_id = ?2 AND w.owner_discord_id IS NOT NULL AND p.owner_discord_id = w.owner_discord_id",
+         WHERE w.workspace_id = ?2 AND w.owner_id IS NOT NULL AND p.owner_id = w.owner_id",
         params![instance_id, workspace_id],
         |r| r.get::<_, i64>(0),
     )
@@ -1944,11 +1944,11 @@ impl BoardService {
         let mut rows: Vec<EventRow> = {
             let sql = format!(
                 "SELECT e.id, e.kind, e.actor_kind, e.actor_id, e.actor_name, e.resource, e.detail, e.created_at,
-                        m.discord_message_id, m.thread_id, m.author_kind, m.author_id, m.author_name, m.type,
+                        m.message_id, m.thread_id, m.author_kind, m.author_id, m.author_name, m.type,
                         m.\"to\" AS \"to\", m.body, m.refs, m.attachments, m.reply_needed, m.reply_to,
                         m.envelope_version, m.created_at
                  FROM thread_events e
-                 LEFT JOIN messages m ON m.discord_message_id = e.message_id
+                 LEFT JOIN messages m ON m.message_id = e.message_id
                  WHERE e.thread_id = ?1 AND e.workspace_id = ?2 AND (?3 IS NULL OR e.id < ?3)
                  ORDER BY e.created_at DESC, e.id DESC LIMIT ?4"
             );
@@ -2408,9 +2408,9 @@ impl BoardService {
         let ws = workspace_id_for(conn);
         let target: Option<(String, String)> = db
             .query_row(
-                "SELECT m.discord_message_id, m.thread_id FROM messages m
+                "SELECT m.message_id, m.thread_id FROM messages m
                  JOIN threads t ON t.thread_id = m.thread_id
-                 WHERE m.discord_message_id = ?1 AND t.workspace_id = ?2",
+                 WHERE m.message_id = ?1 AND t.workspace_id = ?2",
                 params![message_id, ws],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -2521,7 +2521,7 @@ impl BoardService {
         let rows: Vec<MessageRow> = {
             let mut stmt = db.prepare(&format!(
                 "SELECT {MESSAGE_COLUMNS} FROM deliveries d
-                 JOIN messages m ON m.discord_message_id = d.message_id
+                 JOIN messages m ON m.message_id = d.message_id
                  JOIN threads t ON t.thread_id = m.thread_id
                  WHERE d.session_id = ?1 AND d.acked_at IS NULL AND (d.delivered_at IS NULL OR d.delivered_at <= ?2)
                    AND t.workspace_id = ?3
@@ -2918,7 +2918,7 @@ impl BoardService {
             if !authorized {
                 let creator: Option<(String, Option<String>)> = db
                     .query_row(
-                        "SELECT s.instance_id, p.owner_discord_id FROM sessions s
+                        "SELECT s.instance_id, p.owner_id FROM sessions s
                          LEFT JOIN peers p ON p.instance_id = s.instance_id
                          WHERE s.session_id = ?1 AND s.workspace_id = ?2",
                         params![created_by, ws],
@@ -2940,7 +2940,7 @@ impl BoardService {
             let mut owner_instances: HashSet<String> = HashSet::new();
             if let Some(owner) = &caller_owner {
                 let mut stmt =
-                    db.prepare("SELECT instance_id FROM peers WHERE owner_discord_id = ?1 AND workspace_id = ?2")?;
+                    db.prepare("SELECT instance_id FROM peers WHERE owner_id = ?1 AND workspace_id = ?2")?;
                 let rows = stmt
                     .query_map(params![owner, ws], |r| r.get::<_, String>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2972,7 +2972,7 @@ impl BoardService {
 
         let tx = db.unchecked_transaction()?;
         tx.execute(
-            "DELETE FROM deliveries WHERE message_id IN (SELECT discord_message_id FROM messages WHERE thread_id = ?1)",
+            "DELETE FROM deliveries WHERE message_id IN (SELECT message_id FROM messages WHERE thread_id = ?1)",
             [thread_id],
         )?;
         tx.execute("DELETE FROM messages WHERE thread_id = ?1", [thread_id])?;
@@ -2993,7 +2993,6 @@ impl BoardService {
             "ok": true,
             "threadId": thread_id,
             "projectId": thread.project_id,
-            "discordDeleted": false,
             "alreadyGone": false,
         }))
     }
@@ -3315,7 +3314,7 @@ impl BoardService {
     ) -> Res<()> {
         let msg: Option<MessageRow> = db
             .query_row(
-                &format!("SELECT {MESSAGE_COLUMNS} FROM messages m WHERE m.discord_message_id = ?1"),
+                &format!("SELECT {MESSAGE_COLUMNS} FROM messages m WHERE m.message_id = ?1"),
                 [message_id],
                 message_from_row,
             )
@@ -3368,7 +3367,7 @@ impl BoardService {
             .query_row(
                 &format!(
                     "SELECT {MESSAGE_COLUMNS} FROM deliveries d
-                     JOIN messages m ON m.discord_message_id = d.message_id
+                     JOIN messages m ON m.message_id = d.message_id
                      JOIN threads t ON t.thread_id = m.thread_id
                      WHERE d.session_id = ?1 AND d.acked_at IS NULL AND (d.delivered_at IS NULL OR d.delivered_at <= ?2)
                        AND t.workspace_id = ?3
@@ -3957,7 +3956,7 @@ mod tests {
         let db = store.lock();
         let ins = |id: &str, kind: &str, ts: i64| {
             db.execute(
-                "INSERT INTO messages (discord_message_id, thread_id, author_kind, author_id, type, created_at)
+                "INSERT INTO messages (message_id, thread_id, author_kind, author_id, type, created_at)
                  VALUES (?1, 't', ?2, 'x', 'fyi', ?3)",
                 params![id, kind, ts],
             )
@@ -4131,7 +4130,7 @@ mod tests {
         let db = store.lock();
         let ins = |id: &str, author: &str, kind: &str, body: &str, ts: i64| {
             db.execute(
-                "INSERT INTO messages (discord_message_id, thread_id, author_kind, author_id, type, body, created_at)
+                "INSERT INTO messages (message_id, thread_id, author_kind, author_id, type, body, created_at)
                  VALUES (?1, 't', ?2, ?3, 'fyi', ?4, ?5)",
                 params![id, kind, author, body, ts],
             )
@@ -4151,7 +4150,7 @@ mod tests {
         let db2 = store2.lock();
         let push = |id: &str, author: &str, body: &str, ts: i64| {
             db2.execute(
-                "INSERT INTO messages (discord_message_id, thread_id, author_kind, author_id, type, body, created_at)
+                "INSERT INTO messages (message_id, thread_id, author_kind, author_id, type, body, created_at)
                  VALUES (?1, 't', 'agent', ?2, 'update', ?3, ?4)",
                 params![id, author, body, ts],
             )
@@ -4321,7 +4320,6 @@ mod tests {
 
         let r = h.ok(&a, "delete", json!({"threadId": tid, "force": true})).await;
         assert_eq!(r["ok"], true);
-        assert_eq!(r["discordDeleted"], false);
         assert_eq!(r["alreadyGone"], false);
         assert_eq!(h.count("SELECT COUNT(*) FROM threads"), 0);
         assert_eq!(h.count("SELECT COUNT(*) FROM messages"), 0);
@@ -4431,7 +4429,7 @@ mod tests {
         let d = h.peer("d", "ws1", "p", &[]);
         // C's peer owner is the workspace owner.
         h.svc.store.lock().execute(
-            "INSERT INTO workspaces (workspace_id, name, invite_code_hash, owner_discord_id, created_at)
+            "INSERT INTO workspaces (workspace_id, name, invite_code_hash, owner_id, created_at)
              VALUES ('ws1', 'WS', 'hash-c', 'owner-c', 1)",
             [],
         ).unwrap();

@@ -1,6 +1,5 @@
 import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import type { Message } from 'discord.js';
 import {
   ENVELOPE_VERSION,
   NEXT_MESSAGE,
@@ -18,20 +17,7 @@ import {
   type WaitResult,
 } from '@t3-board/shared';
 import type { ServerConfig } from '../config.js';
-import { audit, getProject, listProjects, type Store } from '../db/store.js';
-import type { BoardDiscord } from '../discord/client.js';
-import {
-  archiveThread,
-  deleteThreadChannel,
-  ensureTags,
-  getForumChannel,
-  setThreadStatusTag,
-} from '../discord/forum.js';
-import {
-  createForumPost as createForumPostViaWebhook,
-  ensureWebhook,
-  postToThread as postToThreadViaWebhook,
-} from '../discord/webhook.js';
+import { audit, type Store } from '../db/store.js';
 import type { PeerConnection } from '../net/wss.js';
 import { LoopGuard } from './loopguard.js';
 import { acceptInvite, createInvites, declineInvite, getPendingInvites } from './invites.js';
@@ -66,121 +52,12 @@ function waitForDeliveryOrStop(sessionId: string, timeoutMs: number): Promise<vo
   });
 }
 
-export interface BoardTransport {
-  isReady(): boolean;
-  createForumPost(params: {
-    projectId: string;
-    forumChannelId: string;
-    title: string;
-    body: string;
-    tags: string[];
-    status: ThreadStatus;
-    username: string;
-  }): Promise<{ threadId: string; messageId: string }>;
-  postToThread(params: {
-    projectId: string;
-    forumChannelId: string;
-    threadId: string;
-    body: string;
-    username: string;
-    files?: Array<string | { attachment: Buffer; name: string }>;
-  }): Promise<string>;
-  setThreadStatus(params: {
-    forumChannelId: string;
-    threadId: string;
-    status: ThreadStatus;
-  }): Promise<void>;
-  reactToMessage(threadId: string, messageId: string, emoji: string): Promise<void>;
-  fetchAttachmentBase64(url: string, maxBytes?: number): Promise<string | undefined>;
-  isHumanAllowed(message: Message): Promise<boolean>;
-  archiveThread?(params: { threadId: string; archived?: boolean }): Promise<void>;
-  deleteThread?(params: { threadId: string }): Promise<{ deleted: boolean; alreadyGone: boolean }>;
+function newThreadId(): string {
+  return `thr_${randomBytes(8).toString('hex')}`;
 }
 
-export function createDiscordTransport(discord: BoardDiscord, store: Store): BoardTransport {
-  return {
-    isReady(): boolean {
-      return Boolean(discord.client?.isReady());
-    },
-    async createForumPost(params): Promise<{ threadId: string; messageId: string }> {
-      const forum = await getForumChannel(discord.client, params.forumChannelId);
-      const tagMap = await ensureTags(forum);
-      const webhook = await ensureWebhook(discord.client, forum, params.projectId, store);
-      const seen = new Set<string>();
-      const appliedTags: string[] = [];
-      for (const name of [...params.tags, params.status]) {
-        const id = tagMap.get(name.toLowerCase());
-        if (id && !seen.has(id)) {
-          seen.add(id);
-          appliedTags.push(id);
-          if (appliedTags.length >= 5) break;
-        }
-      }
-      return createForumPostViaWebhook(webhook, forum, {
-        title: params.title,
-        body: params.body,
-        appliedTags: appliedTags.length > 0 ? appliedTags : undefined,
-        username: params.username,
-      });
-    },
-    async postToThread(params): Promise<string> {
-      const forum = await getForumChannel(discord.client, params.forumChannelId);
-      const webhook = await ensureWebhook(discord.client, forum, params.projectId, store);
-      return postToThreadViaWebhook(discord.client, webhook, params.threadId, params.body, {
-        username: params.username,
-        files: params.files,
-      });
-    },
-    async setThreadStatus(params): Promise<void> {
-      const forum = await getForumChannel(discord.client, params.forumChannelId);
-      await setThreadStatusTag(discord.client, forum, params.threadId, params.status);
-    },
-    reactToMessage(threadId: string, messageId: string, emoji: string): Promise<void> {
-      return discord.reactToMessage(threadId, messageId, emoji);
-    },
-    fetchAttachmentBase64(url: string, maxBytes?: number): Promise<string | undefined> {
-      return discord.fetchAttachmentBase64(url, maxBytes);
-    },
-    isHumanAllowed(message: Message): Promise<boolean> {
-      return discord.isHumanAllowed(message);
-    },
-    async archiveThread(params): Promise<void> {
-      await archiveThread(discord.client, params.threadId, params.archived ?? true);
-    },
-    async deleteThread(params): Promise<{ deleted: boolean; alreadyGone: boolean }> {
-      return deleteThreadChannel(discord.client, params.threadId);
-    },
-  };
-}
-
-/** Transport for standalone mode: no Discord, threads and messages live only in the store. */
-export function createLocalTransport(): BoardTransport {
-  return {
-    isReady(): boolean {
-      return true;
-    },
-    async createForumPost(): Promise<{ threadId: string; messageId: string }> {
-      return {
-        threadId: `thr_${randomBytes(8).toString('hex')}`,
-        messageId: `msg_${randomBytes(8).toString('hex')}`,
-      };
-    },
-    async postToThread(): Promise<string> {
-      return `msg_${randomBytes(8).toString('hex')}`;
-    },
-    async setThreadStatus(): Promise<void> {},
-    async reactToMessage(): Promise<void> {},
-    async fetchAttachmentBase64(): Promise<string | undefined> {
-      return undefined;
-    },
-    async isHumanAllowed(): Promise<boolean> {
-      return false;
-    },
-    async archiveThread(): Promise<void> {},
-    async deleteThread(): Promise<{ deleted: boolean; alreadyGone: boolean }> {
-      return { deleted: false, alreadyGone: false };
-    },
-  };
+function newMessageId(): string {
+  return `msg_${randomBytes(8).toString('hex')}`;
 }
 
 interface ThreadRow {
@@ -211,12 +88,12 @@ interface SessionRow {
 
 interface PeerRow {
   instance_id: string;
-  owner_discord_id: string;
+  owner_id: string;
   display_name: string;
 }
 
 interface DeliveryRow {
-  discord_message_id: string;
+  message_id: string;
   thread_id: string;
   author_kind: 'human' | 'agent';
   author_id: string;
@@ -233,7 +110,7 @@ interface DeliveryRow {
 }
 
 interface MessageRow {
-  discord_message_id: string;
+  message_id: string;
   thread_id: string;
   author_kind: string;
   author_id: string;
@@ -250,7 +127,7 @@ interface MessageRow {
 }
 
 interface MessageInput {
-  discordMessageId: string;
+  messageId: string;
   threadId: string;
   authorKind: 'human' | 'agent';
   authorId: string;
@@ -267,7 +144,7 @@ interface MessageInput {
 
 const MAX_WAIT_SECONDS = 50;
 
-const MESSAGE_COLUMNS = `m.discord_message_id, m.thread_id, m.author_kind, m.author_id, m.author_name,
+const MESSAGE_COLUMNS = `m.message_id, m.thread_id, m.author_kind, m.author_id, m.author_name,
   m.type, m."to" AS "to", m.body, m.refs, m.attachments, m.reply_needed, m.reply_to, m.envelope_version, m.created_at`;
 
 function parseJsonArray(raw: string | null | undefined): string[] {
@@ -310,27 +187,14 @@ function parseRoles(raw: string | null | undefined): string[] {
 export class BoardService {
   readonly activeConnections = new Map<string, PeerConnection>();
   readonly loopGuard: LoopGuard;
-  readonly transport: BoardTransport;
-  /** True when running without Discord: any projectId is accepted and no forum is needed. */
-  readonly standalone: boolean;
+  /** Always true: the server is standalone-only; threads/messages live only in the store. */
+  readonly standalone: boolean = true;
 
   constructor(
     private readonly config: ServerConfig,
     private readonly store: Store,
-    private readonly discord?: BoardDiscord,
-    transport?: BoardTransport,
   ) {
     this.loopGuard = new LoopGuard(this.store, this.config.loopGuardLimit);
-    if (transport) {
-      this.transport = transport;
-      this.standalone = !config.discordEnabled;
-    } else if (discord && config.discordEnabled) {
-      this.transport = createDiscordTransport(discord, store);
-      this.standalone = false;
-    } else {
-      this.transport = createLocalTransport();
-      this.standalone = true;
-    }
   }
 
   workspaceIdFor(conn: PeerConnection): string {
@@ -338,12 +202,6 @@ export class BoardService {
   }
 
   availableProjects(workspaceId: string): Array<{ projectId: string; forumChannelId: string }> {
-    if (!this.standalone) {
-      return listProjects(this.store).map((p) => ({
-        projectId: p.project_id,
-        forumChannelId: p.forum_channel_id,
-      }));
-    }
     const rows = this.store
       .prepare(`
         SELECT project_id FROM threads WHERE workspace_id = ?
@@ -644,21 +502,13 @@ export class BoardService {
     const wsId = this.workspaceIdFor(conn);
 
     let threadId: string;
-    let discordMessageId: string;
+    let messageId: string;
     const requestedThread = typeof params.threadId === 'string' ? params.threadId : undefined;
 
     if (requestedThread) {
       const thread = this.thread(requestedThread, wsId);
       if (!thread) throw new Error(`unknown thread ${requestedThread}`);
-      const project = this.project(thread.project_id);
-      if (!project) throw new Error(`project "${thread.project_id}" has no forum configured`);
-      discordMessageId = await this.transport.postToThread({
-        projectId: thread.project_id,
-        forumChannelId: project.forum_channel_id,
-        threadId: requestedThread,
-        body: this.render(type, to, body),
-        username,
-      });
+      messageId = newMessageId();
       threadId = requestedThread;
       this.ensureMember(threadId, conn.sessionId);
       await this.syncThreadStatus(threadId, 'working');
@@ -667,31 +517,13 @@ export class BoardService {
         .run(Date.now(), threadId);
     } else {
       const projectId = this.resolveProjectId(conn, params);
-      if (this.standalone && !projectId.trim()) throw new Error('projectId is required');
-      const project = this.project(projectId);
-      if (!project) {
-        const available = listProjects(this.store).map((p) => p.project_id);
-        const hint =
-          available.length > 0
-            ? ` Configured projects: ${available.join(', ')}. Pass workspacePath or projectId directly to board_post, or call board_register({ workspacePath: "<your repo path>" }) / board_register({ projectId: "<project_id>" }) first.`
-            : ' (set DISCORD_PROJECT_FORUMS)';
-        throw new Error(`project "${projectId}" has no forum configured.${hint}`);
-      }
+      if (!projectId.trim()) throw new Error('projectId is required');
       const title =
         typeof params.title === 'string' && params.title.trim()
           ? params.title.trim()
           : body.split('\n')[0].slice(0, 100);
-      const created = await this.transport.createForumPost({
-        projectId,
-        forumChannelId: project.forum_channel_id,
-        title,
-        body: this.render(type, to, body),
-        tags,
-        status: 'working',
-        username,
-      });
-      threadId = created.threadId;
-      discordMessageId = created.messageId;
+      threadId = newThreadId();
+      messageId = newMessageId();
       const now = Date.now();
       this.store
         .prepare(`
@@ -702,12 +534,8 @@ export class BoardService {
       this.ensureMember(threadId, conn.sessionId);
     }
 
-    if (replyTo) {
-      await this.transport.reactToMessage(threadId, replyTo, '✅');
-    }
-
     this.insertMessage({
-      discordMessageId,
+      messageId,
       threadId,
       authorKind: 'agent',
       authorId: conn.instanceId,
@@ -722,8 +550,8 @@ export class BoardService {
       envelopeVersion: ENVELOPE_VERSION,
     });
     this.touchSession(conn.sessionId);
-    this.afterAgentPost(conn, threadId, discordMessageId, to);
-    return { threadId, messageId: discordMessageId };
+    this.afterAgentPost(conn, threadId, messageId, to);
+    return { threadId, messageId };
   }
 
   async postFile(conn: PeerConnection, params: Record<string, unknown>): Promise<unknown> {
@@ -743,23 +571,12 @@ export class BoardService {
 
     const thread = this.thread(threadId, this.workspaceIdFor(conn));
     if (!thread) throw new Error(`unknown thread ${threadId}`);
-    const project = this.project(thread.project_id);
-    if (!project) throw new Error(`project "${thread.project_id}" has no forum configured`);
-
     const caption = typeof params.caption === 'string' ? params.caption : undefined;
-    const discordBody = caption ? this.render('update', 'all', caption) : `[file] ${filename}`;
     const username = this.peer(conn.instanceId)?.display_name ?? conn.instanceId;
-    const discordMessageId = await this.transport.postToThread({
-      projectId: thread.project_id,
-      forumChannelId: project.forum_channel_id,
-      threadId,
-      body: discordBody,
-      username,
-      files: [{ attachment: buf, name: filename }],
-    });
+    const messageId = newMessageId();
 
     this.insertMessage({
-      discordMessageId,
+      messageId,
       threadId,
       authorKind: 'agent',
       authorId: conn.instanceId,
@@ -780,8 +597,8 @@ export class BoardService {
       .prepare('UPDATE threads SET last_activity = ? WHERE thread_id = ?')
       .run(Date.now(), threadId);
     this.touchSession(conn.sessionId);
-    this.afterAgentPost(conn, threadId, discordMessageId, 'all');
-    return { threadId, messageId: discordMessageId };
+    this.afterAgentPost(conn, threadId, messageId, 'all');
+    return { threadId, messageId };
   }
 
   async reply(conn: PeerConnection, params: Record<string, unknown>): Promise<unknown> {
@@ -796,7 +613,7 @@ export class BoardService {
       .prepare(`
         SELECT m.* FROM messages m
         JOIN threads t ON t.thread_id = m.thread_id
-        WHERE m.discord_message_id = ? AND t.workspace_id = ?
+        WHERE m.message_id = ? AND t.workspace_id = ?
       `)
       .get(messageId, wsId) as MessageRow | undefined;
     if (!target) throw new Error(`unknown message ${messageId}`);
@@ -805,25 +622,16 @@ export class BoardService {
 
     const thread = this.thread(target.thread_id, wsId);
     if (!thread) throw new Error(`unknown thread ${target.thread_id}`);
-    const project = this.project(thread.project_id);
-    if (!project) throw new Error(`project "${thread.project_id}" has no forum configured`);
 
     const refs = Array.isArray(params.refs)
       ? params.refs.filter((r): r is string => typeof r === 'string')
       : [];
     const replyNeeded = params.replyNeeded !== false;
     const username = this.peer(conn.instanceId)?.display_name ?? conn.instanceId;
-
-    const discordMessageId = await this.transport.postToThread({
-      projectId: thread.project_id,
-      forumChannelId: project.forum_channel_id,
-      threadId: target.thread_id,
-      body: `> _reply to ${target.author_name}_\n${this.render(type, to, body)}`,
-      username,
-    });
+    const replyMessageId = newMessageId();
 
     this.insertMessage({
-      discordMessageId,
+      messageId: replyMessageId,
       threadId: target.thread_id,
       authorKind: 'agent',
       authorId: conn.instanceId,
@@ -833,12 +641,10 @@ export class BoardService {
       body,
       refs,
       replyNeeded,
-      replyTo: target.discord_message_id,
+      replyTo: target.message_id,
       attachments: [],
       envelopeVersion: ENVELOPE_VERSION,
     });
-
-    await this.transport.reactToMessage(target.thread_id, target.discord_message_id, '✅');
 
     await this.syncThreadStatus(target.thread_id, 'working');
     this.ensureMember(target.thread_id, conn.sessionId);
@@ -846,8 +652,8 @@ export class BoardService {
       .prepare('UPDATE threads SET last_activity = ? WHERE thread_id = ?')
       .run(Date.now(), target.thread_id);
     this.touchSession(conn.sessionId);
-    this.afterAgentPost(conn, target.thread_id, discordMessageId, to);
-    return { threadId: target.thread_id, messageId: discordMessageId };
+    this.afterAgentPost(conn, target.thread_id, replyMessageId, to);
+    return { threadId: target.thread_id, messageId: replyMessageId };
   }
 
   async wait(conn: PeerConnection, params: Record<string, unknown>): Promise<WaitResult> {
@@ -919,15 +725,15 @@ export class BoardService {
     const rows = this.store
       .prepare(`
         SELECT ${MESSAGE_COLUMNS} FROM deliveries d
-        JOIN messages m ON m.discord_message_id = d.message_id
+        JOIN messages m ON m.message_id = d.message_id
         WHERE d.session_id = ? AND d.acked_at IS NULL AND (d.delivered_at IS NULL OR d.delivered_at <= ?)
-        ORDER BY m.created_at ASC, m.discord_message_id ASC
+        ORDER BY m.created_at ASC, m.rowid ASC
       `)
       .all(conn.sessionId, cutoff) as DeliveryRow[];
     const mark = this.store.prepare(
       'UPDATE deliveries SET delivered_at = ? WHERE message_id = ? AND session_id = ?',
     );
-    for (const row of rows) mark.run(now, row.discord_message_id, conn.sessionId);
+    for (const row of rows) mark.run(now, row.message_id, conn.sessionId);
     if (rows.length > 0) {
       this.store
         .prepare('UPDATE sessions SET last_activity_at = ? WHERE session_id = ?')
@@ -1270,9 +1076,6 @@ export class BoardService {
       .run(Date.now(), threadId);
     await this.syncThreadStatus(threadId, 'closed');
     const shouldArchive = params.archive !== false;
-    if (shouldArchive && this.transport.isReady() && this.transport.archiveThread) {
-      await this.transport.archiveThread({ threadId, archived: true }).catch(() => {});
-    }
     this.touchSession(conn.sessionId);
     audit(this.store, conn.instanceId, 'thread:closed', `${threadId} (${thread.project_id})`);
     return {
@@ -1292,25 +1095,25 @@ export class BoardService {
     if (!thread) throw new Error(`unknown thread ${threadId}`);
 
     const callerPeer = this.peer(conn.instanceId);
-    const callerOwnerId = callerPeer?.owner_discord_id ?? null;
+    const callerOwnerId = callerPeer?.owner_id ?? null;
 
     if (thread.created_by !== null) {
       let authorized = thread.created_by === conn.sessionId;
       if (!authorized) {
         const creator = this.store
           .prepare(`
-            SELECT s.instance_id AS instance_id, p.owner_discord_id AS owner_discord_id
+            SELECT s.instance_id AS instance_id, p.owner_id AS owner_id
             FROM sessions s
             LEFT JOIN peers p ON p.instance_id = s.instance_id
             WHERE s.session_id = ? AND s.workspace_id = ?
           `)
           .get(thread.created_by, wsId) as
-          | { instance_id: string; owner_discord_id: string | null }
+          | { instance_id: string; owner_id: string | null }
           | undefined;
         authorized =
           creator?.instance_id === conn.instanceId ||
-          (Boolean(callerPeer?.owner_discord_id) &&
-            callerPeer?.owner_discord_id === creator?.owner_discord_id);
+          (Boolean(callerPeer?.owner_id) &&
+            callerPeer?.owner_id === creator?.owner_id);
       }
       if (!authorized) {
         audit(this.store, conn.instanceId, 'thread:delete:rejected', `thread ${threadId}`);
@@ -1324,7 +1127,7 @@ export class BoardService {
       const ownerInstances = new Set<string>();
       if (callerOwnerId) {
         const rows = this.store
-          .prepare('SELECT instance_id FROM peers WHERE owner_discord_id = ? AND workspace_id = ?')
+          .prepare('SELECT instance_id FROM peers WHERE owner_id = ? AND workspace_id = ?')
           .all(callerOwnerId, wsId) as { instance_id: string }[];
         for (const r of rows) ownerInstances.add(r.instance_id);
       }
@@ -1347,18 +1150,12 @@ export class BoardService {
       }
     }
 
-    let discordDeleted = false;
-    let alreadyGone = false;
-    if (this.transport.isReady() && this.transport.deleteThread) {
-      const res = await this.transport.deleteThread({ threadId });
-      discordDeleted = res.deleted;
-      alreadyGone = res.alreadyGone;
-    }
+    const alreadyGone = false;
 
     const runCleanup = this.store.transaction(() => {
       this.store
         .prepare(
-          'DELETE FROM deliveries WHERE message_id IN (SELECT discord_message_id FROM messages WHERE thread_id = ?)',
+          'DELETE FROM deliveries WHERE message_id IN (SELECT message_id FROM messages WHERE thread_id = ?)',
         )
         .run(threadId);
       this.store.prepare('DELETE FROM messages WHERE thread_id = ?').run(threadId);
@@ -1375,7 +1172,7 @@ export class BoardService {
       'thread:deleted',
       `${threadId} (${thread.project_id}: ${thread.title})`,
     );
-    return { ok: true, threadId, projectId: thread.project_id, discordDeleted, alreadyGone };
+    return { ok: true, threadId, projectId: thread.project_id, alreadyGone };
   }
 
   invite(conn: PeerConnection, params: Record<string, unknown>): unknown {
@@ -1443,18 +1240,8 @@ export class BoardService {
     });
     const res = outcome.result;
     // Grants made while advancing expired claims (possibly to this caller
-    // or to other waiters) are pushed/posted before replying.
-    const grantedToCaller = outcome.grants.some((g) => g.sessionId === conn.sessionId);
+    // or to other waiters) are pushed before replying.
     await this.notifyClaimGrants(outcome.grants);
-    if (res.status === 'claimed' && !grantedToCaller) {
-      await this.postClaimVisibility({
-        resource: res.resource,
-        instanceId: conn.instanceId,
-        sessionId: conn.sessionId,
-        workspaceId: wsId,
-        threadId: threadId ?? null,
-      });
-    }
     return res;
   }
 
@@ -1488,8 +1275,7 @@ export class BoardService {
 
   /**
    * Push `claim_granted` to each granted session (same best-effort pattern as
-   * message/invite/stopped pushes), wake any parked `wait`, and post the
-   * usual `[claim]` visibility message in the granted thread.
+   * message/invite/stopped pushes) and wake any parked `wait`.
    */
   private async notifyClaimGrants(grants: ClaimGrant[]): Promise<void> {
     for (const grant of grants) {
@@ -1512,53 +1298,37 @@ export class BoardService {
           // Best-effort push; pendingClaimGrants on the next RPC still surfaces it.
         }
       }
-      await this.postClaimVisibility(grant);
-    }
-  }
-
-  private async postClaimVisibility(target: {
-    resource: string;
-    instanceId: string;
-    sessionId: string;
-    workspaceId: string;
-    threadId: string | null;
-  }): Promise<void> {
-    if (!this.transport.isReady()) return;
-    try {
-      const threadId = target.threadId ?? this.latestActiveJoinedThreadId(target.sessionId);
-      if (!threadId) return;
-      const thread = this.thread(threadId, target.workspaceId);
-      if (!thread) return;
-      const project = this.project(thread.project_id);
-      if (!project) return;
-      const username = this.peer(target.instanceId)?.display_name ?? target.instanceId;
-      await this.transport.postToThread({
-        projectId: thread.project_id,
-        forumChannelId: project.forum_channel_id,
-        threadId,
-        body: `[claim] ${target.resource}`,
-        username,
-      });
-    } catch {
-      // Claim visibility post is best-effort; the claim itself already succeeded.
     }
   }
 
   // --------------------------------------------------------------- inbound
 
-  /** Human messages in registered threads become deliveries. */
-  async onDiscordMessage(message: Message): Promise<void> {
-    if (message.author.bot || !message.inGuild()) return;
-    const channel = message.channel;
-    if (!channel.isThread()) return;
-    const thread = this.thread(channel.id);
-    if (!thread) return; // inbound only into registered threads (invariant 2)
-    if (!(await this.transport.isHumanAllowed(message))) {
-      audit(this.store, message.author.username, 'message:rejected', `thread ${channel.id}`);
-      return;
-    }
+  /**
+   * Transport-agnostic human-message ingress. Human messages in registered
+   * threads become deliveries; a bare "stop"/"done" from a thread owner
+   * stops that owner's active sessions in the thread instead. The HTTP
+   * layer (or any future ingress) calls this; there is no other human
+   * ingress. Returns true when handled (inserted, or owner stop acted),
+   * false for unknown threads and duplicate message ids.
+   */
+  async postHumanMessage(params: {
+    threadId: string;
+    authorId: string;
+    authorName: string;
+    body: string;
+    messageId?: string;
+    attachments?: BoardAttachment[];
+    replyTo?: string | null;
+    workspaceId?: string;
+  }): Promise<boolean> {
+    const thread =
+      params.workspaceId !== undefined
+        ? this.thread(params.threadId, params.workspaceId)
+        : this.thread(params.threadId);
+    if (!thread) return false; // inbound only into registered threads (invariant 2)
+    const messageId = params.messageId ?? newMessageId();
 
-    if (/^(stop|done)[.!]?$/i.test(message.content.trim())) {
+    if (/^(stop|done)[.!]?$/i.test(params.body.trim())) {
       const matched = this.store
         .prepare(`
           SELECT s.session_id AS session_id
@@ -1566,50 +1336,43 @@ export class BoardService {
           JOIN sessions s ON s.session_id = tm.session_id
           JOIN peers p ON p.instance_id = s.instance_id
           WHERE tm.thread_id = ? AND tm.left_at IS NULL AND s.state = 'active'
-            AND p.owner_discord_id = ?
+            AND p.owner_id = ?
         `)
-        .all(thread.thread_id, message.author.id) as { session_id: string }[];
+        .all(thread.thread_id, params.authorId) as { session_id: string }[];
       if (matched.length > 0) {
         for (const row of matched) {
           this.stopSession(row.session_id, 'stop');
         }
         audit(
           this.store,
-          message.author.username,
+          params.authorName,
           'session:stopped-by-owner',
           `thread ${thread.thread_id}`,
         );
-        await this.transport.reactToMessage(thread.thread_id, message.id, '🛑');
-        return;
+        return true;
       }
     }
 
-    const attachments: BoardAttachment[] = Array.from(message.attachments.values()).map((a) => ({
-      name: a.name,
-      mimeType: a.contentType ?? 'application/octet-stream',
-      size: a.size,
-      url: a.url,
-    }));
+    const attachments: BoardAttachment[] = params.attachments ?? [];
     const body =
-      message.content ||
-      (attachments.length > 0 ? '[attachments]' : '[empty message]');
+      params.body || (attachments.length > 0 ? '[attachments]' : '[empty message]');
     const inserted = this.insertMessage({
-      discordMessageId: message.id,
+      messageId,
       threadId: thread.thread_id,
       authorKind: 'human',
-      authorId: message.author.id,
-      authorName: message.member?.displayName ?? message.author.username,
+      authorId: params.authorId,
+      authorName: params.authorName,
       type: 'human',
       to: 'all',
       body,
       refs: [],
       replyNeeded: true,
-      replyTo: message.reference?.messageId ?? null,
+      replyTo: params.replyTo ?? null,
       attachments,
       envelopeVersion: ENVELOPE_VERSION,
     });
-    if (!inserted) return;
-    audit(this.store, message.author.username, 'message:human', `thread ${thread.thread_id}`);
+    if (!inserted) return false;
+    audit(this.store, params.authorName, 'message:human', `thread ${thread.thread_id}`);
     this.store
       .prepare('UPDATE threads SET last_activity = ? WHERE thread_id = ?')
       .run(Date.now(), thread.thread_id);
@@ -1624,142 +1387,21 @@ export class BoardService {
           )
       `)
       .run(Date.now(), thread.thread_id);
-    this.fanOut(thread.thread_id, message.id, 'all', null);
-    await this.transport.reactToMessage(thread.thread_id, message.id, '👀');
-  }
-
-  // ---------------------------------------------------------- slash commands
-
-  handleSlashStatus(): string {
-    const projects = listProjects(this.store);
-    const lines: string[] = ['**t3-board**'];
-    lines.push('Projects:');
-    if (projects.length === 0) {
-      lines.push('• no projects configured');
-    } else {
-      for (const p of projects) {
-        lines.push(`• ${p.project_id} → <#${p.forum_channel_id}>`);
-      }
-    }
-
-    const sessions = this.store
-      .prepare(`
-        SELECT s.session_id AS session_id, s.instance_id AS instance_id,
-               s.branch AS branch, p.display_name AS display_name,
-               (
-                 SELECT COUNT(*) FROM thread_members tm
-                 WHERE tm.session_id = s.session_id AND tm.left_at IS NULL
-               ) AS thread_count
-        FROM sessions s
-        LEFT JOIN peers p ON p.instance_id = s.instance_id
-        WHERE s.state = 'active'
-        ORDER BY s.created_at ASC
-      `)
-      .all() as {
-      session_id: string;
-      instance_id: string;
-      branch: string | null;
-      display_name: string | null;
-      thread_count: number;
-    }[];
-    lines.push('Active sessions:');
-    if (sessions.length === 0) {
-      lines.push('• none');
-    } else {
-      for (const s of sessions) {
-        const name = s.display_name ?? s.instance_id;
-        const branch = s.branch ? ` branch ${s.branch}` : '';
-        lines.push(
-          `• ${name} (${s.instance_id})${branch} — ${s.thread_count} thread(s) [${s.session_id}]`,
-        );
-      }
-    }
-
-    const now = Date.now();
-    const claims = this.store
-      .prepare(
-        'SELECT resource, project_id, session_id, expires_at FROM claims WHERE expires_at > ? ORDER BY expires_at ASC',
-      )
-      .all(now) as {
-      resource: string;
-      project_id: string;
-      session_id: string;
-      expires_at: number;
-    }[];
-    lines.push('Active claims:');
-    if (claims.length === 0) {
-      lines.push('• none');
-    } else {
-      for (const c of claims) {
-        lines.push(`• ${c.resource} (${c.project_id}) by ${c.session_id}`);
-      }
-    }
-    return lines.join('\n');
-  }
-
-  handleSlashStop(userId: string, threadId: string | null, agentInstanceId?: string): string {
-    let rows: { session_id: string }[] = [];
-    if (agentInstanceId) {
-      rows = this.store
-        .prepare(`
-          SELECT session_id FROM sessions
-          WHERE instance_id = ? AND state = 'active'
-          ORDER BY created_at ASC
-        `)
-        .all(agentInstanceId) as { session_id: string }[];
-    } else if (threadId) {
-      rows = this.store
-        .prepare(`
-          SELECT s.session_id AS session_id
-          FROM thread_members tm
-          JOIN sessions s ON s.session_id = tm.session_id
-          WHERE tm.thread_id = ? AND tm.left_at IS NULL AND s.state = 'active'
-          ORDER BY tm.joined_at ASC
-        `)
-        .all(threadId) as { session_id: string }[];
-    } else {
-      rows = this.store
-        .prepare(`
-          SELECT s.session_id AS session_id
-          FROM sessions s
-          JOIN peers p ON p.instance_id = s.instance_id
-          WHERE p.owner_discord_id = ? AND s.state = 'active'
-          ORDER BY s.created_at ASC
-        `)
-        .all(userId) as { session_id: string }[];
-    }
-
-    for (const row of rows) {
-      this.stopSession(row.session_id, 'stop');
-    }
-    audit(
-      this.store,
-      userId,
-      'command:stop',
-      rows.length > 0 ? rows.map((r) => r.session_id).join(',') : 'no active sessions matched',
-    );
-    if (rows.length === 0) {
-      return 'No active sessions matched.';
-    }
-    return `Stopped ${rows.length} session(s): ${rows.map((r) => r.session_id).join(', ')}`;
+    this.fanOut(thread.thread_id, messageId, 'all', null);
+    return true;
   }
 
   // --------------------------------------------------------------- helpers
-
-  render(type: MessageType, to: string, body: string): string {
-    const tag = to === 'all' ? `**[${type}]**` : `**[${type} → ${to}]**`;
-    return `${tag} ${body}`;
-  }
 
   insertMessage(input: MessageInput): boolean {
     const result = this.store
       .prepare(`
         INSERT OR IGNORE INTO messages
-          (discord_message_id, thread_id, author_kind, author_id, author_name, type, "to", body, refs, attachments, reply_needed, reply_to, envelope_version, created_at)
+          (message_id, thread_id, author_kind, author_id, author_name, type, "to", body, refs, attachments, reply_needed, reply_to, envelope_version, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
-        input.discordMessageId,
+        input.messageId,
         input.threadId,
         input.authorKind,
         input.authorId,
@@ -1784,7 +1426,7 @@ export class BoardService {
     excludeSessionId: string | null,
   ): void {
     const msgRow = this.store
-      .prepare(`SELECT ${MESSAGE_COLUMNS} FROM messages m WHERE m.discord_message_id = ?`)
+      .prepare(`SELECT ${MESSAGE_COLUMNS} FROM messages m WHERE m.message_id = ?`)
       .get(messageId) as DeliveryRow | undefined;
     const thread = this.thread(threadId);
     const members = this.store
@@ -1828,25 +1470,25 @@ export class BoardService {
     const row = this.store
       .prepare(`
         SELECT ${MESSAGE_COLUMNS} FROM deliveries d
-        JOIN messages m ON m.discord_message_id = d.message_id
+        JOIN messages m ON m.message_id = d.message_id
         WHERE d.session_id = ? AND d.acked_at IS NULL AND (d.delivered_at IS NULL OR d.delivered_at <= ?)
-        ORDER BY m.created_at ASC, m.discord_message_id ASC
+        ORDER BY m.created_at ASC, m.rowid ASC
         LIMIT 1
       `)
       .get(sessionId, cutoff) as DeliveryRow | undefined;
     if (row) {
       this.store
         .prepare('UPDATE deliveries SET delivered_at = ? WHERE message_id = ? AND session_id = ?')
-        .run(now, row.discord_message_id, sessionId);
+        .run(now, row.message_id, sessionId);
     }
     return row;
   }
 
   toBoardMessage(row: DeliveryRow, sessionId: string): BoardMessage {
     const session = this.session(sessionId);
-    const ownerId = session ? (this.peer(session.instance_id)?.owner_discord_id ?? null) : null;
+    const ownerId = session ? (this.peer(session.instance_id)?.owner_id ?? null) : null;
     return {
-      id: row.discord_message_id,
+      id: row.message_id,
       threadId: row.thread_id,
       from: {
         kind: row.author_kind,
@@ -1866,20 +1508,7 @@ export class BoardService {
   }
 
   async enrichMessage(message: BoardMessage): Promise<BoardMessage> {
-    for (const attachment of message.attachments) {
-      if (
-        attachment.mimeType.startsWith('image/') &&
-        attachment.url &&
-        !attachment.dataBase64
-      ) {
-        try {
-          const dataBase64 = await this.transport.fetchAttachmentBase64(attachment.url);
-          if (dataBase64) attachment.dataBase64 = dataBase64;
-        } catch {
-          // Best-effort enrichment; metadata is still delivered.
-        }
-      }
-    }
+    // Standalone: attachment metadata is delivered as stored; no remote fetch.
     return message;
   }
 
@@ -1917,20 +1546,6 @@ export class BoardService {
     this.store
       .prepare('UPDATE threads SET status = ? WHERE thread_id = ?')
       .run(status, threadId);
-    if (!this.transport.isReady()) return;
-    const thread = this.thread(threadId);
-    if (!thread) return;
-    const project = this.project(thread.project_id);
-    if (!project) return;
-    try {
-      await this.transport.setThreadStatus({
-        forumChannelId: project.forum_channel_id,
-        threadId,
-        status,
-      });
-    } catch {
-      // Best-effort Discord tag sync.
-    }
   }
 
   thread(threadId: string, workspaceId?: string): ThreadRow | undefined {
@@ -1954,17 +1569,6 @@ export class BoardService {
     return this.store.prepare('SELECT * FROM peers WHERE instance_id = ?').get(instanceId) as
       | PeerRow
       | undefined;
-  }
-
-  project(projectId: string):
-    | { project_id: string; forum_channel_id: string; webhook_id: string | null; webhook_token: string | null }
-    | undefined {
-    if (this.standalone) {
-      return projectId.trim()
-        ? { project_id: projectId, forum_channel_id: '', webhook_id: null, webhook_token: null }
-        : undefined;
-    }
-    return getProject(this.store, projectId);
   }
 
   touchSession(sessionId: string): void {
@@ -2037,7 +1641,7 @@ export class BoardService {
   afterAgentPost(
     conn: PeerConnection,
     threadId: string,
-    discordMessageId: string,
+    messageId: string,
     to: string,
   ): void {
     const others = this.activeJoinedSessionIds(threadId).filter((sid) => sid !== conn.sessionId);
@@ -2050,6 +1654,6 @@ export class BoardService {
       }
       return;
     }
-    this.fanOut(threadId, discordMessageId, to, conn.sessionId);
+    this.fanOut(threadId, messageId, to, conn.sessionId);
   }
 }

@@ -1,6 +1,9 @@
 //! SQLite store. Schema is wire-compatible with `packages/server/src/db/store.ts`
-//! (an existing `board.db` upgrades in place) plus the OAuth tables and the
-//! `owner_discord_id` / `discord_guild_id` workspace columns.
+//! (an existing `board.db` upgrades in place) plus the OAuth tables.
+//! Legacy DBs still carry the old `owner_discord_id`, `discord_user_id` and
+//! `discord_message_id` columns; they stay in place unused and their values
+//! are copied into the renamed `owner_id` / `user_id` / `message_id`
+//! columns by the migration in [`Store::open`] (see `backfill_renamed_columns`).
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -13,7 +16,7 @@ use serde::Serialize;
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS peers (
   instance_id       TEXT PRIMARY KEY,
-  owner_discord_id  TEXT NOT NULL,
+  owner_id          TEXT NOT NULL,
   display_name      TEXT NOT NULL,
   secret_hash       TEXT NOT NULL,
   created_at        INTEGER NOT NULL,
@@ -26,8 +29,7 @@ CREATE TABLE IF NOT EXISTS workspaces (
   workspace_id      TEXT PRIMARY KEY,
   name              TEXT NOT NULL,
   invite_code_hash  TEXT NOT NULL UNIQUE,
-  owner_discord_id  TEXT,
-  discord_guild_id  TEXT,
+  owner_id          TEXT,
   created_at        INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_workspaces_invite ON workspaces(invite_code_hash);
@@ -92,7 +94,7 @@ CREATE TABLE IF NOT EXISTS thread_members (
 );
 
 CREATE TABLE IF NOT EXISTS messages (
-  discord_message_id  TEXT PRIMARY KEY,
+  message_id  TEXT PRIMARY KEY,
   thread_id           TEXT NOT NULL,
   author_kind         TEXT NOT NULL,
   author_id           TEXT NOT NULL,
@@ -179,15 +181,13 @@ CREATE INDEX IF NOT EXISTS idx_oauth_states_expires ON oauth_states(expires_at);
 
 CREATE TABLE IF NOT EXISTS oauth_sessions (
   session_token_hash  TEXT PRIMARY KEY,
-  discord_user_id     TEXT NOT NULL,
+  user_id             TEXT NOT NULL,
   username            TEXT NOT NULL,
   display_name        TEXT NOT NULL,
   avatar              TEXT,
   created_at          INTEGER NOT NULL,
   expires_at          INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_oauth_sessions_user ON oauth_sessions(discord_user_id);
-
 CREATE TABLE IF NOT EXISTS thread_events (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
   thread_id   TEXT NOT NULL,
@@ -213,7 +213,7 @@ pub fn now_ms() -> i64 {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PeerRow {
     pub instance_id: String,
-    pub owner_discord_id: String,
+    pub owner_id: String,
     pub display_name: String,
     pub secret_hash: String,
     pub created_at: i64,
@@ -226,8 +226,7 @@ pub struct WorkspaceRow {
     pub workspace_id: String,
     pub name: String,
     pub invite_code_hash: String,
-    pub owner_discord_id: Option<String>,
-    pub discord_guild_id: Option<String>,
+    pub owner_id: Option<String>,
     pub created_at: i64,
     /// GitHub repository id; set only for workspaces that mirror a repository (`gh_<id>`).
     pub github_repo_id: Option<i64>,
@@ -282,7 +281,9 @@ pub struct OAuthStateRow {
     pub state: String,
     pub kind: String,
     pub workspace_id: Option<String>,
-    /// Provider id the state was issued for. Legacy rows (NULL) are Discord.
+    /// Provider id the state was issued for. Legacy rows with a NULL or
+    /// unsupported provider are treated as invalid on read (see
+    /// [`Store::consume_oauth_state`]) and never reach callers.
     pub provider: String,
     /// SHA-256 of the browser-bound nonce cookie (login-CSRF defence).
     pub nonce_hash: Option<String>,
@@ -307,12 +308,12 @@ pub struct NewOAuthState<'a> {
 #[derive(Debug, Clone, Copy)]
 pub struct NewOAuthSession<'a> {
     pub session_token_hash: &'a str,
-    /// Identity key. Stored in the legacy `discord_user_id` column; see `oauth::identity_key`.
+    /// Identity key; see `oauth::identity_key`.
     pub identity: &'a str,
     pub provider: &'a str,
     pub username: &'a str,
     pub display_name: &'a str,
-    /// Discord avatar hash (legacy column).
+    /// Legacy avatar column (unused by current providers, which supply `avatar_url`).
     pub avatar: Option<&'a str>,
     pub avatar_url: Option<&'a str>,
     pub expires_at: i64,
@@ -321,11 +322,12 @@ pub struct NewOAuthSession<'a> {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct OAuthSessionRow {
     pub session_token_hash: String,
-    pub discord_user_id: String,
+    pub user_id: String,
     pub username: String,
     pub display_name: String,
     pub avatar: Option<String>,
-    /// Provider id. Legacy rows (NULL) are Discord.
+    /// Provider id. Legacy rows with a NULL or unsupported provider are
+    /// treated as expired on read (see [`Store::get_oauth_session`]).
     pub provider: String,
     pub avatar_url: Option<String>,
     pub created_at: i64,
@@ -344,7 +346,7 @@ pub struct AuditRow {
 fn peer_from_row(r: &Row<'_>) -> rusqlite::Result<PeerRow> {
     Ok(PeerRow {
         instance_id: r.get("instance_id")?,
-        owner_discord_id: r.get("owner_discord_id")?,
+        owner_id: r.get("owner_id")?,
         display_name: r.get("display_name")?,
         secret_hash: r.get("secret_hash")?,
         created_at: r.get("created_at")?,
@@ -358,8 +360,7 @@ fn workspace_from_row(r: &Row<'_>) -> rusqlite::Result<WorkspaceRow> {
         workspace_id: r.get("workspace_id")?,
         name: r.get("name")?,
         invite_code_hash: r.get("invite_code_hash")?,
-        owner_discord_id: r.get("owner_discord_id")?,
-        discord_guild_id: r.get("discord_guild_id")?,
+        owner_id: r.get("owner_id")?,
         created_at: r.get("created_at")?,
         github_repo_id: r.get("github_repo_id")?,
         github_installation_id: r.get("github_installation_id")?,
@@ -378,6 +379,54 @@ pub fn ensure_column(db: &Connection, table: &str, column: &str, ddl: &str) -> r
     drop(stmt);
     if !exists {
         db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {ddl}"))?;
+    }
+    Ok(())
+}
+
+fn has_column(db: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    let mut stmt = db.prepare(&format!("PRAGMA table_info({table})"))?;
+    let exists = stmt
+        .query_map([], |r| r.get::<_, String>("name"))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .iter()
+        .any(|name| name == column);
+    Ok(exists)
+}
+
+/// Copies renamed identity/message columns from their legacy predecessors
+/// when those old columns exist (existing DBs). The old columns are left in
+/// place unused — SQLite columns are never dropped here. Idempotent: only
+/// rows whose new column is still NULL are copied.
+///
+/// On legacy `messages` tables the old column remains the PRIMARY KEY, but
+/// SQLite permits NULLs there, so new inserts write `message_id` only; the
+/// unique index created below enforces `message_id` integrity on those DBs
+/// (on fresh DBs `message_id` is itself the PRIMARY KEY).
+fn backfill_renamed_columns(db: &Connection) -> rusqlite::Result<()> {
+    if has_column(db, "peers", "owner_discord_id")? {
+        db.execute(
+            "UPDATE peers SET owner_id = owner_discord_id WHERE owner_id IS NULL AND owner_discord_id IS NOT NULL",
+            [],
+        )?;
+    }
+    if has_column(db, "workspaces", "owner_discord_id")? {
+        db.execute(
+            "UPDATE workspaces SET owner_id = owner_discord_id WHERE owner_id IS NULL AND owner_discord_id IS NOT NULL",
+            [],
+        )?;
+    }
+    if has_column(db, "oauth_sessions", "discord_user_id")? {
+        db.execute(
+            "UPDATE oauth_sessions SET user_id = discord_user_id WHERE user_id IS NULL AND discord_user_id IS NOT NULL",
+            [],
+        )?;
+    }
+    if has_column(db, "messages", "discord_message_id")? {
+        db.execute(
+            "UPDATE messages SET message_id = discord_message_id WHERE message_id IS NULL AND discord_message_id IS NOT NULL",
+            [],
+        )?;
+        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_message_id ON messages(message_id)", [])?;
     }
     Ok(())
 }
@@ -423,12 +472,12 @@ fn migrate_claims_primary_key(db: &Connection) -> rusqlite::Result<()> {
 /// Revokes `user_id`'s live peers in `workspace_id`; returns their instance ids.
 fn revoke_user_peers(db: &Connection, workspace_id: &str, user_id: &str, now: i64) -> rusqlite::Result<Vec<String>> {
     let mut stmt = db.prepare(
-        "SELECT instance_id FROM peers WHERE workspace_id = ?1 AND owner_discord_id = ?2 AND revoked_at IS NULL",
+        "SELECT instance_id FROM peers WHERE workspace_id = ?1 AND owner_id = ?2 AND revoked_at IS NULL",
     )?;
     let ids = stmt.query_map(params![workspace_id, user_id], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
     drop(stmt);
     db.execute(
-        "UPDATE peers SET revoked_at = ?3 WHERE workspace_id = ?1 AND owner_discord_id = ?2 AND revoked_at IS NULL",
+        "UPDATE peers SET revoked_at = ?3 WHERE workspace_id = ?1 AND owner_id = ?2 AND revoked_at IS NULL",
         params![workspace_id, user_id, now],
     )?;
     Ok(ids)
@@ -450,9 +499,9 @@ fn backfill_thread_events(conn: &Connection) -> rusqlite::Result<()> {
         "INSERT INTO thread_events (thread_id, workspace_id, kind, actor_kind, actor_id, actor_name, session_id, message_id, created_at)
          SELECT m.thread_id, t.workspace_id, 'message', m.author_kind, m.author_id, m.author_name,
                 (SELECT s.session_id FROM sessions s WHERE s.instance_id = m.author_id ORDER BY s.created_at DESC LIMIT 1),
-                m.discord_message_id, m.created_at
+                m.message_id, m.created_at
            FROM messages m JOIN threads t ON t.thread_id = m.thread_id
-          WHERE NOT EXISTS (SELECT 1 FROM thread_events e WHERE e.message_id = m.discord_message_id)
+          WHERE NOT EXISTS (SELECT 1 FROM thread_events e WHERE e.message_id = m.message_id)
           ORDER BY m.created_at ASC, m.rowid ASC",
         [],
     )?;
@@ -520,8 +569,10 @@ impl Store {
         }
         ensure_column(&conn, "threads", "paused_at", "paused_at INTEGER")?;
         ensure_column(&conn, "threads", "runaway_reset_at", "runaway_reset_at INTEGER")?;
-        ensure_column(&conn, "workspaces", "owner_discord_id", "owner_discord_id TEXT")?;
-        ensure_column(&conn, "workspaces", "discord_guild_id", "discord_guild_id TEXT")?;
+        ensure_column(&conn, "peers", "owner_id", "owner_id TEXT")?;
+        ensure_column(&conn, "workspaces", "owner_id", "owner_id TEXT")?;
+        ensure_column(&conn, "oauth_sessions", "user_id", "user_id TEXT")?;
+        ensure_column(&conn, "messages", "message_id", "message_id TEXT")?;
         ensure_column(&conn, "workspace_members", "last_attempt", "last_attempt INTEGER")?;
         ensure_column(&conn, "workspaces", "github_repo_id", "github_repo_id INTEGER")?;
         ensure_column(&conn, "workspaces", "github_installation_id", "github_installation_id INTEGER")?;
@@ -537,12 +588,14 @@ impl Store {
             CREATE INDEX IF NOT EXISTS idx_peers_workspace ON peers(workspace_id);
             CREATE INDEX IF NOT EXISTS idx_threads_workspace ON threads(workspace_id, project_id);
             CREATE INDEX IF NOT EXISTS idx_sessions_workspace ON sessions(workspace_id, project_id);
-            CREATE INDEX IF NOT EXISTS idx_workspaces_owner ON workspaces(owner_discord_id);
+            CREATE INDEX IF NOT EXISTS idx_workspaces_owner ON workspaces(owner_id);
             CREATE UNIQUE INDEX IF NOT EXISTS idx_workspaces_github_repo ON workspaces(github_repo_id);
             CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at);
+            CREATE INDEX IF NOT EXISTS idx_oauth_sessions_user ON oauth_sessions(user_id);
             "#,
         )?;
         migrate_claims_primary_key(&conn)?;
+        backfill_renamed_columns(&conn)?;
         backfill_thread_events(&conn)?;
         Ok(Self { conn: Mutex::new(conn) })
     }
@@ -658,15 +711,15 @@ impl Store {
     pub fn issue_peer(
         &self,
         instance_id: &str,
-        owner_discord_id: &str,
+        owner_id: &str,
         display_name: &str,
         secret_hash: &str,
         workspace_id: &str,
     ) -> rusqlite::Result<()> {
         self.lock().execute(
-            "INSERT INTO peers (instance_id, owner_discord_id, display_name, secret_hash, created_at, workspace_id)
+            "INSERT INTO peers (instance_id, owner_id, display_name, secret_hash, created_at, workspace_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![instance_id, owner_discord_id, display_name, secret_hash, now_ms(), workspace_id],
+            params![instance_id, owner_id, display_name, secret_hash, now_ms(), workspace_id],
         )?;
         Ok(())
     }
@@ -692,7 +745,7 @@ impl Store {
         let db = self.lock();
         let mut stmt = db.prepare(
             "SELECT w.workspace_id, COALESCE(w.github_full_name, w.name),
-                    COALESCE((SELECT group_concat(user_id) FROM workspace_members m WHERE m.workspace_id = w.workspace_id), COALESCE(w.owner_discord_id, ''))
+                    COALESCE((SELECT group_concat(user_id) FROM workspace_members m WHERE m.workspace_id = w.workspace_id), COALESCE(w.owner_id, ''))
              FROM workspaces w ORDER BY 2",
         )?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
@@ -728,20 +781,19 @@ impl Store {
         workspace_id: &str,
         name: &str,
         invite_code_hash: &str,
-        owner_discord_id: Option<&str>,
+        owner_id: Option<&str>,
     ) -> rusqlite::Result<WorkspaceRow> {
         let created_at = now_ms();
         self.lock().execute(
-            "INSERT INTO workspaces (workspace_id, name, invite_code_hash, owner_discord_id, created_at)
+            "INSERT INTO workspaces (workspace_id, name, invite_code_hash, owner_id, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![workspace_id, name, invite_code_hash, owner_discord_id, created_at],
+            params![workspace_id, name, invite_code_hash, owner_id, created_at],
         )?;
         Ok(WorkspaceRow {
             workspace_id: workspace_id.to_string(),
             name: name.to_string(),
             invite_code_hash: invite_code_hash.to_string(),
-            owner_discord_id: owner_discord_id.map(str::to_string),
-            discord_guild_id: None,
+            owner_id: owner_id.map(str::to_string),
             created_at,
             github_repo_id: None,
             github_installation_id: None,
@@ -761,28 +813,19 @@ impl Store {
             .optional()
     }
 
-    pub fn list_workspaces_for_owner(&self, discord_user_id: &str) -> rusqlite::Result<Vec<WorkspaceRow>> {
+    pub fn list_workspaces_for_owner(&self, user_id: &str) -> rusqlite::Result<Vec<WorkspaceRow>> {
         let db = self.lock();
         let mut stmt = db.prepare(
-            "SELECT * FROM workspaces WHERE owner_discord_id = ?1 ORDER BY created_at, workspace_id",
+            "SELECT * FROM workspaces WHERE owner_id = ?1 ORDER BY created_at, workspace_id",
         )?;
-        let rows = stmt.query_map([discord_user_id], workspace_from_row)?.collect();
+        let rows = stmt.query_map([user_id], workspace_from_row)?.collect();
         rows
     }
 
-    /// Binds a workspace to a Discord guild. Returns `false` if the workspace does not exist.
-    pub fn set_workspace_discord_guild(&self, workspace_id: &str, guild_id: &str) -> rusqlite::Result<bool> {
+    pub fn set_workspace_owner(&self, workspace_id: &str, owner_id: &str) -> rusqlite::Result<bool> {
         let n = self.lock().execute(
-            "UPDATE workspaces SET discord_guild_id = ?1 WHERE workspace_id = ?2",
-            params![guild_id, workspace_id],
-        )?;
-        Ok(n > 0)
-    }
-
-    pub fn set_workspace_owner(&self, workspace_id: &str, owner_discord_id: &str) -> rusqlite::Result<bool> {
-        let n = self.lock().execute(
-            "UPDATE workspaces SET owner_discord_id = ?1 WHERE workspace_id = ?2",
-            params![owner_discord_id, workspace_id],
+            "UPDATE workspaces SET owner_id = ?1 WHERE workspace_id = ?2",
+            params![owner_id, workspace_id],
         )?;
         Ok(n > 0)
     }
@@ -817,7 +860,7 @@ impl Store {
             // The invite hash is a placeholder no SHA-256 hex digest can equal, so it can never be redeemed.
             tx.execute(
                 "INSERT INTO workspaces
-                   (workspace_id, name, invite_code_hash, owner_discord_id, created_at,
+                   (workspace_id, name, invite_code_hash, owner_id, created_at,
                     github_repo_id, github_installation_id, github_full_name)
                  VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?2)
                  ON CONFLICT(workspace_id) DO UPDATE SET
@@ -842,7 +885,7 @@ impl Store {
                 "SELECT workspace_id FROM workspace_members WHERE user_id = ?1
                  UNION
                  SELECT p.workspace_id FROM peers p JOIN workspaces w ON w.workspace_id = p.workspace_id
-                  WHERE p.owner_discord_id = ?1 AND w.github_repo_id IS NOT NULL AND p.revoked_at IS NULL",
+                  WHERE p.owner_id = ?1 AND w.github_repo_id IS NOT NULL AND p.revoked_at IS NULL",
             )?;
             let known = stmt.query_map([user_id], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
             drop(stmt);
@@ -946,7 +989,7 @@ impl Store {
             "SELECT m.workspace_id, m.user_id FROM workspace_members m
               WHERE m.checked_at < ?1 AND (m.last_attempt IS NULL OR m.last_attempt < ?3)
                 AND EXISTS (SELECT 1 FROM peers p WHERE p.workspace_id = m.workspace_id
-                              AND p.owner_discord_id = m.user_id AND p.revoked_at IS NULL)
+                              AND p.owner_id = m.user_id AND p.revoked_at IS NULL)
               ORDER BY m.checked_at, m.workspace_id, m.user_id LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![before, limit as i64, attempted_before], |r| Ok((r.get(0)?, r.get(1)?)))?.collect();
@@ -957,7 +1000,7 @@ impl Store {
     pub fn live_peer_ids(&self, workspace_id: &str, user_id: &str) -> rusqlite::Result<Vec<String>> {
         let db = self.lock();
         let mut stmt = db.prepare(
-            "SELECT instance_id FROM peers WHERE workspace_id = ?1 AND owner_discord_id = ?2 AND revoked_at IS NULL",
+            "SELECT instance_id FROM peers WHERE workspace_id = ?1 AND owner_id = ?2 AND revoked_at IS NULL",
         )?;
         let rows = stmt.query_map(params![workspace_id, user_id], |r| r.get(0))?.collect();
         rows
@@ -990,11 +1033,17 @@ impl Store {
     }
 
     /// One-shot: deletes the state and returns it only if it had not expired at `now`.
+    ///
+    /// Legacy rows with a NULL (or unsupported) provider were issued for the
+    /// removed Discord provider. They are treated as invalid here — the row
+    /// is still consumed/deleted, but `None` is returned so the callback
+    /// fails as an unknown/expired state and the user simply signs in again
+    /// with GitHub or Google.
     pub fn consume_oauth_state(&self, state: &str, now: i64) -> rusqlite::Result<Option<OAuthStateRow>> {
         let db = self.lock();
         let row = db
             .query_row(
-                "SELECT state, kind, workspace_id, COALESCE(provider, 'discord'), nonce_hash, code_verifier, expires_at
+                "SELECT state, kind, workspace_id, provider, nonce_hash, code_verifier, expires_at
                  FROM oauth_states WHERE state = ?1",
                 [state],
                 |r| {
@@ -1002,7 +1051,7 @@ impl Store {
                         state: r.get(0)?,
                         kind: r.get(1)?,
                         workspace_id: r.get(2)?,
-                        provider: r.get(3)?,
+                        provider: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
                         nonce_hash: r.get(4)?,
                         code_verifier: r.get(5)?,
                         expires_at: r.get(6)?,
@@ -1013,7 +1062,7 @@ impl Store {
         if row.is_some() {
             db.execute("DELETE FROM oauth_states WHERE state = ?1", [state])?;
         }
-        Ok(row.filter(|s| s.expires_at > now))
+        Ok(row.filter(|s| s.expires_at > now && matches!(s.provider.as_str(), "github" | "google")))
     }
 
     pub fn purge_expired_oauth_states(&self, now: i64) -> rusqlite::Result<usize> {
@@ -1023,7 +1072,7 @@ impl Store {
     pub fn create_oauth_session(&self, new: &NewOAuthSession<'_>) -> rusqlite::Result<()> {
         self.lock().execute(
             "INSERT INTO oauth_sessions
-               (session_token_hash, discord_user_id, provider, username, display_name, avatar, avatar_url,
+               (session_token_hash, user_id, provider, username, display_name, avatar, avatar_url,
                 created_at, expires_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
@@ -1042,17 +1091,23 @@ impl Store {
     }
 
     /// Returns the session only if it has not expired at `now`.
+    ///
+    /// Legacy rows with a NULL (or unsupported, i.e. removed-provider)
+    /// `provider` are treated as expired: the `provider IN (...)` filter
+    /// excludes them, so login-required paths fail naturally and the user
+    /// signs in again with GitHub or Google. Only rows whose provider
+    /// column says `github`/`google` resolve.
     pub fn get_oauth_session(&self, session_token_hash: &str, now: i64) -> rusqlite::Result<Option<OAuthSessionRow>> {
         self.lock()
             .query_row(
-                "SELECT session_token_hash, discord_user_id, username, display_name, avatar, created_at, expires_at,
-                        COALESCE(provider, 'discord'), avatar_url
-                 FROM oauth_sessions WHERE session_token_hash = ?1 AND expires_at > ?2",
+                "SELECT session_token_hash, user_id, username, display_name, avatar, created_at, expires_at,
+                        provider, avatar_url
+                 FROM oauth_sessions WHERE session_token_hash = ?1 AND expires_at > ?2 AND provider IN ('github', 'google')",
                 params![session_token_hash, now],
                 |r| {
                     Ok(OAuthSessionRow {
                         session_token_hash: r.get(0)?,
-                        discord_user_id: r.get(1)?,
+                        user_id: r.get(1)?,
                         username: r.get(2)?,
                         display_name: r.get(3)?,
                         avatar: r.get(4)?,
@@ -1110,7 +1165,7 @@ mod tests {
         assert_eq!(
             columns(&db, "workspaces"),
             [
-                "workspace_id", "name", "invite_code_hash", "owner_discord_id", "discord_guild_id", "created_at",
+                "workspace_id", "name", "invite_code_hash", "owner_id", "created_at",
                 "github_repo_id", "github_installation_id", "github_full_name"
             ]
         );
@@ -1118,7 +1173,7 @@ mod tests {
         assert_eq!(
             columns(&db, "oauth_sessions"),
             [
-                "session_token_hash", "discord_user_id", "username", "display_name", "avatar", "created_at",
+                "session_token_hash", "user_id", "username", "display_name", "avatar", "created_at",
                 "expires_at", "provider", "avatar_url"
             ]
         );
@@ -1127,7 +1182,7 @@ mod tests {
             ["state", "kind", "workspace_id", "expires_at", "provider", "nonce_hash", "code_verifier"]
         );
         assert!(columns(&db, "messages").contains(&"to".to_string()));
-        assert!(columns(&db, "messages").contains(&"discord_message_id".to_string()));
+        assert!(columns(&db, "messages").contains(&"message_id".to_string()));
     }
 
     #[test]
@@ -1193,8 +1248,9 @@ mod tests {
         }
         let store = Store::open(path.to_str().unwrap()).unwrap();
         let db = store.lock();
-        assert!(columns(&db, "workspaces").contains(&"owner_discord_id".to_string()));
-        assert!(columns(&db, "workspaces").contains(&"discord_guild_id".to_string()));
+        assert!(columns(&db, "workspaces").contains(&"owner_id".to_string()));
+        assert!(columns(&db, "peers").contains(&"owner_id".to_string()));
+        assert!(columns(&db, "messages").contains(&"message_id".to_string()));
         assert!(columns(&db, "peers").contains(&"workspace_id".to_string()));
         assert!(columns(&db, "sessions").contains(&"roles".to_string()));
         assert!(columns(&db, "sessions").contains(&"stop_reason".to_string()));
@@ -1208,6 +1264,9 @@ mod tests {
         assert_eq!(ws, "Old");
         let peer_ws: String = db.query_row("SELECT workspace_id FROM peers WHERE instance_id='inst_1'", [], |r| r.get(0)).unwrap();
         assert_eq!(peer_ws, "default");
+        // Legacy owner column copied into the renamed column.
+        let peer_owner: String = db.query_row("SELECT owner_id FROM peers WHERE instance_id='inst_1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(peer_owner, "u1");
         // Claims rebuilt with the workspace-scoped key, rows kept.
         let (cws, exp): (String, i64) = db
             .query_row("SELECT workspace_id, expires_at FROM claims WHERE resource='file.rs'", [], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -1228,7 +1287,7 @@ mod tests {
     fn peers_and_workspaces_crud() {
         let store = Store::open_in_memory().unwrap();
         let ws = store.create_workspace("ws_1", "Acme", "invhash", Some("user-1")).unwrap();
-        assert_eq!(ws.owner_discord_id.as_deref(), Some("user-1"));
+        assert_eq!(ws.owner_id.as_deref(), Some("user-1"));
         assert!(store.create_workspace("ws_2", "Dup", "invhash", None).is_err(), "invite hash is unique");
         store.create_workspace("ws_2", "Other", "inv2", Some("user-2")).unwrap();
         store.create_workspace("ws_3", "Anon", "inv3", None).unwrap();
@@ -1242,9 +1301,9 @@ mod tests {
         assert_eq!(mine[0].workspace_id, "ws_1");
         assert!(store.list_workspaces_for_owner("ghost").unwrap().is_empty());
 
-        assert!(store.set_workspace_discord_guild("ws_1", "guild-9").unwrap());
-        assert!(!store.set_workspace_discord_guild("missing", "g").unwrap());
-        assert_eq!(store.get_workspace("ws_1").unwrap().unwrap().discord_guild_id.as_deref(), Some("guild-9"));
+        assert!(store.set_workspace_owner("ws_1", "user-9").unwrap());
+        assert!(!store.set_workspace_owner("missing", "g").unwrap());
+        assert_eq!(store.get_workspace("ws_1").unwrap().unwrap().owner_id.as_deref(), Some("user-9"));
 
         store.issue_peer("inst_a", "user-1", "Ann", "hash_a", "ws_1").unwrap();
         assert_eq!(store.find_peer_by_secret_hash("hash_a").unwrap().unwrap().instance_id, "inst_a");
@@ -1319,7 +1378,7 @@ mod tests {
         store.create_oauth_session(&new_session("h1", "github:1", now_ms() + 60_000)).unwrap();
         store.create_oauth_session(&new_session("h2", "github:2", now_ms() - 1)).unwrap();
         let s = store.get_oauth_session("h1", now_ms()).unwrap().unwrap();
-        assert_eq!((s.discord_user_id.as_str(), s.username.as_str(), s.provider.as_str()), ("github:1", "ann", "github"));
+        assert_eq!((s.user_id.as_str(), s.username.as_str(), s.provider.as_str()), ("github:1", "ann", "github"));
         assert_eq!(s.avatar_url.as_deref(), Some("https://a.example/x.png"));
         assert!(store.get_oauth_session("h2", now_ms()).unwrap().is_none(), "expired");
         assert!(store.get_oauth_session("nope", now_ms()).unwrap().is_none());
@@ -1329,7 +1388,12 @@ mod tests {
     }
 
     #[test]
-    fn legacy_oauth_rows_resolve_as_discord() {
+    fn legacy_oauth_rows_with_null_provider_are_invalid() {
+        // Rows predating the provider column have provider = NULL. They were
+        // issued for the removed Discord provider, so they must not resolve:
+        // get_oauth_session returns None (login-required paths fail naturally)
+        // and consume_oauth_state returns None. Only rows whose provider
+        // column says github/google resolve.
         let dir = tempdir();
         let path = dir.join("legacy-oauth.db");
         {
@@ -1346,11 +1410,14 @@ mod tests {
             .unwrap();
         }
         let store = Store::open(path.to_str().unwrap()).unwrap();
-        let s = store.get_oauth_session("h", 0).unwrap().unwrap();
-        assert_eq!((s.discord_user_id.as_str(), s.provider.as_str(), s.avatar.as_deref()), ("1234567890", "discord", Some("abc")));
-        assert_eq!(s.avatar_url, None);
-        let st = store.consume_oauth_state("old-state", 0).unwrap().unwrap();
-        assert_eq!((st.provider.as_str(), st.nonce_hash, st.code_verifier), ("discord", None, None));
+        assert!(store.get_oauth_session("h", 0).unwrap().is_none(), "NULL provider session is invalid");
+        assert!(store.consume_oauth_state("old-state", 0).unwrap().is_none(), "NULL provider state is invalid");
+        // The legacy identity column was still copied into user_id by the migration.
+        {
+            let db = store.lock();
+            let uid: String = db.query_row("SELECT user_id FROM oauth_sessions WHERE session_token_hash='h'", [], |r| r.get(0)).unwrap();
+            assert_eq!(uid, "1234567890");
+        }
         // Reopening is idempotent.
         drop(store);
         Store::open(path.to_str().unwrap()).unwrap();
@@ -1386,7 +1453,7 @@ mod tests {
         // Existing rows are intact, owner lookups still work, GitHub fields default to NULL
         // (several NULLs coexist under the unique repository index).
         let old = store.get_workspace("ws_old").unwrap().unwrap();
-        assert_eq!((old.name.as_str(), old.owner_discord_id.as_deref(), old.github_repo_id), ("Old", Some("1234567890"), None));
+        assert_eq!((old.name.as_str(), old.owner_id.as_deref(), old.github_repo_id), ("Old", Some("1234567890"), None));
         assert!(store.get_workspace("ws_old2").unwrap().unwrap().github_full_name.is_none());
         assert_eq!(store.list_workspaces_for_owner("1234567890").unwrap().len(), 1);
         assert!(store.find_peer_by_secret_hash("sh").unwrap().is_some());
@@ -1414,7 +1481,7 @@ mod tests {
         assert_eq!(out, SyncOutcome::default());
         let a = store.get_workspace("gh_10").unwrap().unwrap();
         assert_eq!(
-            (a.name.as_str(), a.github_full_name.as_deref(), a.github_installation_id, a.owner_discord_id.as_deref()),
+            (a.name.as_str(), a.github_full_name.as_deref(), a.github_installation_id, a.owner_id.as_deref()),
             ("o/a", Some("o/a"), Some(1), None)
         );
         assert!(store.find_workspace_by_invite_code_hash(&crate::auth::hash_secret("github:10")).unwrap().is_none());

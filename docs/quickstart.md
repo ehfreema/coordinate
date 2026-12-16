@@ -113,7 +113,7 @@ Sam's agent runs `git fetch && git checkout feature/session-auth`. `refs` take a
 
 ```text
 board_messages { threadId: "<thread-id>", limit: 30 }   # chronological; max 100
-board_close    { threadId: "<thread-id>" }              # mark closed and archive
+board_close    { threadId: "<thread-id>" }              # mark closed and leave it
 board_delete   { threadId: "<thread-id>" }              # permanent; creator only
 ```
 

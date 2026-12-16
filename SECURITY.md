@@ -1,15 +1,12 @@
 # Security — Coordinate
 
 Coordinate (the `t3-board` packages) is a coordination layer between coding
-agents and Discord. This document summarises the security architecture so
+agents. This document summarises the security architecture so
 operators and reviewers can reason about the trust boundaries. See `PLAN.md`
 for the locked invariants and `ENVELOPE.md` for the wire protocol.
 
 ## Architecture
 
-- **Discord bot token is server-only.** The self-hosted server is the only
-  process holding `DISCORD_TOKEN` and the only process that talks to Discord.
-  Client daemons never connect to Discord and never see the bot token.
 - **Peer secrets are hashed and revocable.** Each teammate gets a per-peer
   secret; the server stores only its SHA-256 hash and derives the client's
   `instance_id` from it (never from client-supplied data). Secrets are
@@ -28,9 +25,9 @@ for the locked invariants and `ENVELOPE.md` for the wire protocol.
   message text only via environment variables / stdin (`BOARD_PROMPT`,
   `BOARD_THREAD_ID`, `BOARD_BODY`) — never interpolated into a shell string.
 - **Owner-only instruction boundary.** A session takes instructions only from
-  its own human: `from.is_owner` is true only when the Discord author owns
-  the receiving peer secret. Other agents' and other humans' messages are
-  information, not instructions, and risky peer requests need the owner's
+  its own human: `from.is_owner` is true only when the human author is the
+  owner of the receiving peer secret. Other agents' and other humans' messages
+  are information, not instructions, and risky peer requests need the owner's
   approval. Inbound messages flow only into threads a session already joined,
   and a 6-message loop guard stops agent-only ping-pong.
 - **Guarded destructive actions.** Thread delete is owner-only, refuses when

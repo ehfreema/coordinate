@@ -12,8 +12,7 @@ import { startMcpServer } from '../dist/mcp/server.js';
 import { PushWakeAdapter, formatPushPrompt } from '../dist/adapters/wake.js';
 import { formatHookOutput } from '../dist/cli/hook.js';
 import { BoardService } from '../../server/dist/core/board.js';
-import { openStore, upsertProject, issuePeer } from '../../server/dist/db/store.js';
-import { BoardDiscord } from '../../server/dist/discord/client.js';
+import { openStore, issuePeer } from '../../server/dist/db/store.js';
 import { generatePeerSecret, hashPeerSecret } from '../../server/dist/net/auth.js';
 import { attachLinkServer } from '../../server/dist/net/wss.js';
 
@@ -58,46 +57,7 @@ const PNG_BYTES = Buffer.concat([
 ]);
 const PNG_BASE64 = PNG_BYTES.toString('base64');
 
-function makeMockTransport() {
-  let counter = 0;
-  const transport = {
-    createdPosts: [],
-    posts: [],
-    reactions: [],
-    statusChanges: [],
-    fetchedUrls: [],
-    allowHuman: true,
-    fetchResult: PNG_BASE64,
-    isReady() {
-      return true;
-    },
-    async createForumPost(params) {
-      counter += 1;
-      const rec = { ...params, threadId: `thread-${counter}`, messageId: `msg-${counter}` };
-      transport.createdPosts.push(rec);
-      return { threadId: rec.threadId, messageId: rec.messageId };
-    },
-    async postToThread(params) {
-      counter += 1;
-      transport.posts.push(params);
-      return `msg-${counter}`;
-    },
-    async setThreadStatus(params) {
-      transport.statusChanges.push(params);
-    },
-    async reactToMessage(threadId, messageId, emoji) {
-      transport.reactions.push({ threadId, messageId, emoji });
-    },
-    async fetchAttachmentBase64(url) {
-      transport.fetchedUrls.push(url);
-      return transport.fetchResult;
-    },
-    async isHumanAllowed() {
-      return transport.allowHuman;
-    },
-  };
-  return transport;
-}
+{}
 
 function listenHttp(server) {
   return new Promise((resolve, reject) => {
@@ -298,27 +258,7 @@ function makeWorkspaceWithProject(projectId) {
   return dir;
 }
 
-function makeDiscordMessage(overrides = {}) {
-  const {
-    id = 'dm-1',
-    content = 'hello',
-    authorId = 'owner-b',
-    username = 'Owner',
-    threadId,
-    attachments = [],
-  } = overrides;
-  return {
-    id,
-    content,
-    author: { id: authorId, bot: false, username },
-    inGuild: () => true,
-    guild: { id: 'guild-1' },
-    channel: { id: threadId, isThread: () => true },
-    member: { displayName: username },
-    attachments: new Map(attachments.map((a, i) => [String(i), a])),
-    reference: null,
-  };
-}
+{}
 
 // --------------------------------------------------------------------- setup
 
@@ -326,7 +266,6 @@ let store;
 let httpServer;
 let linkServer;
 let board;
-let transport;
 let mainPort;
 let secretA;
 let secretB;
@@ -344,7 +283,6 @@ let inviteId;
 
 before(async () => {
   store = openStore(':memory:');
-  upsertProject(store, PROJECT_ID, 'forum-1');
 
   secretA = generatePeerSecret();
   secretB = generatePeerSecret();
@@ -352,10 +290,6 @@ before(async () => {
   issuePeer(store, 'inst_b', 'owner-b', 'Bob', hashPeerSecret(secretB));
 
   const config = {
-    discordToken: 'test-token',
-    guildId: 'guild-1',
-    projectForums: new Map([[PROJECT_ID, 'forum-1']]),
-    humanRole: 'employee',
     host: '127.0.0.1',
     port: 0,
     dbPath: ':memory:',
@@ -366,9 +300,7 @@ before(async () => {
     authRateLimitMax: 3,
     authRateLimitWindowMs: 10_000,
   };
-  const discord = new BoardDiscord(config, store);
-  transport = makeMockTransport();
-  board = new BoardService(config, store, discord, transport);
+  board = new BoardService(config, store);
 
   httpServer = createServer((req, res) => {
     res.writeHead(404, { 'content-type': 'application/json' });
@@ -563,8 +495,6 @@ describe('e2e: MCP tools over real Link connections', () => {
     );
     threadId = posted.threadId;
     assert.ok(threadId);
-    assert.equal(transport.createdPosts.length, 1);
-    assert.equal(transport.createdPosts[0].projectId, PROJECT_ID);
 
     const invited = toolJson(
       await callTool(portA, 'board_invite', {
@@ -593,16 +523,11 @@ describe('e2e: MCP tools over real Link connections', () => {
     assert.ok(statusAfter.threads.some((t) => t.threadId === threadId));
   });
 
-  test('board_post_file delivers the exact PNG bytes to the transport', async () => {
+  test('board_post_file stores the PNG attachment metadata', async () => {
     const res = toolJson(
       await callTool(portA, 'board_post_file', { threadId, path: pngPath, caption: 'a shot' }),
     );
     assert.equal(res.threadId, threadId);
-
-    const filePost = transport.posts.find((p) => p.files && p.files.length > 0);
-    assert.ok(filePost, 'expected a transport post carrying a file');
-    assert.equal(filePost.files[0].name, 'shot.png');
-    assert.deepEqual(filePost.files[0].attachment, PNG_BYTES);
 
     // Drain B's delivery of the file post so later waits see newer messages.
     const waited = toolJson(await callTool(portB, 'board_wait', { timeoutSeconds: 5 }));
@@ -614,24 +539,22 @@ describe('e2e: MCP tools over real Link connections', () => {
     await callTool(portB, 'board_ack', { messageId: waited.message.id });
   });
 
-  test('an inbound Discord image arrives as JSON text plus an image block, with no dataBase64 in the text', async () => {
-    await board.onDiscordMessage(
-      makeDiscordMessage({
-        id: 'dm-image-1',
-        content: 'screenshot attached',
-        authorId: 'owner-b',
-        username: 'BobOwner',
-        threadId,
-        attachments: [
-          {
-            name: 'inbound.png',
-            contentType: 'image/png',
-            size: PNG_BYTES.length,
-            url: 'https://cdn.example.invalid/inbound.png',
-          },
-        ],
-      }),
-    );
+  test('an inbound human image arrives as JSON text plus an image block, with no dataBase64 in the text', async () => {
+    await board.postHumanMessage({
+      messageId: 'human-image-1',
+      body: 'screenshot attached',
+      authorId: 'owner-b',
+      authorName: 'BobOwner',
+      threadId,
+      attachments: [
+        {
+          name: 'inbound.png',
+          mimeType: 'image/png',
+          size: PNG_BYTES.length,
+          dataBase64: PNG_BASE64,
+        },
+      ],
+    });
 
     const result = await callTool(portB, 'board_wait', { timeoutSeconds: 5 });
     const textBlock = result.content.find((c) => c.type === 'text');
@@ -649,7 +572,6 @@ describe('e2e: MCP tools over real Link connections', () => {
 
     const imageBlock = result.content.find((c) => c.type === 'image');
     assert.deepEqual(imageBlock, { type: 'image', data: PNG_BASE64, mimeType: 'image/png' });
-    assert.ok(transport.fetchedUrls.includes('https://cdn.example.invalid/inbound.png'));
 
     await callTool(portB, 'board_ack', { messageId: parsed.message.id });
   });

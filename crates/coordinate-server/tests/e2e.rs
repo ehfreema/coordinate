@@ -1,5 +1,5 @@
 //! End-to-end tests: a real Axum server on `127.0.0.1:0`, real HTTP and WebSocket clients,
-//! and (for OAuth) a local mock GitHub / Google / Discord provider.
+//! and (for OAuth) a local mock GitHub / Google provider.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -61,17 +61,12 @@ async fn start_custom(configure: impl FnOnce(&mut ServerConfig), tweak: impl FnO
     TestServer { addr, state }
 }
 
-async fn start_with(configure: impl FnOnce(&mut ServerConfig), discord_api_base: Option<String>) -> TestServer {
-    start_custom(configure, |state| {
-        if let Some(base) = discord_api_base {
-            state.discord_api_base = base;
-        }
-    })
-    .await
+async fn start_with(configure: impl FnOnce(&mut ServerConfig)) -> TestServer {
+    start_custom(configure, |_| {}).await
 }
 
 async fn start() -> TestServer {
-    start_with(|_| {}, None).await
+    start_with(|_| {}).await
 }
 
 fn http() -> reqwest::Client {
@@ -213,7 +208,6 @@ async fn health_reports_rust_engine() {
     assert_eq!(body["mode"], "standalone");
     assert_eq!(body["publicRelay"], true);
     assert_eq!(body["oauthEnabled"], false);
-    assert_eq!(body["discord"], false);
 }
 
 #[tokio::test]
@@ -234,7 +228,7 @@ async fn relay_page_is_hardened() {
         let img = csp.split(';').map(str::trim).find(|d| d.starts_with("img-src")).expect("img-src directive");
         assert_eq!(
             img,
-            "img-src 'self' data: https://avatars.githubusercontent.com https://*.googleusercontent.com https://cdn.discordapp.com"
+            "img-src 'self' data: https://avatars.githubusercontent.com https://*.googleusercontent.com"
         );
         assert!(res.text().await.unwrap().contains("Coordinate Public Relay"));
     }
@@ -245,7 +239,7 @@ async fn relay_page_is_hardened() {
 
 #[tokio::test]
 async fn relay_is_disabled_without_public_relay() {
-    let srv = start_with(|c| c.public_relay = false, None).await;
+    let srv = start_with(|c| c.public_relay = false).await;
     assert_eq!(http().get(srv.url("/")).send().await.unwrap().status(), 404);
     let res = http()
         .post(srv.url("/api/workspaces"))
@@ -274,7 +268,7 @@ async fn install_script_is_served_by_public_relay() {
     assert_eq!(head.status(), 200);
     assert_eq!(head.headers()["content-type"], "text/x-shellscript; charset=utf-8");
 
-    let off = start_with(|c| c.public_relay = false, None).await;
+    let off = start_with(|c| c.public_relay = false).await;
     assert_eq!(http().get(off.url("/install.sh")).send().await.unwrap().status(), 404);
 }
 
@@ -286,7 +280,6 @@ async fn relay_page_has_install_command_and_invite_links_without_html_sinks() {
     assert!(html.contains("install.sh"), "install command missing");
     assert!(html.contains("How Coordinate works"), "landing diagram heading missing");
     assert!(html.contains("Shared room"), "landing diagram room label missing");
-    assert!(!html.contains("Discord · optional"), "Discord pill should not be on the landing diagram");
     for sink in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"] {
         assert!(!html.contains(sink), "relay.html must not use {sink}");
     }
@@ -328,7 +321,7 @@ async fn relay_api_validation() {
 
 #[tokio::test]
 async fn relay_create_is_rate_limited_per_ip() {
-    let srv = start_with(|c| c.trust_proxy = true, None).await;
+    let srv = start_with(|c| c.trust_proxy = true).await;
     let client = http();
     let mut statuses = Vec::new();
     for _ in 0..21 {
@@ -372,7 +365,7 @@ async fn full_board_flow_over_websocket() {
     assert!(all_peers.iter().all(|p| p.secret_hash != secret_a));
     let ws_row = srv.state.store.get_workspace(created["workspaceId"].as_str().unwrap()).unwrap().unwrap();
     assert_ne!(ws_row.invite_code_hash, invite);
-    assert_eq!(ws_row.owner_discord_id, None);
+    assert_eq!(ws_row.owner_id, None);
 
     let joined = join_workspace(&srv, invite, "Bob's agent").await;
     assert_eq!(joined["workspaceId"], created["workspaceId"]);
@@ -601,7 +594,7 @@ async fn tenants_are_isolated_over_live_websockets() {
 
 #[tokio::test]
 async fn bad_secret_is_401_then_rate_limited() {
-    let srv = start_with(|c| (c.auth_rate_limit_max, c.trust_proxy) = (3, true), None).await;
+    let srv = start_with(|c| (c.auth_rate_limit_max, c.trust_proxy) = (3, true)).await;
     let created = create_workspace(&srv, "Acme", "Alice").await;
 
     let status_of = |res: Result<Peer, tokio_tungstenite::tungstenite::Error>| match res {
@@ -647,7 +640,7 @@ struct TokenCall {
     form: HashMap<String, String>,
 }
 
-/// In-process stand-in for the GitHub, Google and Discord endpoints (one port, distinct paths).
+/// In-process stand-in for the GitHub and Google endpoints (one port, distinct paths).
 struct MockProvider {
     token_calls: Mutex<Vec<TokenCall>>,
     user_calls: Mutex<Vec<(&'static str, HeaderMap)>>,
@@ -667,10 +660,6 @@ impl MockProvider {
                 "google",
                 json!({"sub": "110169484474386276334", "name": "Gina Google",
                        "picture": "https://lh3.googleusercontent.com/a/gina"}),
-            ),
-            (
-                "discord",
-                json!({"id": "1234567890", "username": "alice", "global_name": "Alice", "avatar": "abc123"}),
             ),
         ]);
         Self {
@@ -698,8 +687,6 @@ impl MockProvider {
 fn token_provider(path: &str) -> &'static str {
     if path.starts_with("/login/oauth") {
         "github"
-    } else if path.starts_with("/api/v10") {
-        "discord"
     } else {
         "google"
     }
@@ -732,8 +719,7 @@ async fn mock_user(State(mock): State<Arc<MockProvider>>, uri: Uri, headers: Hea
     use axum::response::IntoResponse;
     let provider = match uri.path() {
         "/user" => "github",
-        "/v1/userinfo" => "google",
-        _ => "discord",
+        _ => "google",
     };
     mock.user_calls.lock().unwrap().push((provider, headers.clone()));
     let bearer_ok = headers.get("authorization").and_then(|v| v.to_str().ok()) == Some("Bearer mock-access");
@@ -752,10 +738,8 @@ async fn mock_user(State(mock): State<Arc<MockProvider>>, uri: Uri, headers: Hea
 async fn start_mock_provider() -> (String, Arc<MockProvider>) {
     let mock = Arc::new(MockProvider::new());
     let app = Router::new()
-        .route("/api/v10/oauth2/token", post(mock_token))
         .route("/login/oauth/access_token", post(mock_token))
         .route("/token", post(mock_token))
-        .route("/api/v10/users/@me", get(mock_user))
         .route("/user", get(mock_user))
         .route("/v1/userinfo", get(mock_user))
         .with_state(mock.clone());
@@ -776,14 +760,12 @@ async fn start_oauth(
                 match *p {
                     "github" => (c.github_client_id, c.github_client_secret) = (id, secret),
                     "google" => (c.google_client_id, c.google_client_secret) = (id, secret),
-                    "discord" => (c.discord_client_id, c.discord_client_secret) = (id, secret),
                     other => panic!("unknown provider {other}"),
                 }
             }
             configure(c);
         },
         |state| {
-            state.discord_api_base = base.clone();
             state.github_web_base = base.clone();
             state.github_api_base = base.clone();
             state.google_accounts_base = base.clone();
@@ -923,19 +905,19 @@ fn session_row(srv: &TestServer, token: &str) -> Option<coordinate_server::store
 async fn oauth_disabled_returns_503() {
     let srv = start().await;
     let client = http();
-    for provider in ["github", "google", "discord"] {
+    for provider in ["github", "google"] {
         let res = client.get(srv.url(&format!("/auth/{provider}"))).send().await.unwrap();
         assert_eq!(res.status(), 503, "{provider}");
         let name = match provider {
             "github" => "GitHub",
             "google" => "Google",
-            _ => "Discord",
+            _ => "Google",
         };
         assert_eq!(res.json::<Value>().await.unwrap()["error"], format!("{name} OAuth is not configured"));
         let res = client.get(srv.url(&format!("/auth/{provider}/callback?code=x&state=y"))).send().await.unwrap();
         assert_eq!(res.status(), 503);
     }
-    assert_eq!(client.get(srv.url("/auth/discord/bot?workspaceId=x")).send().await.unwrap().status(), 503);
+    assert_eq!(client.get(srv.url("/auth/discord")).send().await.unwrap().status(), 404, "removed provider is unknown");
     assert_eq!(client.get(srv.url("/auth/facebook")).send().await.unwrap().status(), 404);
 
     let me: Value = client.get(srv.url("/auth/me")).send().await.unwrap().json().await.unwrap();
@@ -948,7 +930,7 @@ async fn oauth_disabled_returns_503() {
 
 #[tokio::test]
 async fn providers_lists_only_configured_ones() {
-    let (srv, _, _) = start_oauth(&["discord", "github"], |c| {
+    let (srv, _, _) = start_oauth(&["github"], |c| {
         // Half-configured providers do not count.
         c.google_client_id = Some("only-id".into());
     })
@@ -957,7 +939,7 @@ async fn providers_lists_only_configured_ones() {
     let providers: Value = client.get(srv.url("/auth/providers")).send().await.unwrap().json().await.unwrap();
     assert_eq!(
         providers,
-        json!({"providers": [{"id": "github", "name": "GitHub"}, {"id": "discord", "name": "Discord"}]})
+        json!({"providers": [{"id": "github", "name": "GitHub"}]})
     );
     let me: Value = client.get(srv.url("/auth/me")).send().await.unwrap().json().await.unwrap();
     assert_eq!(me["authenticated"], false);
@@ -1040,7 +1022,7 @@ async fn github_login_end_to_end() {
     assert!(token.len() >= 43);
     assert!(srv.state.store.get_oauth_session(&token, 0).unwrap().is_none());
     let row = session_row(&srv, &token).unwrap();
-    assert_eq!((row.discord_user_id.as_str(), row.provider.as_str()), ("github:583231", "github"));
+    assert_eq!((row.user_id.as_str(), row.provider.as_str()), ("github:583231", "github"));
 
     // 3. /auth/me.
     let me = b.get_json(&srv, "/auth/me").await;
@@ -1061,7 +1043,7 @@ async fn github_login_end_to_end() {
     let created: Value = res.json().await.unwrap();
     let workspace_id = created["workspaceId"].as_str().unwrap().to_string();
     let ws = srv.state.store.get_workspace(&workspace_id).unwrap().unwrap();
-    assert_eq!(ws.owner_discord_id.as_deref(), Some("github:583231"));
+    assert_eq!(ws.owner_id.as_deref(), Some("github:583231"));
 
     // 5. Renaming the GitHub login must not change the identity (the numeric id is the subject).
     mock.set_user(
@@ -1370,7 +1352,7 @@ fn seed_session(srv: &TestServer, identity: &str, provider: &str) -> Browser {
 
 #[tokio::test]
 async fn namespaced_identities_own_workspaces_exclusively() {
-    let (srv, _, _) = start_oauth(&["github", "discord"], |_| {}).await;
+    let (srv, _, _) = start_oauth(&["github", "google"], |_| {}).await;
     let owner = seed_session(&srv, "github:123", "github");
 
     let res = owner
@@ -1380,10 +1362,10 @@ async fn namespaced_identities_own_workspaces_exclusively() {
     let created: Value = res.json().await.unwrap();
     let workspace_id = created["workspaceId"].as_str().unwrap().to_string();
     assert_eq!(
-        srv.state.store.get_workspace(&workspace_id).unwrap().unwrap().owner_discord_id.as_deref(),
+        srv.state.store.get_workspace(&workspace_id).unwrap().unwrap().owner_id.as_deref(),
         Some("github:123")
     );
-    assert_eq!(srv.state.store.get_peer(created["instanceId"].as_str().unwrap()).unwrap().unwrap().owner_discord_id, "github:123");
+    assert_eq!(srv.state.store.get_peer(created["instanceId"].as_str().unwrap()).unwrap().unwrap().owner_id, "github:123");
 
     let me = owner.get_json(&srv, "/auth/me").await;
     assert_eq!(me["user"]["id"], "github:123");
@@ -1393,50 +1375,18 @@ async fn namespaced_identities_own_workspaces_exclusively() {
     let res = owner.send(owner.post(&mint).json(&json!({"displayName": "CI"}))).await;
     assert_eq!(res.status(), 201);
     assert_eq!(
-        srv.state.store.get_peer(res.json::<Value>().await.unwrap()["instanceId"].as_str().unwrap()).unwrap().unwrap().owner_discord_id,
+        srv.state.store.get_peer(res.json::<Value>().await.unwrap()["instanceId"].as_str().unwrap()).unwrap().unwrap().owner_id,
         "github:123"
     );
 
-    // Other identities, including a Discord user whose bare id equals the GitHub subject, are locked out.
-    let bot = srv.url(&format!("/auth/discord/bot?workspaceId={workspace_id}"));
-    for (identity, provider) in [("github:124", "github"), ("google:123", "google"), ("123", "discord")] {
+    // Other identities are locked out, including a bare subject that equals
+    // the GitHub subject without the provider namespace.
+    for (identity, provider) in [("github:124", "github"), ("google:123", "google"), ("123", "github")] {
         let other = seed_session(&srv, identity, provider);
         let res = other.send(other.post(&mint).json(&json!({"displayName": "intruder"}))).await;
         assert_eq!(res.status(), 403, "{identity} must not mint");
-        assert_eq!(other.send(other.get(&bot)).await.status(), 403, "{identity} must not start bot install");
         assert_eq!(other.get_json(&srv, "/auth/me").await["workspaces"], json!([]), "{identity}");
     }
-
-    // Any provider's owner session can start the Discord bot install, and the guild binds on callback.
-    let res = owner.send(owner.get(&bot)).await;
-    assert_eq!(res.status(), 302);
-    let install = location(&res);
-    assert!(install.contains("scope=bot%20applications.commands") && install.contains("permissions=536995920"), "{install}");
-    assert!(!install.contains("code_challenge"), "bot flow has no code exchange");
-    let state = query_param(&install, "state").unwrap();
-
-    // Without the owner's session the callback refuses to bind (nonce is present, session is not).
-    let anon = Browser::new(&srv);
-    anon.set_cookie(&nonce_name(&state), &owner.cookie(&nonce_name(&state)).unwrap());
-    let res = anon.send(anon.get(&srv.url(&format!("/auth/discord/callback?code=x&state={state}&guild_id=12345678901234567")))).await;
-    assert_eq!(res.status(), 401);
-    assert!(srv.state.store.get_workspace(&workspace_id).unwrap().unwrap().discord_guild_id.is_none());
-
-    let res = owner.send(owner.get(&bot)).await;
-    let state = query_param(&location(&res), "state").unwrap();
-    let res = owner.send(owner.get(&srv.url(&format!("/auth/discord/callback?code=x&state={state}&guild_id=98765432109876543")))).await;
-    assert_eq!(res.status(), 302);
-    assert_eq!(
-        srv.state.store.get_workspace(&workspace_id).unwrap().unwrap().discord_guild_id.as_deref(),
-        Some("98765432109876543")
-    );
-
-    // A bot state is also useless without the nonce cookie.
-    let res = owner.send(owner.get(&bot)).await;
-    let state = query_param(&location(&res), "state").unwrap();
-    owner.drop_cookie(&nonce_name(&state));
-    let res = owner.send(owner.get(&srv.url(&format!("/auth/discord/callback?code=x&state={state}&guild_id=12345678901234567")))).await;
-    assert_eq!(res.status(), 400);
 }
 
 #[tokio::test]
@@ -1663,194 +1613,6 @@ async fn cross_origin_cookie_posts_are_rejected() {
 }
 
 #[tokio::test]
-async fn legacy_unprefixed_discord_owner_still_resolves() {
-    let (srv, _, _) = start_oauth(&["discord"], |_| {}).await;
-    // A workspace stored before multi-provider login: bare Discord snowflake as owner.
-    srv.state.store.create_workspace("ws_legacy", "Legacy", &hash_secret("invite"), Some("1234567890")).unwrap();
-
-    let b = Browser::new(&srv);
-    let me = login(&b, &srv, "discord").await;
-    assert_eq!(
-        me["user"],
-        json!({"id": "1234567890", "provider": "discord", "username": "alice", "displayName": "Alice",
-               "avatarUrl": "https://cdn.discordapp.com/avatars/1234567890/abc123.png"})
-    );
-    assert_eq!(me["workspaces"].as_array().unwrap().len(), 1);
-    assert_eq!(me["workspaces"][0]["workspaceId"], "ws_legacy");
-
-    // And it can be managed with that session.
-    let mint = srv.url("/api/workspaces/ws_legacy/peers");
-    assert_eq!(b.send(b.post(&mint).json(&json!({"displayName": "CI"}))).await.status(), 201);
-    let bot = srv.url("/auth/discord/bot?workspaceId=ws_legacy");
-    assert_eq!(b.send(b.get(&bot)).await.status(), 302);
-
-    // A Discord profile whose id is not a snowflake cannot impersonate a namespaced identity.
-    let (srv2, _, mock2) = start_oauth(&["discord"], |_| {}).await;
-    mock2.set_user("discord", json!({"id": "github:583231", "username": "evil"}));
-    let evil = Browser::new(&srv2);
-    let (_, state) = begin_login(&evil, &srv2, "discord").await;
-    assert_eq!(callback(&evil, &srv2, "discord", &state, "mock-code").await.status(), 502);
-    assert_eq!(evil.get_json(&srv2, "/auth/me").await["authenticated"], false);
-}
-
-#[tokio::test]
-async fn discord_oauth_end_to_end() {
-    let (srv, mock_base, mock) = start_oauth(&["discord"], |_| {}).await;
-    let b = Browser::new(&srv);
-
-    let health: Value = b.get_json(&srv, "/health").await;
-    assert_eq!(health["oauthEnabled"], true);
-    let me = b.get_json(&srv, "/auth/me").await;
-    assert_eq!(me, json!({"authenticated": false, "providers": [{"id": "discord", "name": "Discord"}]}));
-
-    // 1. /auth/discord redirects to Discord's authorize URL.
-    let res = b.send(b.get(&srv.url("/auth/discord"))).await;
-    assert_eq!(res.status(), 302);
-    let authorize = location(&res);
-    assert!(authorize.starts_with(&format!("{mock_base}/oauth2/authorize?")), "{authorize}");
-    assert_eq!(query_param(&authorize, "client_id").as_deref(), Some("client-id"));
-    assert_eq!(query_param(&authorize, "response_type").as_deref(), Some("code"));
-    assert_eq!(query_param(&authorize, "scope").as_deref(), Some("identify"));
-    assert_eq!(query_param(&authorize, "code_challenge_method").as_deref(), Some("S256"));
-    assert_eq!(
-        query_param(&authorize, "redirect_uri").unwrap(),
-        format!("http://{}/auth/discord/callback", srv.addr)
-    );
-    assert_eq!(b.cookie(&nonce_name(&query_param(&authorize, "state").unwrap())).unwrap().len(), 43);
-
-    // Bad / unknown state is rejected; a failed token exchange does not create a session.
-    assert_eq!(callback(&b, &srv, "discord", "bogus", "mock-code").await.status(), 400);
-    let (_, failing_state) = begin_login(&b, &srv, "discord").await;
-    let res = callback(&b, &srv, "discord", &failing_state, "wrong").await;
-    assert_eq!(res.status(), 502);
-    assert!(set_cookies(&res).iter().all(|c| !c.starts_with("coordinate_session=")));
-
-    // 2. Callback exchanges the code and sets the session cookie.
-    let (authorize, state) = begin_login(&b, &srv, "discord").await;
-    let challenge = query_param(&authorize, "code_challenge").unwrap();
-    let res = callback(&b, &srv, "discord", &state, "mock-code").await;
-    assert_eq!(res.status(), 302);
-    assert_eq!(location(&res), "/");
-    let set_cookie = find_cookie(&res, "coordinate_session");
-    for attr in ["HttpOnly", "SameSite=Lax", "Path=/", "Max-Age=2592000"] {
-        assert!(set_cookie.contains(attr), "{set_cookie}");
-    }
-    assert!(!set_cookie.contains("Secure"));
-    let call = mock.last_token_call();
-    assert_eq!(call.provider, "discord");
-    assert_eq!(call.form["client_id"], "client-id");
-    assert_eq!(call.form["redirect_uri"], format!("http://{}/auth/discord/callback", srv.addr));
-    assert_eq!(s256(&call.form["code_verifier"]), challenge);
-
-    // The session token is stored hashed only.
-    let token = b.cookie("coordinate_session").unwrap();
-    assert!(srv.state.store.get_oauth_session(&token, 0).unwrap().is_none());
-
-    // State is single-use.
-    assert_eq!(callback(&b, &srv, "discord", &state, "mock-code").await.status(), 400);
-
-    // 3. /auth/me.
-    let me = b.get_json(&srv, "/auth/me").await;
-    assert_eq!(me["authenticated"], true);
-    assert_eq!(me["user"]["id"], "1234567890");
-    assert_eq!(me["user"]["provider"], "discord");
-    assert_eq!(me["user"]["username"], "alice");
-    assert_eq!(me["user"]["displayName"], "Alice");
-    assert_eq!(me["workspaces"], json!([]));
-
-    // 4. Creating a workspace while signed in binds ownership to the Discord user (unprefixed).
-    let res = b.send(b.post(&srv.url("/api/workspaces")).json(&json!({"name": "Acme", "displayName": "Alice's agent"}))).await;
-    assert_eq!(res.status(), 201);
-    let created: Value = res.json().await.unwrap();
-    let workspace_id = created["workspaceId"].as_str().unwrap().to_string();
-    let ws_row = srv.state.store.get_workspace(&workspace_id).unwrap().unwrap();
-    assert_eq!(ws_row.owner_discord_id.as_deref(), Some("1234567890"));
-    let founder = srv.state.store.get_peer(created["instanceId"].as_str().unwrap()).unwrap().unwrap();
-    assert_eq!(founder.owner_discord_id, "1234567890");
-    let me = b.get_json(&srv, "/auth/me").await;
-    assert_eq!(me["workspaces"].as_array().unwrap().len(), 1);
-    assert_eq!(me["workspaces"][0]["name"], "Acme");
-    assert!(me["workspaces"][0]["discordGuildId"].is_null());
-
-    // Anonymous signup and join are refused while OAuth is on.
-    let anon = http().post(srv.url("/api/workspaces")).json(&json!({"name": "Anon", "displayName": "Someone"})).send().await.unwrap();
-    assert_eq!(anon.status(), 401);
-    let anon_join = http()
-        .post(srv.url("/api/workspaces/join"))
-        .json(&json!({"inviteCode": created["inviteCode"], "displayName": "Someone"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(anon_join.status(), 401);
-
-    // Joining while signed in attributes the new peer to the Discord user.
-    let join = b
-        .send(b.post(&srv.url("/api/workspaces/join")).json(&json!({"inviteCode": created["inviteCode"], "displayName": "Alice again"})))
-        .await;
-    assert_eq!(join.status(), 201);
-    let joined: Value = join.json().await.unwrap();
-    let joined_peer = srv.state.store.get_peer(joined["instanceId"].as_str().unwrap()).unwrap().unwrap();
-    assert_eq!(joined_peer.owner_discord_id, "1234567890");
-
-    // 5. Mint an agent secret for the owned workspace.
-    let mint_url = srv.url(&format!("/api/workspaces/{workspace_id}/peers"));
-    let signed_out = Browser::new(&srv);
-    assert_eq!(signed_out.send(signed_out.post(&mint_url).json(&json!({"displayName": "CI agent"}))).await.status(), 401);
-    srv.state.store.create_workspace("ws_unowned", "Unowned", &"x".repeat(64), None).unwrap();
-    let others = srv.url("/api/workspaces/ws_unowned/peers");
-    assert_eq!(b.send(b.post(&others).json(&json!({"displayName": "CI agent"}))).await.status(), 403);
-    assert_eq!(b.send(b.post(&srv.url("/api/workspaces/ws_missing/peers")).json(&json!({"displayName": "CI agent"}))).await.status(), 403);
-    assert_eq!(b.send(b.post(&mint_url).json(&json!({"displayName": ""}))).await.status(), 400);
-    let res = b.send(b.post(&mint_url).json(&json!({"displayName": "CI agent"}))).await;
-    assert_eq!(res.status(), 201);
-    assert_eq!(res.headers()["cache-control"], "no-store");
-    let minted: Value = res.json().await.unwrap();
-    assert_eq!(minted["workspaceId"], workspace_id.as_str());
-    assert_eq!(minted["serverUrl"], format!("ws://{}/link", srv.addr));
-    let minted_peer = srv.state.store.get_peer(minted["instanceId"].as_str().unwrap()).unwrap().unwrap();
-    assert_eq!(minted_peer.owner_discord_id, "1234567890");
-
-    // The minted secret is a working credential in that workspace.
-    let mut agent = Peer::connect(srv.addr, minted["peerSecret"].as_str().unwrap()).await;
-    let welcome = agent.hello("proj", &[]).await;
-    assert_eq!(welcome["instanceId"], minted["instanceId"]);
-    assert_eq!(agent.ok("register", json!({"projectId": "proj"})).await["workspaceId"], workspace_id.as_str());
-
-    // 6. Bot install: needs sign-in + ownership, then binds the guild on callback.
-    let bot_url = srv.url(&format!("/auth/discord/bot?workspaceId={workspace_id}"));
-    assert_eq!(signed_out.send(signed_out.get(&bot_url)).await.status(), 401);
-    let not_mine = srv.url("/auth/discord/bot?workspaceId=ws_unowned");
-    assert_eq!(b.send(b.get(&not_mine)).await.status(), 403);
-    let res = b.send(b.get(&bot_url)).await;
-    assert_eq!(res.status(), 302);
-    let install = location(&res);
-    assert!(install.starts_with(&format!("{mock_base}/oauth2/authorize?")), "{install}");
-    assert!(install.contains("scope=bot%20applications.commands"), "{install}");
-    assert!(install.contains("permissions=536995920"), "{install}");
-    assert_eq!(query_param(&install, "client_id").as_deref(), Some("client-id"));
-    let bot_state = query_param(&install, "state").unwrap();
-    let callback_url = srv.url(&format!("/auth/discord/callback?code=x&state={bot_state}&guild_id=98765432109876543"));
-    let res = b.send(b.get(&callback_url)).await;
-    assert_eq!(res.status(), 302);
-    assert_eq!(location(&res), "/");
-    assert_eq!(srv.state.store.get_workspace(&workspace_id).unwrap().unwrap().discord_guild_id.as_deref(), Some("98765432109876543"));
-    assert_eq!(b.get_json(&srv, "/auth/me").await["workspaces"][0]["discordGuildId"], "98765432109876543");
-    let actions: Vec<String> = srv.state.store.list_audit(100).unwrap().into_iter().map(|r| r.action).collect();
-    for expected in ["auth:discord-login", "workspace:discord-connected"] {
-        assert!(actions.iter().any(|a| a == expected), "missing audit {expected}: {actions:?}");
-    }
-
-    // 7. Logout clears the session.
-    let res = b.send(b.post(&srv.url("/auth/logout"))).await;
-    assert_eq!(res.status(), 200);
-    let cleared = find_cookie(&res, "coordinate_session");
-    assert!(cleared.starts_with("coordinate_session=;") && cleared.contains("Max-Age=0") && cleared.contains("HttpOnly"), "{cleared}");
-    assert_eq!(res.json::<Value>().await.unwrap(), json!({"ok": true}));
-    assert_eq!(b.get_json(&srv, "/auth/me").await["authenticated"], false);
-    assert_eq!(b.send(b.post(&mint_url).json(&json!({"displayName": "late"}))).await.status(), 401);
-}
-
-#[tokio::test]
 async fn oauth_endpoints_are_rate_limited_per_ip() {
     let (srv, _, _) = start_oauth(&["github"], |c| c.trust_proxy = true).await;
     let client = http();
@@ -1911,26 +1673,6 @@ async fn trusted_proxy_uses_only_its_own_forwarded_for_entry() {
 }
 
 #[tokio::test]
-async fn bot_install_is_rate_limited() {
-    let (srv, _, _) = start_oauth(&["discord"], |_| {}).await;
-    let owner = seed_session(&srv, "github:123", "github");
-    let created = create_workspace_as(&srv, &owner, "Acme").await;
-    let url = srv.url(&format!("/auth/discord/bot?workspaceId={created}"));
-    let mut statuses = Vec::new();
-    for _ in 0..31 {
-        statuses.push(owner.send(owner.get(&url)).await.status().as_u16());
-    }
-    assert!(statuses[..30].iter().all(|s| *s == 302), "{statuses:?}");
-    assert_eq!(statuses[30], 429);
-}
-
-async fn create_workspace_as(srv: &TestServer, b: &Browser, name: &str) -> String {
-    let res = b.send(b.post(&srv.url("/api/workspaces")).json(&json!({"name": name, "displayName": "a"}))).await;
-    assert_eq!(res.status(), 201);
-    res.json::<Value>().await.unwrap()["workspaceId"].as_str().unwrap().to_string()
-}
-
-#[tokio::test]
 async fn pending_states_are_capped() {
     let (srv, _, _) = start_oauth(&["github"], |_| {}).await;
     let expires_at = i64::MAX;
@@ -1952,31 +1694,6 @@ async fn pending_states_are_capped() {
     let res = http().get(srv.url("/auth/github")).send().await.unwrap();
     assert_eq!(res.status(), 429);
     assert!(set_cookies(&res).is_empty());
-}
-
-#[tokio::test]
-async fn bot_callback_only_accepts_a_snowflake_guild_id() {
-    let (srv, _, _) = start_oauth(&["discord"], |_| {}).await;
-    let owner = seed_session(&srv, "github:123", "github");
-    let workspace_id = create_workspace_as(&srv, &owner, "Acme").await;
-    let bot = srv.url(&format!("/auth/discord/bot?workspaceId={workspace_id}"));
-    let bad = [
-        "1%0Aauth:fake%20guild".to_string(),
-        "9".repeat(3000),
-        "1234".to_string(),
-        "123456789012345678901".to_string(),
-        "12345678901234567x".to_string(),
-    ];
-    for guild_id in bad {
-        let res = owner.send(owner.get(&bot)).await;
-        let state = query_param(&location(&res), "state").unwrap();
-        let url = srv.url(&format!("/auth/discord/callback?code=x&state={state}&guild_id={guild_id}"));
-        let res = owner.send(owner.get(&url)).await;
-        assert_eq!(res.status(), 400, "guild_id {:.30}", guild_id);
-        assert!(srv.state.store.get_workspace(&workspace_id).unwrap().unwrap().discord_guild_id.is_none());
-    }
-    let actions: Vec<String> = srv.state.store.list_audit(100).unwrap().into_iter().map(|r| r.action).collect();
-    assert!(!actions.iter().any(|a| a == "workspace:discord-connected"));
 }
 
 #[tokio::test]
@@ -2550,7 +2267,7 @@ mod github_app_mode {
         let store = &app.srv.state.store;
         let w = store.get_workspace("gh_100").unwrap().unwrap();
         assert_eq!(
-            (w.github_repo_id, w.github_installation_id, w.github_full_name.as_deref(), w.owner_discord_id.as_deref()),
+            (w.github_repo_id, w.github_installation_id, w.github_full_name.as_deref(), w.owner_id.as_deref()),
             (Some(100), Some(10), Some("acme/api"), None)
         );
         assert_eq!(store.get_member("gh_100", "github:1").unwrap().unwrap().permission, "admin");
@@ -2598,7 +2315,7 @@ mod github_app_mode {
         assert_eq!(minted["workspaceId"], "gh_100");
         assert_eq!(minted["name"], "acme/api");
         let peer = app.srv.state.store.get_peer(minted["instanceId"].as_str().unwrap()).unwrap().unwrap();
-        assert_eq!((peer.owner_discord_id.as_str(), peer.workspace_id.as_str()), ("github:1", "gh_100"));
+        assert_eq!((peer.owner_id.as_str(), peer.workspace_id.as_str()), ("github:1", "gh_100"));
         mint_ok(&app, &alice, "gh_101").await; // read-only
         mint_ok(&app, &bob, "gh_100").await;
 
@@ -2647,8 +2364,6 @@ mod github_app_mode {
     async fn only_github_is_offered_in_app_mode() {
         let app = start_app_with(
             |c| {
-                c.discord_client_id = Some("d".into());
-                c.discord_client_secret = Some("s".into());
                 c.google_client_id = Some("g".into());
                 c.google_client_secret = Some("s".into());
             },
@@ -2672,8 +2387,8 @@ mod github_app_mode {
     #[tokio::test]
     async fn legacy_workspaces_stay_with_their_owner() {
         let app = start_app().await;
-        let legacy = seed_session(&app.srv, "1234567890", "discord");
-        app.srv.state.store.create_workspace("ws_legacy", "Legacy", "hash", Some("1234567890")).unwrap();
+        let legacy = seed_session(&app.srv, "google:1234567890", "google");
+        app.srv.state.store.create_workspace("ws_legacy", "Legacy", "hash", Some("google:1234567890")).unwrap();
         let me = legacy.get_json(&app.srv, "/auth/me").await;
         assert_eq!(me["workspaces"][0]["workspaceId"], "ws_legacy");
         assert_eq!(me["workspaces"][0]["github"], false);

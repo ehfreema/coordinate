@@ -776,7 +776,7 @@ pub async fn authorize_peer(state: &AppState, peer: &PeerRow) -> bool {
     if workspace.github_repo_id.is_none() {
         return true;
     }
-    matches!(check_access(state, &workspace, &peer.owner_discord_id).await, Access::Allowed(_))
+    matches!(check_access(state, &workspace, &peer.owner_id).await, Access::Allowed(_))
 }
 
 // ---------------------------------------------------------------- sweep
@@ -800,7 +800,7 @@ fn connected_members(state: &AppState) -> HashSet<(String, String)> {
         .collect();
     ids.iter()
         .filter_map(|id| state.store.get_peer(id).ok().flatten())
-        .map(|p| (p.workspace_id, p.owner_discord_id))
+        .map(|p| (p.workspace_id, p.owner_id))
         .collect()
 }
 

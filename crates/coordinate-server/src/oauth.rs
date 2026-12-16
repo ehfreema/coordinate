@@ -1,4 +1,4 @@
-//! Optional OAuth2 sign-in (GitHub, Google, Discord) and the Discord bot-install flow.
+//! Optional OAuth2 sign-in (GitHub, Google).
 //!
 //! Every login uses the authorization-code flow with PKCE (S256), a single-use `state` row bound to
 //! its provider, and a nonce cookie bound to the browser that started the flow (login-CSRF defence).
@@ -23,7 +23,7 @@ pub use crate::config::ProviderId;
 use crate::auth::{generate_peer_secret, hash_secret, verify_secret};
 use crate::github_app;
 use crate::http::{client_ip, json_error, AppState, MaybeAddr};
-use crate::store::{now_ms, NewOAuthSession, NewOAuthState, OAuthSessionRow, OAuthStateRow, Store};
+use crate::store::{now_ms, NewOAuthSession, NewOAuthState, OAuthSessionRow, OAuthStateRow};
 
 /// Session cookie name (the `__Host-` prefix is added when served over HTTPS).
 pub const COOKIE_NAME: &str = "coordinate_session";
@@ -38,24 +38,17 @@ const MAX_NAME_CHARS: usize = 64;
 const MAX_AVATAR_URL_LEN: usize = 512;
 /// Upper bound on live pending sign-in states; beyond it new flows get 429.
 const MAX_PENDING_STATES: i64 = 10_000;
-const BOT_PERMISSIONS: &str = "536995920";
 const PROVIDER_USER_AGENT: &str = concat!("coordinate-server/", env!("CARGO_PKG_VERSION"));
 
 // ---------------------------------------------------------------- identity
 
-/// The identity key that owns workspaces and sessions. It is stored in the legacy
-/// `workspaces.owner_discord_id`, `peers.owner_discord_id` and `oauth_sessions.discord_user_id`
-/// columns, whose names are kept.
+/// The identity key that owns workspaces and sessions. It is stored in
+/// `workspaces.owner_id`, `peers.owner_id` and `oauth_sessions.user_id`.
 ///
-/// GitHub and Google keys are namespaced `"<provider>:<subject>"`. Discord keys stay the bare
-/// snowflake: those ids are already persisted as workspace owners and in sessions, and prefixing
-/// them would orphan every existing workspace. The two forms cannot collide because Discord
-/// snowflakes are digits only (enforced in `map_discord`) while every namespaced key contains `:`.
+/// All providers' keys are namespaced `"<provider>:<subject>"`, so identities
+/// from different providers can never collide.
 pub fn identity_key(provider: ProviderId, subject: &str) -> String {
-    match provider {
-        ProviderId::Discord => subject.to_string(),
-        other => format!("{}:{subject}", other.as_str()),
-    }
+    format!("{}:{subject}", provider.as_str())
 }
 
 // ---------------------------------------------------------------- providers
@@ -67,8 +60,6 @@ struct Profile {
     subject: String,
     username: String,
     display_name: String,
-    /// Discord avatar hash (legacy `avatar` column).
-    avatar: Option<String>,
     avatar_url: Option<String>,
 }
 
@@ -97,13 +88,6 @@ fn spec(state: &AppState, provider: ProviderId) -> ProviderSpec {
             userinfo_url: format!("{}/v1/userinfo", trim(&state.google_userinfo_base)),
             scope: "openid profile",
             map_user: map_google,
-        },
-        ProviderId::Discord => ProviderSpec {
-            authorize_url: format!("{}/oauth2/authorize", trim(&state.discord_api_base)),
-            token_url: format!("{}/api/v10/oauth2/token", trim(&state.discord_api_base)),
-            userinfo_url: format!("{}/api/v10/users/@me", trim(&state.discord_api_base)),
-            scope: "identify",
-            map_user: map_discord,
         },
     }
 }
@@ -163,7 +147,6 @@ fn map_github(v: &Value) -> Option<Profile> {
     Some(Profile {
         display_name: text_field(v, "name").unwrap_or_else(|| username.clone()),
         username,
-        avatar: None,
         avatar_url: v.get("avatar_url").and_then(Value::as_str).and_then(safe_https_url),
         subject,
     })
@@ -181,34 +164,8 @@ fn map_google(v: &Value) -> Option<Profile> {
         subject: sub.to_string(),
         username: display_name.clone(),
         display_name,
-        avatar: None,
         avatar_url: v.get("picture").and_then(Value::as_str).and_then(safe_https_url),
     })
-}
-
-fn map_discord(v: &Value) -> Option<Profile> {
-    let id = v.get("id")?.as_str()?;
-    // Digits only: keeps bare Discord identity keys disjoint from namespaced ones (see `identity_key`).
-    if id.is_empty() || id.len() > 32 || !id.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let username = text_field(v, "username").unwrap_or_else(|| id.to_string());
-    let avatar = v
-        .get("avatar")
-        .and_then(Value::as_str)
-        .filter(|h| !h.is_empty() && h.len() <= 64 && h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
-        .map(str::to_string);
-    Some(Profile {
-        display_name: text_field(v, "global_name").unwrap_or_else(|| username.clone()),
-        username,
-        avatar_url: avatar.as_deref().map(|h| discord_avatar_url(id, h)),
-        avatar,
-        subject: id.to_string(),
-    })
-}
-
-fn discord_avatar_url(user_id: &str, hash: &str) -> String {
-    format!("https://cdn.discordapp.com/avatars/{user_id}/{hash}.png")
 }
 
 // ------------------------------------------------------------------- PKCE
@@ -531,75 +488,9 @@ pub async fn login(
 }
 
 #[derive(Deserialize)]
-pub struct BotQuery {
-    #[serde(rename = "workspaceId")]
-    workspace_id: Option<String>,
-}
-
-/// `GET /auth/discord/bot?workspaceId=...` (needs a signed-in owner of any provider)
-pub async fn bot_install(
-    State(state): State<Arc<AppState>>,
-    MaybeAddr(addr): MaybeAddr,
-    headers: HeaderMap,
-    Query(query): Query<BotQuery>,
-) -> Response {
-    let provider = ProviderId::Discord;
-    if let Err(r) = resolve_provider(&state, provider.as_str()) {
-        return r;
-    }
-    if let Some(r) = rate_limited(&state, &headers, addr) {
-        return r;
-    }
-    let Some(session) = current_oauth_session(&headers, &state) else {
-        return json_error(StatusCode::UNAUTHORIZED, "Sign in first");
-    };
-    let Some(workspace_id) = query.workspace_id.filter(|w| !w.is_empty()) else {
-        return json_error(StatusCode::BAD_REQUEST, "workspaceId is required");
-    };
-    if !owns_workspace(&state.store, &session, &workspace_id) {
-        return json_error(StatusCode::FORBIDDEN, "You do not own this workspace");
-    }
-    // The bot flow never exchanges the code, so there is no PKCE verifier.
-    let flow = match start_flow(&state, "bot", Some(&workspace_id), provider, false) {
-        Ok(f) => f,
-        Err(r) => return r,
-    };
-    let Some((client_id, _)) = state.config.provider_credentials(provider) else {
-        return internal_error();
-    };
-    let redirect_uri = redirect_uri(&state, &headers, provider);
-    let url = build_url(
-        &spec(&state, provider).authorize_url,
-        &[
-            ("client_id", client_id),
-            ("response_type", "code"),
-            ("scope", "bot applications.commands"),
-            ("permissions", BOT_PERMISSIONS),
-            ("redirect_uri", &redirect_uri),
-            ("state", &flow.state),
-        ],
-    );
-    let secure = is_https(&headers, &state);
-    with_cookie(redirect(&url), &nonce_cookie(&flow, secure))
-}
-
-/// A Discord id: 17 to 20 ASCII digits.
-fn is_snowflake(id: &str) -> bool {
-    (17..=20).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit())
-}
-
-fn owns_workspace(store: &Store, session: &OAuthSessionRow, workspace_id: &str) -> bool {
-    matches!(
-        store.get_workspace(workspace_id),
-        Ok(Some(w)) if w.owner_discord_id.as_deref() == Some(session.discord_user_id.as_str())
-    )
-}
-
-#[derive(Deserialize)]
 pub struct CallbackQuery {
     code: Option<String>,
     state: Option<String>,
-    guild_id: Option<String>,
     error: Option<String>,
     /// Sent by GitHub after an App install when "request user authorization during installation" is on.
     installation_id: Option<String>,
@@ -686,37 +577,6 @@ async fn complete_flow(
         return redirect("/");
     }
 
-    if row.kind == "bot" {
-        let (Some(workspace_id), Some(guild_id)) = (row.workspace_id.as_deref(), query.guild_id.as_deref()) else {
-            return json_error(StatusCode::BAD_REQUEST, "Missing guild_id");
-        };
-        if !is_snowflake(guild_id) {
-            return json_error(StatusCode::BAD_REQUEST, "Invalid guild_id");
-        }
-        // Only the workspace owner may bind a guild, even with a valid state.
-        let Some(session) = current_oauth_session(headers, state) else {
-            return json_error(StatusCode::UNAUTHORIZED, "Sign in first");
-        };
-        if !owns_workspace(&state.store, &session, workspace_id) {
-            return json_error(StatusCode::FORBIDDEN, "You do not own this workspace");
-        }
-        return match state.store.set_workspace_discord_guild(workspace_id, guild_id) {
-            Ok(true) => {
-                state.store.audit(
-                    &session.discord_user_id,
-                    "workspace:discord-connected",
-                    Some(&format!("{workspace_id} guild {guild_id}")),
-                );
-                redirect("/")
-            }
-            Ok(false) => json_error(StatusCode::NOT_FOUND, "Workspace not found"),
-            Err(e) => {
-                tracing::error!("set_workspace_discord_guild: {e}");
-                internal_error()
-            }
-        };
-    }
-
     if row.kind != "login" {
         return bad_state();
     }
@@ -748,7 +608,7 @@ async fn complete_flow(
         provider: provider.as_str(),
         username: &profile.username,
         display_name: &profile.display_name,
-        avatar: profile.avatar.as_deref(),
+        avatar: None,
         avatar_url: profile.avatar_url.as_deref(),
         expires_at: now_ms() + SESSION_TTL_MS,
     }) {
@@ -865,14 +725,13 @@ pub async fn me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
     let app = state.config.github_app.as_ref().filter(|_| state.config.app_mode());
     let mut workspaces = state
         .store
-        .list_workspaces_for_owner(&session.discord_user_id)
+        .list_workspaces_for_owner(&session.user_id)
         .unwrap_or_default()
         .into_iter()
         .map(|w| {
             let mut entry = json!({
                 "workspaceId": w.workspace_id,
                 "name": w.name,
-                "discordGuildId": w.discord_guild_id,
                 "createdAt": w.created_at,
             });
             if app.is_some() {
@@ -884,11 +743,10 @@ pub async fn me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
         })
         .collect::<Vec<_>>();
     if app.is_some() {
-        for (w, permission) in github_app::visible_workspaces(&state, &session.discord_user_id).await {
+        for (w, permission) in github_app::visible_workspaces(&state, &session.user_id).await {
             workspaces.push(json!({
                 "workspaceId": w.workspace_id,
                 "name": w.name,
-                "discordGuildId": w.discord_guild_id,
                 "createdAt": w.created_at,
                 "fullName": w.github_full_name,
                 "permission": permission,
@@ -896,16 +754,12 @@ pub async fn me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
             }));
         }
     }
-    // Sessions created before multi-provider login only stored the Discord avatar hash.
-    let avatar_url = session.avatar_url.clone().or_else(|| {
-        let hash = session.avatar.as_deref()?;
-        (session.provider == ProviderId::Discord.as_str()).then(|| discord_avatar_url(&session.discord_user_id, hash))
-    });
+    let avatar_url = session.avatar_url.clone();
     let mut body = json!({
         "authenticated": true,
         "providers": providers,
         "user": {
-            "id": session.discord_user_id,
+            "id": session.user_id,
             "provider": session.provider,
             "username": session.username,
             "displayName": session.display_name,
@@ -947,10 +801,9 @@ mod tests {
     }
 
     #[test]
-    fn identity_keys_are_namespaced_except_discord() {
+    fn identity_keys_are_namespaced() {
         assert_eq!(identity_key(ProviderId::Github, "123"), "github:123");
         assert_eq!(identity_key(ProviderId::Google, "abc"), "google:abc");
-        assert_eq!(identity_key(ProviderId::Discord, "1234567890"), "1234567890");
     }
 
     #[test]
@@ -970,15 +823,6 @@ mod tests {
         // A blank display name falls back to the login.
         assert_eq!(map_github(&json!({"id": 5, "login": "x", "name": "\u{3164}"})).unwrap().display_name, "x");
         assert_eq!(clean_text("Zoë 🎉", 64).as_deref(), Some("Zoë 🎉"));
-    }
-
-    #[test]
-    fn snowflakes_are_17_to_20_digits() {
-        assert!(is_snowflake("12345678901234567"));
-        assert!(is_snowflake("12345678901234567890"));
-        for bad in ["", "1", "1234567890123456", "123456789012345678901", "1234567890123456a", "1234567890123456\n"] {
-            assert!(!is_snowflake(bad), "{bad:?}");
-        }
     }
 
     #[test]
@@ -1013,17 +857,6 @@ mod tests {
         assert_eq!(map_google(&json!({"sub": ""})), None);
         assert_eq!(map_google(&json!({"sub": "has space"})), None);
         assert_eq!(map_google(&json!({"sub": "1", "picture": "http://x/y"})).unwrap().avatar_url, None);
-    }
-
-    #[test]
-    fn discord_ids_must_be_numeric() {
-        let p = map_discord(&json!({"id": "1234567890", "username": "alice", "global_name": "Alice", "avatar": "abc123"})).unwrap();
-        assert_eq!(p.subject, "1234567890");
-        assert_eq!(p.avatar_url.as_deref(), Some("https://cdn.discordapp.com/avatars/1234567890/abc123.png"));
-        // A non-numeric id could otherwise impersonate a namespaced key such as "github:1".
-        assert_eq!(map_discord(&json!({"id": "github:1", "username": "evil"})), None);
-        assert_eq!(map_discord(&json!({"id": "", "username": "x"})), None);
-        assert_eq!(map_discord(&json!({"id": "1", "avatar": "../x"})).unwrap().avatar_url, None);
     }
 
     #[test]

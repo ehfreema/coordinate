@@ -1,19 +1,16 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { BoardService, createLocalTransport } from '../dist/core/board.js';
+import { BoardService } from '../dist/core/board.js';
 import { loadServerConfig } from '../dist/config.js';
 import { LoopGuard } from '../dist/core/loopguard.js';
 import {
   openStore,
-  upsertProject,
   issuePeer,
   createWorkspace,
   findWorkspaceByInviteCodeHash,
   getWorkspace,
 } from '../dist/db/store.js';
-import { BoardDiscord } from '../dist/discord/client.js';
-import { chunkMessage } from '../dist/discord/webhook.js';
 import {
   AuthRateLimiter,
   generatePeerSecret,
@@ -25,12 +22,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function makeConfig(overrides = {}) {
   return {
-    discordToken: 'test-token',
-    guildId: 'guild-1',
-    discordEnabled: true,
     publicRelay: false,
-    projectForums: new Map([['proj1', 'forum-1']]),
-    humanRole: 'employee',
     host: '127.0.0.1',
     port: 0,
     dbPath: ':memory:',
@@ -44,68 +36,11 @@ function makeConfig(overrides = {}) {
   };
 }
 
-function makeMockTransport() {
-  let counter = 0;
-  const transport = {
-    createdPosts: [],
-    posts: [],
-    reactions: [],
-    statusChanges: [],
-    fetchedUrls: [],
-    archivedThreads: [],
-    deletedThreads: [],
-    deleteResult: { deleted: true, alreadyGone: false },
-    deleteError: null,
-    allowHuman: true,
-    fetchResult: undefined,
-    isReady() {
-      return true;
-    },
-    async createForumPost(params) {
-      counter += 1;
-      const rec = { ...params, threadId: `thread-${counter}`, messageId: `msg-${counter}` };
-      transport.createdPosts.push(rec);
-      return { threadId: rec.threadId, messageId: rec.messageId };
-    },
-    async postToThread(params) {
-      counter += 1;
-      transport.posts.push(params);
-      return `msg-${counter}`;
-    },
-    async setThreadStatus(params) {
-      transport.statusChanges.push(params);
-    },
-    async reactToMessage(threadId, messageId, emoji) {
-      transport.reactions.push({ threadId, messageId, emoji });
-    },
-    async fetchAttachmentBase64(url) {
-      transport.fetchedUrls.push(url);
-      return transport.fetchResult;
-    },
-    async isHumanAllowed() {
-      return transport.allowHuman;
-    },
-    async archiveThread(params) {
-      transport.archivedThreads.push(params);
-    },
-    async deleteThread(params) {
-      transport.deletedThreads.push(params);
-      if (transport.deleteError) throw transport.deleteError;
-      return transport.deleteResult;
-    },
-  };
-  return transport;
-}
-
 function makeHarness(configOverrides = {}) {
   const store = openStore(':memory:');
-  upsertProject(store, 'proj1', 'forum-1');
   const config = makeConfig(configOverrides);
-  // Not started: the mock transport replaces every Discord call.
-  const discord = new BoardDiscord(config, store);
-  const transport = makeMockTransport();
-  const board = new BoardService(config, store, discord, transport);
-  return { store, config, discord, transport, board };
+  const board = new BoardService(config, store);
+  return { store, config, board };
 }
 
 async function withHarness(configOverrides, fn) {
@@ -158,31 +93,9 @@ function auditRows(store, action) {
     .all(action);
 }
 
-function makeDiscordMessage(overrides = {}) {
-  const {
-    id = 'dm-1',
-    content = 'hello',
-    authorId = 'user-1',
-    username = 'Alice',
-    threadId = 'thread-1',
-    attachments = [],
-  } = overrides;
-  return {
-    id,
-    content,
-    author: { id: authorId, bot: false, username },
-    inGuild: () => true,
-    guild: { id: 'guild-1' },
-    channel: { id: threadId, isThread: () => true },
-    member: { displayName: username },
-    attachments: new Map(attachments.map((a, i) => [String(i), a])),
-    reference: null,
-  };
-}
-
 function insertRawMessage(board, { id, threadId = 'thread-x', kind = 'agent', authorId = 'inst_a' }) {
   board.insertMessage({
-    discordMessageId: id,
+    messageId: id,
     threadId,
     authorKind: kind,
     authorId,
@@ -262,66 +175,6 @@ describe('peer secrets', () => {
   });
 });
 
-// ----------------------------------------------------------------- chunking
-
-describe('chunkMessage', () => {
-  test('returns a single chunk when text fits', () => {
-    assert.deepEqual(chunkMessage('hello'), ['hello']);
-    const exact = 'x'.repeat(2000);
-    assert.deepEqual(chunkMessage(exact), [exact]);
-  });
-
-  test('splits long text on newlines, keeping every chunk within maxLen', () => {
-    const line = 'a'.repeat(100);
-    const text = Array.from({ length: 30 }, () => line).join('\n');
-    const chunks = chunkMessage(text);
-    assert.ok(chunks.length > 1);
-    for (const chunk of chunks) {
-      assert.ok(chunk.length > 0, 'no empty chunks');
-      assert.ok(chunk.length <= 2000, `chunk too long: ${chunk.length}`);
-    }
-    // Newline splits reconstruct the original text.
-    assert.equal(chunks.join('\n'), text);
-  });
-
-  test('prefers the last newline over a later space in the window', () => {
-    const text = 'ab\ncdefghij klmnop';
-    const chunks = chunkMessage(text, 12);
-    assert.equal(chunks[0], 'ab');
-    for (const chunk of chunks) {
-      assert.ok(chunk.length > 0);
-      assert.ok(chunk.length <= 12);
-    }
-  });
-
-  test('splits on spaces when there is no newline in the window', () => {
-    const text = Array.from({ length: 20 }, () => 'word').join(' ');
-    const chunks = chunkMessage(text, 20);
-    assert.ok(chunks.length > 1);
-    for (const chunk of chunks) {
-      assert.ok(chunk.length > 0 && chunk.length <= 20);
-      assert.ok(!chunk.startsWith(' '), 'chunks must not start with the delimiter');
-    }
-    assert.equal(chunks.join(' '), text);
-  });
-
-  test('hard-cuts when there is no delimiter in the window', () => {
-    const text = 'x'.repeat(250);
-    const chunks = chunkMessage(text, 100);
-    assert.deepEqual(
-      chunks.map((c) => c.length),
-      [100, 100, 50],
-    );
-    assert.equal(chunks.join(''), text);
-
-    const big = chunkMessage('x'.repeat(4500));
-    assert.deepEqual(
-      big.map((c) => c.length),
-      [2000, 2000, 500],
-    );
-  });
-});
-
 // ---------------------------------------------------------------- loop guard
 
 describe('LoopGuard', () => {
@@ -378,7 +231,7 @@ describe('BoardService envelopes', () => {
 });
 
 describe('BoardService post / reply / post_file', () => {
-  test('post creates a new forum thread, then posts into the existing thread', () =>
+  test('post creates a new thread, then posts into the existing thread', () =>
     withHarness({}, async (h) => {
       const connA = addSession(h, { displayName: 'Alice' });
       const created = await h.board.post(connA, {
@@ -387,17 +240,13 @@ describe('BoardService post / reply / post_file', () => {
         body: 'hello board',
         tags: ['art'],
       });
-      assert.equal(h.transport.createdPosts.length, 1);
-      assert.equal(h.transport.createdPosts[0].title, 'First thread');
-      assert.equal(h.transport.createdPosts[0].projectId, 'proj1');
-      assert.equal(h.transport.createdPosts[0].forumChannelId, 'forum-1');
-      assert.equal(h.transport.createdPosts[0].body, '**[question]** hello board');
-      assert.deepEqual(h.transport.createdPosts[0].tags, ['art']);
-      assert.equal(created.threadId, h.transport.createdPosts[0].threadId);
-      assert.equal(created.messageId, h.transport.createdPosts[0].messageId);
+      assert.match(created.threadId, /^thr_[0-9a-f]{16}$/);
+      assert.match(created.messageId, /^msg_[0-9a-f]{16}$/);
 
       const threadRow = h.board.thread(created.threadId);
       assert.equal(threadRow.title, 'First thread');
+      assert.equal(threadRow.project_id, 'proj1');
+      assert.deepEqual(JSON.parse(threadRow.kind_tags), ['art']);
       assert.equal(threadRow.status, 'working');
 
       const second = await h.board.post(connA, {
@@ -405,15 +254,15 @@ describe('BoardService post / reply / post_file', () => {
         type: 'update',
         body: 'second message',
       });
-      assert.equal(h.transport.createdPosts.length, 1, 'no second forum post created');
-      assert.equal(h.transport.posts.length, 1);
-      assert.equal(h.transport.posts[0].threadId, created.threadId);
-      assert.equal(h.transport.posts[0].body, '**[update]** second message');
       assert.equal(second.threadId, created.threadId);
       assert.notEqual(second.messageId, created.messageId);
+      assert.equal(h.store.prepare('SELECT COUNT(*) AS c FROM threads').get().c, 1, 'no second thread created');
+      const history = h.board.messages(connA, { threadId: created.threadId });
+      assert.deepEqual(history.messages.map((m) => m.body), ['hello board', 'second message']);
+      assert.deepEqual(history.messages.map((m) => m.id), [created.messageId, second.messageId]);
     }));
 
-  test('reply posts a quoted reply and records a ✅ reaction', () =>
+  test('reply records replyTo linkage to the target message', () =>
     withHarness({}, async (h) => {
       const connA = addSession(h, { displayName: 'Alice' });
       const connB = addSession(h, {
@@ -434,19 +283,16 @@ describe('BoardService post / reply / post_file', () => {
         body: 'looking now',
       });
       assert.equal(replied.threadId, created.threadId);
-      const lastPost = h.transport.posts.at(-1);
-      assert.equal(lastPost.threadId, created.threadId);
-      assert.ok(
-        lastPost.body.startsWith('> _reply to Alice_\n'),
-        `expected quoted reply, got: ${lastPost.body}`,
-      );
-      assert.ok(lastPost.body.includes('**[update]** looking now'));
-      assert.deepEqual(h.transport.reactions, [
-        { threadId: created.threadId, messageId: created.messageId, emoji: '✅' },
-      ]);
+      const row = h.store
+        .prepare('SELECT body, reply_to FROM messages WHERE message_id = ?')
+        .get(replied.messageId);
+      assert.equal(row.body, 'looking now');
+      assert.equal(row.reply_to, created.messageId);
+      const inboxA = await h.board.inbox(connA);
+      assert.deepEqual(inboxA.messages.map((m) => m.body), ['looking now']);
     }));
 
-  test('post_file decodes base64, passes exact bytes and stores metadata', () =>
+  test('post_file validates base64 and stores attachment metadata', () =>
     withHarness({}, async (h) => {
       const connA = addSession(h, { displayName: 'Alice' });
       const created = await h.board.post(connA, {
@@ -465,14 +311,10 @@ describe('BoardService post / reply / post_file', () => {
         caption: 'see screenshot',
       });
       assert.equal(res.threadId, created.threadId);
-      const lastPost = h.transport.posts.at(-1);
-      assert.equal(lastPost.files.length, 1);
-      assert.equal(lastPost.files[0].name, 'shot.png');
-      assert.ok(Buffer.isBuffer(lastPost.files[0].attachment));
-      assert.deepEqual(lastPost.files[0].attachment, bytes);
+      assert.match(res.messageId, /^msg_[0-9a-f]{16}$/);
 
       const row = h.store
-        .prepare('SELECT attachments FROM messages WHERE discord_message_id = ?')
+        .prepare('SELECT attachments FROM messages WHERE message_id = ?')
         .get(res.messageId);
       const attachments = JSON.parse(row.attachments);
       assert.deepEqual(attachments, [
@@ -653,33 +495,7 @@ describe('BoardService addressing', () => {
 });
 
 describe('BoardService stop states', () => {
-  test('handleSlashStop stops the active sessions in the thread', () =>
-    withHarness({}, async (h) => {
-      const connA = addSession(h, { displayName: 'Alice' });
-      const connB = addSession(h, { instanceId: 'inst_b', sessionId: 'ses_b', owner: 'owner-2' });
-      const created = await h.board.post(connA, {
-        type: 'update',
-        title: 'Stop me',
-        body: 'seed',
-      });
-      h.board.join(connB, { threadId: created.threadId });
-
-      const reply = h.board.handleSlashStop('owner-1', created.threadId);
-      assert.match(reply, /Stopped 2 session\(s\)/);
-      assert.ok(reply.includes(connA.sessionId));
-      assert.ok(reply.includes(connB.sessionId));
-      for (const conn of [connA, connB]) {
-        const row = sessionRow(h.store, conn.sessionId);
-        assert.equal(row.state, 'stopped');
-        assert.equal(row.stop_reason, 'stop');
-      }
-
-      const waited = await h.board.wait(connA, { timeoutSeconds: 1 });
-      assert.equal(waited.status, 'stopped');
-      assert.equal(waited.reason, 'stop');
-    }));
-
-  test('owner "stop" / "done" via onDiscordMessage stops only that owner\'s session and reacts 🛑', async () => {
+  test('owner "stop" / "done" via postHumanMessage stops only that owner\'s session', async () => {
     for (const word of ['stop', 'done']) {
       await withHarness({}, async (h) => {
         const connA = addSession(h, {
@@ -699,23 +515,20 @@ describe('BoardService stop states', () => {
         });
         h.board.join(connB, { threadId: created.threadId });
 
-        const message = makeDiscordMessage({
-          id: `dm-${word}`,
-          content: word,
+        const handled = await h.board.postHumanMessage({
+          messageId: `human-${word}`,
+          body: word,
           authorId: 'owner-a',
-          username: 'AliceOwner',
+          authorName: 'AliceOwner',
           threadId: created.threadId,
         });
-        await h.board.onDiscordMessage(message);
+        assert.equal(handled, true);
 
         const rowA = sessionRow(h.store, connA.sessionId);
         assert.equal(rowA.state, 'stopped', `"${word}" must stop its owner's session`);
         assert.equal(rowA.stop_reason, 'stop');
         const rowB = sessionRow(h.store, connB.sessionId);
         assert.equal(rowB.state, 'active', `"${word}" must not stop another owner's session`);
-        assert.deepEqual(h.transport.reactions, [
-          { threadId: created.threadId, messageId: `dm-${word}`, emoji: '🛑' },
-        ]);
       });
     }
   });
@@ -779,15 +592,13 @@ describe('BoardService stop states', () => {
       );
 
       // A human posting in the thread revives loop_guard-paused sessions and delivers the reply.
-      await h.board.onDiscordMessage(
-        makeDiscordMessage({
-          id: 'dm-human-revive',
-          content: 'human breaks the loop',
-          authorId: 'owner-1',
-          username: 'AliceOwner',
-          threadId,
-        }),
-      );
+      await h.board.postHumanMessage({
+        messageId: 'human-revive',
+        body: 'human breaks the loop',
+        authorId: 'owner-1',
+        authorName: 'AliceOwner',
+        threadId,
+      });
       for (const conn of [connA, connB]) {
         const row = sessionRow(h.store, conn.sessionId);
         assert.equal(row.state, 'active');
@@ -819,22 +630,20 @@ describe('BoardService stop states', () => {
       assert.equal(row.stop_reason, null);
       assert.equal(auditRows(h.store, 'loop_guard:tripped').length, 0);
 
-      await h.board.onDiscordMessage(
-        makeDiscordMessage({
-          id: 'dm-solo-human',
-          content: 'looks off, fix it',
-          authorId: 'owner-1',
-          username: 'Owner',
-          threadId: created.threadId,
-        }),
-      );
+      await h.board.postHumanMessage({
+        messageId: 'human-solo',
+        body: 'looks off, fix it',
+        authorId: 'owner-1',
+        authorName: 'Owner',
+        threadId: created.threadId,
+      });
       const inboxA = await h.board.inbox(connA);
       assert.deepEqual(inboxA.messages.map((m) => m.body), ['looks off, fix it']);
     }));
 });
 
 describe('BoardService inbound human messages', () => {
-  test('a human message in a registered thread is delivered and reacted 👀', () =>
+  test('a human message in a registered thread is delivered', () =>
     withHarness({}, async (h) => {
       const connA = addSession(h, { displayName: 'Alice', owner: 'owner-a' });
       const connB = addSession(h, {
@@ -850,18 +659,14 @@ describe('BoardService inbound human messages', () => {
       });
       h.board.join(connB, { threadId: created.threadId });
 
-      await h.board.onDiscordMessage(
-        makeDiscordMessage({
-          id: 'dm-human-1',
-          content: 'hi there',
-          authorId: 'owner-a',
-          username: 'AliceOwner',
-          threadId: created.threadId,
-        }),
-      );
-      assert.deepEqual(h.transport.reactions, [
-        { threadId: created.threadId, messageId: 'dm-human-1', emoji: '👀' },
-      ]);
+      const handled = await h.board.postHumanMessage({
+        messageId: 'human-1',
+        body: 'hi there',
+        authorId: 'owner-a',
+        authorName: 'AliceOwner',
+        threadId: created.threadId,
+      });
+      assert.equal(handled, true);
 
       const waited = await h.board.wait(connB, { timeoutSeconds: 1 });
       assert.equal(waited.status, 'message');
@@ -1256,7 +1061,7 @@ describe('BoardService claims', () => {
       assert.equal(h.board.status(connC).claims.length, 1);
     }));
 
-  test('grant posts a [claim] visibility message in the queued thread', () =>
+  test('releasing grants the claim to the queued waiter', () =>
     withHarness({}, async (h) => {
       const connA = addSession(h, { displayName: 'Alice', owner: 'owner-a' });
       const connB = addSession(h, {
@@ -1274,12 +1079,10 @@ describe('BoardService claims', () => {
       await h.board.claim(connA, { resource: 'mesh.ts', threadId: posted.threadId });
       const queued = await h.board.claim(connB, { resource: 'mesh.ts', threadId: posted.threadId });
       assert.equal(queued.status, 'queued');
-      const before = h.transport.posts.length;
-      await h.board.release(connA, { resource: 'mesh.ts' });
-      assert.ok(
-        h.transport.posts.slice(before).some((p) => p.body === '[claim] mesh.ts' && p.threadId === posted.threadId),
-        'expected a [claim] post for the granted waiter',
-      );
+      const released = await h.board.release(connA, { resource: 'mesh.ts' });
+      assert.equal(released.granted.sessionId, connB.sessionId);
+      assert.equal(h.board.status(connB).waitingOn.length, 0);
+      assert.equal(h.board.status(connB).claims.length, 1);
     }));
 });
 
@@ -1370,7 +1173,6 @@ describe('BoardService threads listing', () => {
 describe('BoardService per-call projectId routing', () => {
   test('post, threads, claim and release honour projectId without mutating conn.projectId', () =>
     withHarness({}, async (h) => {
-      upsertProject(h.store, 'proj2', 'forum-2');
       const connA = addSession(h, { displayName: 'Alice', owner: 'owner-a' });
       assert.equal(connA.projectId, 'proj1');
 
@@ -1381,10 +1183,6 @@ describe('BoardService per-call projectId routing', () => {
         body: 'in proj2',
         projectId: 'proj2',
       });
-      const lastCreated2 = h.transport.createdPosts.at(-1);
-      assert.equal(lastCreated2.projectId, 'proj2');
-      assert.equal(lastCreated2.forumChannelId, 'forum-2');
-      assert.equal(lastCreated2.threadId, created2.threadId);
       assert.equal(connA.projectId, 'proj1', 'post must not mutate conn.projectId');
       assert.equal(sessionRow(h.store, connA.sessionId).project_id, 'proj1');
       assert.equal(h.board.thread(created2.threadId).project_id, 'proj2');
@@ -1396,9 +1194,6 @@ describe('BoardService per-call projectId routing', () => {
         title: 'Proj1 thread',
         body: 'in proj1',
       });
-      const lastCreated1 = h.transport.createdPosts.at(-1);
-      assert.equal(lastCreated1.projectId, 'proj1');
-      assert.equal(lastCreated1.forumChannelId, 'forum-1');
       assert.equal(h.board.thread(created1.threadId).project_id, 'proj1');
       assert.equal(connA.projectId, 'proj1');
 
@@ -1407,8 +1202,6 @@ describe('BoardService per-call projectId routing', () => {
         method: 'post',
         params: { type: 'update', title: 'Proj2 via rpc', body: 'rpc proj2', projectId: 'proj2' },
       });
-      assert.equal(h.transport.createdPosts.at(-1).projectId, 'proj2');
-      assert.equal(h.transport.createdPosts.at(-1).forumChannelId, 'forum-2');
       assert.equal(h.board.thread(viaRpc.threadId).project_id, 'proj2');
       assert.equal(connA.projectId, 'proj1');
       assert.equal(sessionRow(h.store, connA.sessionId).project_id, 'proj1');
@@ -1518,7 +1311,7 @@ describe('BoardService per-call projectId routing', () => {
 // ---------------------------------------------------------- close / delete
 
 describe('BoardService thread close', () => {
-  test('close closes in DB, marks members left, sets closed tag, archives and audits', () =>
+  test('close closes in DB, marks members left and audits', () =>
     withHarness({}, async (h) => {
       const connA = addSession(h, { displayName: 'Alice', owner: 'owner-a' });
       const connB = addSession(h, {
@@ -1533,8 +1326,6 @@ describe('BoardService thread close', () => {
         body: 'seed',
       });
       h.board.join(connB, { threadId: created.threadId });
-      h.transport.statusChanges.length = 0;
-      h.transport.archivedThreads.length = 0;
 
       const res = await h.board.handleRpc(connA, {
         method: 'close',
@@ -1555,13 +1346,6 @@ describe('BoardService thread close', () => {
       assert.equal(memberRows.length, 2);
       for (const m of memberRows) assert.notEqual(m.left_at, null, 'all members must be marked left');
 
-      assert.deepEqual(h.transport.statusChanges, [
-        { forumChannelId: 'forum-1', threadId: created.threadId, status: 'closed' },
-      ]);
-      assert.deepEqual(h.transport.archivedThreads, [
-        { threadId: created.threadId, archived: true },
-      ]);
-
       const audits = auditRows(h.store, 'thread:closed');
       assert.equal(audits.length, 1);
       assert.equal(audits[0].actor, 'inst_a');
@@ -1577,9 +1361,6 @@ describe('BoardService thread close', () => {
         title: 'Close no archive',
         body: 'seed',
       });
-      h.transport.archivedThreads.length = 0;
-      h.transport.statusChanges.length = 0;
-
       const res = await h.board.handleRpc(connA, {
         method: 'close',
         params: { threadId: created.threadId, archive: false },
@@ -1588,10 +1369,6 @@ describe('BoardService thread close', () => {
       assert.equal(res.archived, false);
       assert.equal(res.status, 'closed');
       assert.equal(h.board.thread(created.threadId).status, 'closed');
-      assert.deepEqual(h.transport.archivedThreads, []);
-      assert.deepEqual(h.transport.statusChanges, [
-        { forumChannelId: 'forum-1', threadId: created.threadId, status: 'closed' },
-      ]);
       assert.equal(auditRows(h.store, 'thread:closed').length, 1);
     }));
 
@@ -1607,7 +1384,7 @@ describe('BoardService thread close', () => {
 });
 
 describe('BoardService thread delete', () => {
-  test('same owner in a fresh session can delete; cleans Discord and all SQLite rows and audits', () =>
+  test('same owner in a fresh session can delete; cleans all SQLite rows and audits', () =>
     withHarness({}, async (h) => {
       const connA = addSession(h, { displayName: 'Alice', owner: 'owner-1' });
       const connB = addSession(h, {
@@ -1670,9 +1447,8 @@ describe('BoardService thread delete', () => {
       assert.equal(res.ok, true);
       assert.equal(res.threadId, threadId);
       assert.equal(res.projectId, 'proj1');
-      assert.equal(res.discordDeleted, true);
       assert.equal(res.alreadyGone, false);
-      assert.deepEqual(h.transport.deletedThreads, [{ threadId }]);
+      assert.equal('discordDeleted' in res, false);
 
       assert.equal(h.board.thread(threadId), undefined);
       assert.equal(
@@ -1731,7 +1507,6 @@ describe('BoardService thread delete', () => {
         h.store.prepare('SELECT COUNT(*) AS c FROM messages WHERE thread_id = ?').get(threadId).c,
         1,
       );
-      assert.deepEqual(h.transport.deletedThreads, [], 'Discord must not be touched on auth rejection');
       assert.equal(auditRows(h.store, 'thread:deleted').length, 0);
     }));
 
@@ -1758,7 +1533,6 @@ describe('BoardService thread delete', () => {
         /other participants.*force: true/,
       );
       assert.ok(h.board.thread(threadId), 'thread must remain after blocked delete');
-      assert.deepEqual(h.transport.deletedThreads, []);
       assert.equal(auditRows(h.store, 'thread:deleted').length, 0);
 
       const res = await h.board.handleRpc(connA, {
@@ -1766,9 +1540,8 @@ describe('BoardService thread delete', () => {
         params: { threadId, force: true },
       });
       assert.equal(res.ok, true);
-      assert.equal(res.discordDeleted, true);
       assert.equal(res.alreadyGone, false);
-      assert.deepEqual(h.transport.deletedThreads, [{ threadId }]);
+      assert.equal('discordDeleted' in res, false);
       assert.equal(h.board.thread(threadId), undefined);
       assert.equal(
         h.store.prepare('SELECT COUNT(*) AS c FROM messages WHERE thread_id = ?').get(threadId).c,
@@ -1777,9 +1550,8 @@ describe('BoardService thread delete', () => {
       assert.equal(auditRows(h.store, 'thread:deleted').length, 1);
     }));
 
-  test('alreadyGone:true from Discord still purges SQLite cleanly', () =>
+  test('standalone delete reports alreadyGone:false, no discordDeleted, and purges SQLite', () =>
     withHarness({}, async (h) => {
-      h.transport.deleteResult = { deleted: false, alreadyGone: true };
       const connA = addSession(h, { displayName: 'Alice', owner: 'owner-1' });
       const created = await h.board.post(connA, {
         type: 'update',
@@ -1794,9 +1566,8 @@ describe('BoardService thread delete', () => {
         params: { threadId },
       });
       assert.equal(res.ok, true);
-      assert.equal(res.discordDeleted, false);
-      assert.equal(res.alreadyGone, true);
-      assert.deepEqual(h.transport.deletedThreads, [{ threadId }]);
+      assert.equal(res.alreadyGone, false);
+      assert.equal('discordDeleted' in res, false);
       assert.equal(h.board.thread(threadId), undefined);
       assert.equal(
         h.store.prepare('SELECT COUNT(*) AS c FROM messages WHERE thread_id = ?').get(threadId).c,
@@ -1807,49 +1578,6 @@ describe('BoardService thread delete', () => {
         0,
       );
       assert.equal(auditRows(h.store, 'thread:deleted').length, 1);
-    }));
-
-  test('Discord deletion error aborts without deleting SQLite rows', () =>
-    withHarness({}, async (h) => {
-      const err = new Error('Missing Permissions');
-      err.code = 50013;
-      h.transport.deleteError = err;
-      const connA = addSession(h, { displayName: 'Alice', owner: 'owner-1' });
-      const connB = addSession(h, {
-        instanceId: 'inst_b',
-        sessionId: 'ses_b',
-        owner: 'owner-2',
-        displayName: 'Bob',
-      });
-      const created = await h.board.post(connA, {
-        type: 'update',
-        title: 'Keep me',
-        body: 'seed',
-      });
-      const threadId = created.threadId;
-      h.board.join(connB, { threadId });
-      const second = await h.board.post(connA, { threadId, type: 'update', body: 'second' });
-
-      await assert.rejects(
-        () => h.board.handleRpc(connA, { method: 'delete', params: { threadId } }),
-        /Missing Permissions/,
-      );
-
-      assert.deepEqual(h.transport.deletedThreads, [{ threadId }]);
-      assert.ok(h.board.thread(threadId), 'thread row must survive a Discord error');
-      assert.equal(
-        h.store.prepare('SELECT COUNT(*) AS c FROM messages WHERE thread_id = ?').get(threadId).c,
-        2,
-      );
-      assert.ok(
-        h.store.prepare('SELECT COUNT(*) AS c FROM deliveries WHERE message_id = ?').get(second.messageId).c >= 1,
-        'deliveries must survive a Discord error',
-      );
-      assert.equal(
-        h.store.prepare('SELECT COUNT(*) AS c FROM thread_members WHERE thread_id = ?').get(threadId).c,
-        2,
-      );
-      assert.equal(auditRows(h.store, 'thread:deleted').length, 0);
     }));
 
   test('delete requires a threadId and an unknown thread throws', () =>
@@ -1895,7 +1623,7 @@ describe('BoardService real-time WSS push', () => {
       for (const conn of [connA, connB, connC]) conn.sent.length = 0;
 
       const inserted = h.board.insertMessage({
-        discordMessageId: 'msg-push-1',
+        messageId: 'msg-push-1',
         threadId,
         authorKind: 'agent',
         authorId: 'inst_a',
@@ -1935,7 +1663,7 @@ describe('BoardService real-time WSS push', () => {
       // A broadcast fan-out reaches every joined connected session except the sender.
       for (const conn of [connA, connB, connC]) conn.sent.length = 0;
       h.board.insertMessage({
-        discordMessageId: 'msg-push-2',
+        messageId: 'msg-push-2',
         threadId,
         authorKind: 'agent',
         authorId: 'inst_a',
@@ -1962,7 +1690,7 @@ describe('BoardService real-time WSS push', () => {
       assert.deepEqual(messagePushes(connA), [], 'sender excluded from broadcast push too');
     }));
 
-  test('human Discord message in a registered thread pushes immediately to joined connected sessions', () =>
+  test('human message in a registered thread pushes immediately to joined connected sessions', () =>
     withHarness({}, async (h) => {
       const connA = addSession(h, { displayName: 'Alice', owner: 'owner-a' });
       const connB = addSession(h, {
@@ -1987,15 +1715,13 @@ describe('BoardService real-time WSS push', () => {
       // connC is connected but never joins the thread.
       for (const conn of [connA, connB, connC]) conn.sent.length = 0;
 
-      await h.board.onDiscordMessage(
-        makeDiscordMessage({
-          id: 'dm-push-human',
-          content: 'human hello',
-          authorId: 'owner-a',
-          username: 'AliceOwner',
-          threadId,
-        }),
-      );
+      await h.board.postHumanMessage({
+        messageId: 'human-push',
+        body: 'human hello',
+        authorId: 'owner-a',
+        authorName: 'AliceOwner',
+        threadId,
+      });
 
       for (const conn of [connA, connB]) {
         const pushes = messagePushes(conn);
@@ -2003,7 +1729,7 @@ describe('BoardService real-time WSS push', () => {
         assert.equal(pushes[0].type, 'push');
         assert.equal(pushes[0].event, 'message');
         const payload = pushes[0].payload;
-        assert.equal(payload.id, 'dm-push-human');
+        assert.equal(payload.id, 'human-push');
         assert.equal(payload.threadId, threadId);
         assert.equal(payload.body, 'human hello');
         assert.equal(payload.type, 'human');
@@ -2107,11 +1833,7 @@ describe('BoardService messages RPC', () => {
 function makeStandaloneHarness() {
   const store = openStore(':memory:');
   const config = makeConfig({
-    discordToken: '',
-    guildId: '',
-    discordEnabled: false,
     publicRelay: true,
-    projectForums: new Map(),
   });
   const board = new BoardService(config, store);
   return { store, config, board };
@@ -2152,47 +1874,24 @@ function addWsSession(h, workspaceId, overrides = {}) {
   return conn;
 }
 
-describe('createLocalTransport', () => {
-  test('is always ready and every operation is a clean no-op', async () => {
-    const t = createLocalTransport();
-    assert.equal(t.isReady(), true);
-    const created = await t.createForumPost({});
-    assert.match(created.threadId, /^thr_[0-9a-f]{16}$/);
-    assert.match(created.messageId, /^msg_[0-9a-f]{16}$/);
-    assert.match(await t.postToThread({}), /^msg_[0-9a-f]{16}$/);
-    await t.setThreadStatus({});
-    await t.reactToMessage('t', 'm', 'x');
-    await t.archiveThread({});
-    assert.deepEqual(await t.deleteThread({}), { deleted: false, alreadyGone: false });
-    assert.equal(await t.fetchAttachmentBase64('http://x'), undefined);
-    assert.equal(await t.isHumanAllowed({}), false);
-  });
-});
-
 describe('BoardService standalone mode', () => {
-  test('uses the local transport and reports standalone', () =>
+  test('reports standalone', () =>
     withStandalone(({ board }) => {
       assert.equal(board.standalone, true);
-      assert.equal(board.transport.isReady(), true);
     }));
 
-  test('discord-mode service is not standalone', () =>
-    withHarness({}, ({ board }) => {
-      assert.equal(board.standalone, false);
+  test('postHumanMessage into an unknown thread is handled=false', () =>
+    withStandalone(async ({ board }) => {
+      const handled = await board.postHumanMessage({
+        threadId: 'nope',
+        authorId: 'owner-1',
+        authorName: 'Owner',
+        body: 'hello?',
+      });
+      assert.equal(handled, false);
     }));
 
-  test('without discordEnabled a supplied BoardDiscord is ignored', () => {
-    const store = openStore(':memory:');
-    try {
-      const config = makeConfig({ discordEnabled: false });
-      const board = new BoardService(config, store, new BoardDiscord(config, store));
-      assert.equal(board.standalone, true);
-    } finally {
-      store.close();
-    }
-  });
-
-  test('creates threads for arbitrary projectIds with no forum configured', () =>
+  test('creates threads for arbitrary projectIds', () =>
     withStandalone(async (h) => {
       const a = addWsSession(h, 'default', { projectId: 'default' });
       const res = await h.board.post(a, { body: 'hello', type: 'update' });
@@ -2246,10 +1945,10 @@ describe('BoardService standalone mode', () => {
       assert.equal(a.sent.filter((f) => f.event === 'message').length, 0);
     }));
 
-  test('discord mode still rejects a project without a configured forum', () =>
-    withHarness({}, async (h) => {
-      const a = addSession(h, { projectId: 'nope' });
-      await assert.rejects(h.board.post(a, { body: 'x', type: 'update' }), /has no forum configured/);
+  test('post without any projectId throws projectId is required', () =>
+    withStandalone(async (h) => {
+      const a = addWsSession(h, 'default', { projectId: '' });
+      await assert.rejects(h.board.post(a, { body: 'x', type: 'update' }), /projectId is required/);
     }));
 });
 
@@ -2420,14 +2119,32 @@ describe('workspace store helpers and migration', () => {
       const old = new Database(path);
       old.exec(`
         CREATE TABLE peers (instance_id TEXT PRIMARY KEY, owner_discord_id TEXT NOT NULL, display_name TEXT NOT NULL, secret_hash TEXT NOT NULL, created_at INTEGER NOT NULL, revoked_at INTEGER);
+        CREATE TABLE workspaces (workspace_id TEXT PRIMARY KEY, name TEXT NOT NULL, invite_code_hash TEXT NOT NULL UNIQUE, owner_discord_id TEXT, created_at INTEGER NOT NULL);
+        CREATE TABLE messages (discord_message_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, author_kind TEXT NOT NULL, author_id TEXT NOT NULL, type TEXT NOT NULL, created_at INTEGER NOT NULL);
         CREATE TABLE claims (resource TEXT NOT NULL, project_id TEXT NOT NULL, session_id TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY (resource, project_id));
         INSERT INTO peers VALUES ('i1','o','n','h',1,NULL);
+        INSERT INTO workspaces VALUES ('ws_old','Old','h-old','o',1);
+        INSERT INTO messages VALUES ('m-old','t1','agent','i1','update',1);
         INSERT INTO claims VALUES ('r','p','s1',${Date.now() + 60_000});
       `);
       old.close();
       const store = openStore(path);
       try {
         assert.equal(store.prepare('SELECT workspace_id FROM peers').get().workspace_id, 'default');
+        // Renamed columns are backfilled from the legacy columns (kept in place unused).
+        assert.equal(store.prepare('SELECT owner_id FROM peers').get().owner_id, 'o');
+        assert.equal(
+          store.prepare('SELECT owner_id FROM workspaces WHERE workspace_id = ?').get('ws_old').owner_id,
+          'o',
+        );
+        assert.equal(store.prepare('SELECT message_id FROM messages').get().message_id, 'm-old');
+        // New inserts write message_id only; the legacy PK column stays unused.
+        store
+          .prepare(
+            "INSERT INTO messages (message_id, thread_id, author_kind, author_id, type, created_at) VALUES ('m-new','t1','agent','i1','update',2)",
+          )
+          .run();
+        assert.equal(store.prepare('SELECT COUNT(*) c FROM messages').get().c, 2);
         for (const t of ['sessions', 'threads', 'claims']) {
           assert.ok(
             store.prepare(`PRAGMA table_info(${t})`).all().some((c) => c.name === 'workspace_id'),
@@ -2459,6 +2176,7 @@ describe('loadServerConfig standalone', () => {
     'PUBLIC_RELAY',
     'PUBLIC_URL',
     'DISCORD_PROJECT_FORUMS',
+    'HUMAN_ROLE',
     'BOARD_ENV_FILE',
   ];
 
@@ -2477,44 +2195,31 @@ describe('loadServerConfig standalone', () => {
     }
   }
 
-  test('no Discord env boots in standalone mode', () =>
+  test('defaults boot standalone with relay off', () =>
     withEnv({}, () => {
       const cfg = loadServerConfig();
-      assert.equal(cfg.discordEnabled, false);
       assert.equal(cfg.publicRelay, false);
       assert.equal(cfg.publicUrl, undefined);
-      assert.equal(cfg.discordToken, '');
-      assert.equal(cfg.guildId, '');
+      assert.equal(cfg.host, '127.0.0.1');
+      assert.equal(cfg.port, 4320);
     }));
 
-  test('blank Discord env vars count as unset', () =>
-    withEnv({ DISCORD_TOKEN: '  ', DISCORD_GUILD_ID: '' }, () => {
-      assert.equal(loadServerConfig().discordEnabled, false);
-    }));
-
-  test('both vars set enables Discord', () =>
-    withEnv({ DISCORD_TOKEN: 'tok', DISCORD_GUILD_ID: 'g1' }, () => {
-      const cfg = loadServerConfig();
-      assert.equal(cfg.discordEnabled, true);
-      assert.equal(cfg.discordToken, 'tok');
-      assert.equal(cfg.guildId, 'g1');
-    }));
-
-  test('half-configured Discord throws naming the missing var', () => {
-    withEnv({ DISCORD_TOKEN: 'tok' }, () => {
-      assert.throws(() => loadServerConfig(), /DISCORD_GUILD_ID/);
-    });
-    withEnv({ DISCORD_GUILD_ID: 'g1' }, () => {
-      assert.throws(() => loadServerConfig(), /DISCORD_TOKEN/);
-    });
-  });
-
-  test('BOARD_SKIP_DISCORD=1 disables Discord and tolerates a half config', () =>
-    withEnv({ DISCORD_TOKEN: 'tok', DISCORD_GUILD_ID: 'g1', BOARD_SKIP_DISCORD: '1' }, () => {
-      assert.equal(loadServerConfig().discordEnabled, false);
-      delete process.env.DISCORD_GUILD_ID;
-      assert.equal(loadServerConfig().discordEnabled, false);
-    }));
+  test('legacy DISCORD_* env vars are ignored (no validation, half-config tolerated)', () =>
+    withEnv(
+      {
+        DISCORD_TOKEN: 'tok',
+        DISCORD_GUILD_ID: 'g1',
+        BOARD_SKIP_DISCORD: '1',
+        DISCORD_PROJECT_FORUMS: 'not-a-valid-entry',
+        HUMAN_ROLE: 'employee',
+      },
+      () => {
+        const cfg = loadServerConfig();
+        assert.equal(cfg.publicRelay, false);
+        delete process.env.DISCORD_GUILD_ID;
+        assert.equal(loadServerConfig().port, 4320);
+      },
+    ));
 
   test('PUBLIC_RELAY accepts 1/true and PUBLIC_URL is trimmed', () => {
     withEnv({ PUBLIC_RELAY: '1', PUBLIC_URL: ' wss://relay.example.com ' }, () => {

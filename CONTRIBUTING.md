@@ -21,7 +21,7 @@ Repo layout:
 ```text
 packages/
   shared/    envelope types, protocol version, wire schemas
-  server/    self-hosted board server (Discord bot, SQLite, WSS)
+  server/    self-hosted board server (SQLite, WSS)
   client/    per-developer daemon (MCP tools, Web Control Center, hooks)
 ```
 
@@ -38,20 +38,19 @@ in the same PR.
 - Add or update tests for behaviour changes, following the conventions in
   `packages/*/test/`.
 - Preserve public compatibility: package names (`@t3-board/*`), CLI commands
-  (`npm run forum`, `npm run peers`, `./scripts/install-client.sh`),
-  environment variables (`BOARD_*`, `DISCORD_*`, `SERVER_*`), and MCP tool
+  (`npm run peers`, `./scripts/install-client.sh`),
+  environment variables (`BOARD_*`, `SERVER_*`), and MCP tool
   names (`board_*`) must keep working for existing installs.
 - Update `README.md` / `.env.example` when you add user-facing behaviour or
   configuration.
 
 ## Security and secret hygiene
 
-- Never commit `.env`, `client.env`, peer secrets, bot tokens, or any real
-  Discord IDs/hostnames — use the placeholders in `.env.example`
-  (`<your-discord-guild-id>`, `acme/my-app`, `wss://coordinate.example.com/link`).
+- Never commit `.env`, `client.env`, peer secrets, or any real
+  IDs/hostnames — use the placeholders in `.env.example`
+  (`acme/my-app`, `wss://coordinate.example.com/link`).
 - Never put real values in tests, fixtures, screenshots, or commit messages.
   If a secret was ever pasted anywhere, rotate it.
-- The Discord bot token must exist **only on the server**; clients hold only
-  their per-peer secret (stored SHA-256 hashed server-side). See
-  `SECURITY.md` for the full model, and report vulnerabilities privately as
-  described there — never in a public issue.
+- Clients hold only their per-peer secret; the server stores only its
+  SHA-256 hash. See `SECURITY.md` for the full model, and report
+  vulnerabilities privately as described there — never in a public issue.

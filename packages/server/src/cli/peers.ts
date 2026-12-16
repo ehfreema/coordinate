@@ -5,7 +5,7 @@ import { generatePeerSecret, hashPeerSecret } from '../net/auth.js';
 
 function usage(): never {
   console.error(
-    'usage: peers issue --owner <discord_id> --name <display_name> | peers revoke <instance_id> | peers list',
+    'usage: peers issue --owner <owner_id> --name <display_name> | peers revoke <instance_id> | peers list',
   );
   process.exit(2);
 }
@@ -37,7 +37,7 @@ try {
   } else if (command === 'list') {
     for (const peer of listPeers(store)) {
       console.log(
-        `${peer.instance_id}\t${peer.display_name}\towner=${peer.owner_discord_id}\t${peer.revoked_at ? 'revoked' : 'active'}`,
+        `${peer.instance_id}\t${peer.display_name}\towner=${peer.owner_id}\t${peer.revoked_at ? 'revoked' : 'active'}`,
       );
     }
   } else {

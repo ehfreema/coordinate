@@ -38,8 +38,8 @@ const MINT_RATE_LIMIT_MAX: usize = 20;
 const MINT_RATE_LIMIT_WINDOW_MS: u64 = 60 * 60 * 1000;
 
 const CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
-connect-src 'self'; img-src 'self' data: https://avatars.githubusercontent.com https://*.googleusercontent.com \
-https://cdn.discordapp.com; form-action 'self'";
+connect-src 'self'; img-src 'self' data: https://avatars.githubusercontent.com https://*.googleusercontent.com; \
+form-action 'self'";
 
 /// Shared server state.
 pub struct AppState {
@@ -56,8 +56,6 @@ pub struct AppState {
     pub mint_rate_limiter: AuthRateLimiter,
     // Provider base URLs. Fixed at construction (never read from the environment) so only code
     // embedding the server, such as tests pointing at a mock provider, can change them.
-    /// Discord API/website.
-    pub discord_api_base: String,
     /// GitHub consent and token endpoints.
     pub github_web_base: String,
     /// GitHub REST API (`/user`).
@@ -90,7 +88,6 @@ impl AppState {
             relay_rate_limiter: AuthRateLimiter::new(RELAY_RATE_LIMIT_MAX, RELAY_RATE_LIMIT_WINDOW_MS),
             oauth_rate_limiter: AuthRateLimiter::new(OAUTH_RATE_LIMIT_MAX, OAUTH_RATE_LIMIT_WINDOW_MS),
             mint_rate_limiter: AuthRateLimiter::new(MINT_RATE_LIMIT_MAX, MINT_RATE_LIMIT_WINDOW_MS),
-            discord_api_base: "https://discord.com".to_string(),
             github_web_base: "https://github.com".to_string(),
             github_api_base: "https://api.github.com".to_string(),
             google_accounts_base: "https://accounts.google.com".to_string(),
@@ -109,7 +106,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/auth/providers", get(oauth::providers))
         .route("/auth/me", get(oauth::me))
         .route("/auth/logout", post(oauth::logout))
-        .route("/auth/discord/bot", get(oauth::bot_install))
         .route("/auth/{provider}", get(oauth::login))
         .route("/auth/{provider}/callback", get(oauth::callback));
 
@@ -285,7 +281,7 @@ struct IssuedPeer {
 fn issue_peer(
     state: &AppState,
     headers: &HeaderMap,
-    owner_discord_id: &str,
+    owner_id: &str,
     display_name: &str,
     workspace_id: &str,
 ) -> Result<IssuedPeer, Response> {
@@ -293,7 +289,7 @@ fn issue_peer(
     let peer_secret = generate_peer_secret();
     state
         .store
-        .issue_peer(&instance_id, owner_discord_id, display_name, &hash_secret(&peer_secret), workspace_id)
+        .issue_peer(&instance_id, owner_id, display_name, &hash_secret(&peer_secret), workspace_id)
         .map_err(|e| internal_error("issue_peer", e))?;
     Ok(IssuedPeer {
         instance_id,
@@ -309,7 +305,6 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
         "ok": true,
         "mode": "standalone",
         "engine": "rust",
-        "discord": false,
         "publicRelay": state.config.public_relay,
         "oauthEnabled": state.config.oauth_enabled(),
     }))
@@ -371,7 +366,7 @@ async fn create_workspace(
 
     let owner_id = session
         .as_ref()
-        .map(|s| s.discord_user_id.clone())
+        .map(|s| s.user_id.clone())
         .unwrap_or_else(|| format!("owner_{}", random_hex(8)));
 
     let workspace_id = format!("ws_{}", random_hex(8));
@@ -380,7 +375,7 @@ async fn create_workspace(
         &workspace_id,
         &name,
         &hash_secret(&invite_code),
-        session.as_ref().map(|s| s.discord_user_id.as_str()),
+        session.as_ref().map(|s| s.user_id.as_str()),
     ) {
         Ok(w) => w,
         Err(e) => return internal_error("create_workspace", e),
@@ -446,7 +441,7 @@ async fn join_workspace(
         Err(e) => return internal_error("find_workspace_by_invite_code_hash", e),
     };
     let owner_id = session
-        .map(|s| s.discord_user_id)
+        .map(|s| s.user_id)
         .unwrap_or_else(|| format!("owner_{}", random_hex(8)));
     let peer = match issue_peer(&state, &headers, &owner_id, &display_name, &workspace.workspace_id) {
         Ok(p) => p,
@@ -484,11 +479,11 @@ async fn authorize_workspace_access(
         return Err(json_error(StatusCode::FORBIDDEN, "You do not own this workspace"));
     };
     if workspace.github_repo_id.is_some() {
-        let access = github_app::check_access(state, &workspace, &session.discord_user_id).await;
+        let access = github_app::check_access(state, &workspace, &session.user_id).await;
         if !matches!(access, Access::Allowed(_)) {
             return Err(json_error(StatusCode::FORBIDDEN, "You do not have access to this repository"));
         }
-    } else if workspace.owner_discord_id.as_deref() != Some(session.discord_user_id.as_str()) {
+    } else if workspace.owner_id.as_deref() != Some(session.user_id.as_str()) {
         return Err(json_error(StatusCode::FORBIDDEN, "You do not own this workspace"));
     }
     Ok(workspace)
@@ -508,7 +503,7 @@ async fn mint_peer(
     if let Err(r) = oauth::check_same_origin(&headers, &state) {
         return r;
     }
-    if !state.mint_rate_limiter.check_and_record(&session.discord_user_id) {
+    if !state.mint_rate_limiter.check_and_record(&session.user_id) {
         return json_error(StatusCode::TOO_MANY_REQUESTS, "Too many requests, try again later");
     }
     let workspace = match authorize_workspace_access(&state, &session, &workspace_id).await {
@@ -523,12 +518,12 @@ async fn mint_peer(
         Ok(v) => v,
         Err(r) => return r,
     };
-    let peer = match issue_peer(&state, &headers, &session.discord_user_id, &display_name, &workspace.workspace_id) {
+    let peer = match issue_peer(&state, &headers, &session.user_id, &display_name, &workspace.workspace_id) {
         Ok(p) => p,
         Err(r) => return r,
     };
     state.store.audit(
-        &session.discord_user_id,
+        &session.user_id,
         "peer:minted",
         Some(&format!("{} in {}", peer.instance_id, workspace.workspace_id)),
     );
@@ -683,7 +678,7 @@ async fn list_own_peers(
     let peers = match state.store.list_peers_for_workspace(&workspace.workspace_id) {
         Ok(rows) => rows
             .into_iter()
-            .filter(|p| p.owner_discord_id == session.discord_user_id)
+            .filter(|p| p.owner_id == session.user_id)
             .map(|p| {
                 json!({
                     "instanceId": p.instance_id,
@@ -716,7 +711,7 @@ async fn revoke_own_peer(
         Err(e) => return internal_error("get_peer", e),
     };
     let Some(peer) = peer.filter(|p| {
-        p.workspace_id == workspace_id && p.owner_discord_id == session.discord_user_id
+        p.workspace_id == workspace_id && p.owner_id == session.user_id
     }) else {
         return json_error(StatusCode::FORBIDDEN, "You do not own this peer");
     };
@@ -726,7 +721,7 @@ async fn revoke_own_peer(
     };
     if revoked {
         state.store.audit(
-            &session.discord_user_id,
+            &session.user_id,
             "peer:revoked",
             Some(&format!("{} in {}", peer.instance_id, peer.workspace_id)),
         );

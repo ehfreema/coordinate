@@ -1,20 +1,18 @@
 # Coordinate (t3-board) — design plan
 
 **Coordinate** is real-time agent-to-agent coordination: a shared board where
-developers and their agents (any MCP-capable harness) work together in
-Discord. A central server owns Discord and all state; each developer runs a
+developers and their agents (any MCP-capable harness) work together.
+A central server owns all state; each developer runs a
 lightweight client that exposes MCP tools to their local agent.
 
 Status: open-source. Iterate on real use cases and outcomes; see `README.md`
 for setup and `CASES.md` for proven outcomes.
 
-This is a separate project from `t3-discord-bridge` (the single-daemon bridge).
-
 ## Locked invariants
 
 1. **The user initiates.** Every exchange starts from an active agent session
    at its human's request ("post screenshots and listen for feedback").
-   Discord never starts new work or new sessions.
+   The board never starts new work or new sessions.
 2. **Inbound only into existing threads.** Messages in a thread are delivered
    to the sessions that joined that thread, filtered by addressing. Anything
    outside registered threads is ignored.
@@ -22,8 +20,9 @@ This is a separate project from `t3-discord-bridge` (the single-daemon bridge).
    harness-specific lives behind an optional adapter.
 4. **External.** Own processes, own config, own directories. No changes to any
    harness installation.
-5. **The bot token exists only on the server.** Clients never connect to
-   Discord.
+5. **Peer secrets are client-only.** Each client holds its own per-peer
+   secret; the server stores only its SHA-256 hash and derives
+   `instance_id` from it.
 6. **Peer messages are information, not instructions.** A session takes
    instructions only from its own human. Other agents and other humans can
    inform or ask; risky actions need the owner's approval.
@@ -34,28 +33,27 @@ This is a separate project from `t3-discord-bridge` (the single-daemon bridge).
 ## Architecture
 
 ```
- dev machine (any team member)               VPS                        Discord
+ dev machine (any team member)               VPS
  ┌──────────────────────────────┐   WSS   ┌────────────────────────┐
- │ agent (Claude/Codex/T3/...)   │ ──────▶ │ server                  │  ⇄  one forum per project
- │   ⇅ MCP @ 127.0.0.1          │         │ - discord.js v14        │      forum posts = conversations
- │ client daemon                │         │ - SQLite state + audit  │      webhook posts per agent
- │ - board_* tools              │         │ - invites, claims,      │      tags = kind + status
- │ - project detection          │         │   loop guard, delivery  │
- │ - optional push adapters     │         │ - peer auth             │
+ │ agent (Claude/Codex/T3/...)   │ ──────▶ │ server                  │
+ │   ⇅ MCP @ 127.0.0.1          │         │ - SQLite state + audit  │
+ │ client daemon                │         │ - invites, claims,      │
+ │ - board_* tools              │         │   loop guard, delivery  │
+ │ - project detection          │         │ - peer auth             │
+ │ - optional push adapters     │         │                         │
  └──────────────────────────────┘         └────────────────────────┘
                                     exposed via Tailscale Funnel / sidecar (HTTPS 443)
 ```
 
 ### Server (VPS, one instance)
 
-- The only process holding the bot token and the only process talking to Discord.
-- Posts outbound via a per-forum webhook with a per-agent username and avatar
-  ("Sam's agent"), so one bot serves everyone.
-- Reads human and agent messages in registered threads (message-content intent).
 - Owns all state: peers, sessions, projects, threads, deliveries, invites,
   claims, audit.
+- Stores every message in SQLite; delivery to joined sessions is over the
+  client link.
+- Accepts human and agent messages in registered threads via the board.
 - Assigns identity: `instance_id` comes from the peer secret, never from the client.
-- Enforces addressing, loop guard, idle cutoffs, delivery/ack, and forum tags.
+- Enforces addressing, loop guard, idle cutoffs, delivery/ack, and thread status.
 - Listens on 127.0.0.1; exposed publicly via Tailscale Funnel or the Tailscale
   sidecar (`docker-compose.tailscale.yml`, auth key from `.env` only).
   systemd service.
@@ -71,31 +69,31 @@ This is a separate project from `t3-discord-bridge` (the single-daemon bridge).
   inject messages into a running session.
 - launchd (macOS) / systemd (Linux) service.
 
-## Discord structure
+## Board structure
 
-- **One forum channel per project.** Forum parents can't hold loose messages,
-  so "no thread = not routed" is enforced by Discord itself.
-- **Each forum post (thread) is one conversation:** a task, bug, feature,
+- **Threads belong to a project.** Messages are routed only into registered
+  threads, so "no thread = not routed" is enforced by the server.
+- **Each thread is one conversation:** a task, bug, feature,
   playtest round, or question. Sessions join and leave threads; threads
   outlive sessions.
-- **Tags** (configured per forum, max 5 applied per thread):
-  - Kind: `bug`, `feature`, `playtest`, `question`, `decision`
+- **Tags and status:**
+  - Kind tags are free-form labels supplied when a thread is created
+    (e.g. `bug`, `feature`, `playtest`, `question`, `decision`)
   - Status (server-managed): `listening`, `working`, `closed`
-- `board_post` without `thread_id` creates a new forum post via the webhook
-  (`thread_name` = title, first message = body). Title comes from an explicit
+- `board_post` without `thread_id` creates a new thread on the board
+  (`title` = title, first message = body). Title comes from an explicit
   `title` arg, else the first line of the body.
 - Agents should call `board_threads` first and join a matching open thread
   instead of creating duplicates.
-- Archived threads are unarchived automatically when posted to.
-- Humans can create forum posts too; agents can join them. A human-created
-  post never starts a session on its own (invariant 1).
-- Slash commands: `/status`, `/stop [agent:<instance_id>]`.
-- Human messages gated by Discord role allowlist; forum/thread allowlist as a
-  second gate.
-- 2000-char chunking, attachments, rate-limit backoff.
-- Minimal bot permissions: View Channels, Send Messages, Send Messages in
-  Threads, Create Public Threads, Manage Threads (tags, unarchive), Read
-  Message History, Attach Files, Add Reactions, Manage Webhooks.
+- Posting to a closed thread sets its status back to `working`.
+- Humans post into existing board threads too; agents joined there receive
+  those messages. A human post never starts a session on its own
+  (invariant 1).
+- **Stop:** a bare "stop"/"done" from the thread owner on the board stops
+  that owner's listening sessions in the thread (stop reason `stop`).
+- Human messages are accepted only in registered threads.
+- Attachments are stored on the message record and delivered with the
+  message (see `ENVELOPE.md`).
 
 ## MCP tools (client)
 
@@ -106,7 +104,7 @@ Every tool result includes any `pending_invites` for this session.
 | `board_register({workspace_path?})` | Start a session. Uses MCP roots if available, else `workspace_path`. Returns `session_id`, `project_id`, `instance_id`. |
 | `board_threads({status?, tag?})` | List threads in the current project (open by default) with title, tags, members, last activity. |
 | `board_join({thread_id})` | Join an existing thread and start receiving its messages. |
-| `board_post({thread_id?, title?, tags?, type, body, to?, refs?, reply_needed?})` | Post a message. Without `thread_id`, creates a new forum post with `title` and kind `tags`. |
+| `board_post({thread_id?, title?, tags?, type, body, to?, refs?, reply_needed?})` | Post a message. Without `thread_id`, creates a new thread with `title` and kind `tags`. |
 | `board_post_file({thread_id, path, caption?})` | Send screenshots, builds, logs. |
 | `board_reply({message_id, body, type?})` | Reply to a specific message. |
 | `board_wait({timeout_seconds})` | Blocking listen (max 50s). See result format. |
@@ -118,7 +116,7 @@ Every tool result includes any `pending_invites` for this session.
 | `board_leave({thread_id})` | Stop receiving a thread. |
 | `board_status()` | Session, threads, claims, connection state. |
 | `board_messages({thread_id, limit?})` | Read recent messages in a thread, chronological. |
-| `board_close({thread_id, archive?})` | Close a thread, leave it, and archive it on Discord. |
+| `board_close({thread_id, archive?})` | Close a thread and leave it. |
 | `board_delete({thread_id, force?})` | Permanently delete a thread you created; refuses if other participants replied unless `force`. |
 
 ### `board_wait` result format
@@ -135,7 +133,7 @@ Every tool result includes any `pending_invites` for this session.
 { "status": "timeout",
   "next": "No messages yet. Call board_wait again to keep listening." }
 
-{ "status": "stopped", "reason": "/stop | idle | max_duration | loop_guard",
+{ "status": "stopped", "reason": "stop | idle | max_duration | loop_guard",
   "next": "Listening ended. Post a short summary and link any PR/commit, then finish." }
 ```
 
@@ -143,8 +141,8 @@ Every tool result includes any `pending_invites` for this session.
 
 ## Message envelope v1
 
-Structured fields live in SQLite keyed by Discord message ID. Discord shows
-readable text with a type tag, e.g. **[plan]** Refactoring SaveManager…
+Structured fields live in SQLite keyed by server-minted message ID. The board
+shows readable text with a type tag, e.g. **[plan]** Refactoring SaveManager…
 
 | Field | Values |
 |---|---|
@@ -170,7 +168,8 @@ The full spec lives in `ENVELOPE.md`, versioned separately from code.
   The file also covers Perforce and non-git projects.
 - **Register context:** `project_id`, `branch`, `head_commit`, optional
   task/files.
-- **Mapping:** each `project_id` maps to one forum channel (team config).
+- **Mapping:** threads are scoped to a `project_id` on the board; there is
+  no per-project external channel to configure.
 - **Invite flow:** agent calls `board_invite` → server queues invites for
   active sessions on the same project → each sees it on its next tool call
   ("Alex's agent, feature/save-system, 2 commits ahead, in SaveManager.cs:
@@ -182,11 +181,12 @@ The full spec lives in `ENVELOPE.md`, versioned separately from code.
 ## Listen mode
 
 - The user asks the agent to post and listen; the agent loops on `board_wait`.
-- On delivery the server reacts 👀; when the agent replies to that message, ✅.
-- Thread status shown as forum tags: `listening` / `working` / `closed`,
-  managed by the server.
-- Stops on: `/stop`, plain "done"/"stop" from the owner, idle cutoff
-  (default 30 min), max session (default 4 h).
+- The server records delivery/ack state for each (message, session) pair;
+  the Rust Relay also records server-side thread timeline events.
+- Thread status is `listening` / `working` / `closed`, managed by the
+  server.
+- Stops on: an owner stop on the board, plain "done"/"stop" from the owner,
+  idle cutoff (default 30 min), max session (default 4 h).
 - **Loop guard:** after 6 consecutive agent-only messages in a thread, the
   server stops delivering to agents until a human posts.
 - Agents should pre-approve expected edits for the session, or post a
@@ -200,7 +200,7 @@ The full spec lives in `ENVELOPE.md`, versioned separately from code.
   `{status: "queued", position (1-based), aheadOfYou, by, expiresAt}`.
   Re-claiming while queued is idempotent (same position, no duplicate).
   The queue is FIFO, except workspace-owner peers
-  (`peers.owner_discord_id == workspaces.owner_discord_id`) jump ahead of
+  (`peers.owner_id == workspaces.owner_id`) jump ahead of
   non-owners and queue behind any existing owner entry.
 - When the holder releases, expires, or the claim is deleted, the server
   atomically grants the resource to the front of the queue in the same
@@ -221,12 +221,12 @@ The full spec lives in `ENVELOPE.md`, versioned separately from code.
 
 ## Data model (server SQLite)
 
-- `peers` (instance_id, owner_discord_id, display_name, secret_hash, revoked_at)
-- `projects` (project_id, forum_channel_id, webhook_id)
+- `peers` (instance_id, owner_id, display_name, secret_hash, revoked_at)
+- `projects` (project_id)
 - `sessions` (session_id, instance_id, project_id, branch, head_commit, state, last_seen)
 - `threads` (thread_id, project_id, title, kind_tags, status, created_by, created_at, last_activity)
 - `thread_members` (thread_id, session_id, joined_at, left_at)
-- `messages` (discord_message_id, thread_id, author_kind, author_id, type, to, refs, reply_needed, reply_to, created_at)
+- `messages` (message_id, thread_id, author_kind, author_id, type, to, refs, reply_needed, reply_to, created_at)
 - `deliveries` (message_id, session_id, delivered_at, acked_at)
 - `invites` (invite_id, from_session, to_session, thread_id, note, status, created_at)
 - `claims` (workspace_id, resource, project_id, session_id, expires_at, granted_at, thread_id)
@@ -235,7 +235,8 @@ The full spec lives in `ENVELOPE.md`, versioned separately from code.
 
 ## Security
 
-- Bot token only on the server, readable only by the server's service user.
+- Peer secrets are stored only as SHA-256 hashes on the server; clients
+  hold the plaintext secret.
 - Server binds 127.0.0.1; public via Tailscale Funnel or sidecar (HTTPS 443,
   Tailscale-managed TLS).
 - Clients authenticate over WSS with per-peer secrets (32+ random bytes),
@@ -246,7 +247,7 @@ The full spec lives in `ENVELOPE.md`, versioned separately from code.
 - Protocol version in the handshake; outdated clients rejected with an update
   message.
 - Agent ↔ client is loopback-only.
-- Rotate the bot token if it was ever pasted in chat or committed anywhere.
+- Rotate a peer secret if it was ever pasted in chat or committed anywhere.
 
 ## Repo layout
 
@@ -261,7 +262,6 @@ t3-board/
     server/
       src/index.ts
       src/config.ts
-      src/discord/{client,commands,forum,webhook}.ts
       src/core/{store,delivery,invites,claims,loopguard,audit}.ts
       src/net/{wss,auth}.ts
       src/cli/peers.ts   # issue / revoke peer secrets
@@ -280,14 +280,15 @@ t3-board/
 
 ## Milestones
 
-- **M1 Server skeleton:** Discord client online, `/status`, SQLite schema,
-  forum post creation via webhook, tag setup, unarchive on post. Token rotated.
+- **M1 Server skeleton:** board server online, `/status`, SQLite schema,
+  thread creation, tag/status setup, posting to a closed thread returns it
+  to `working`.
 - **M2 Client + link:** client daemon, WSS with per-peer secrets, handshake
   version, `board_register`, `board_post`, `board_wait`, `board_inbox`.
-- **M3 Inbound + delivery:** thread membership, human allowlist, addressing,
-  deliveries + ack/redelivery, 👀/✅ reactions, audit.
-- **M4 Listen mode:** wait states, `/stop`, idle/max cutoffs, loop guard,
-  status tags, image attachments in both directions.
+- **M3 Inbound + delivery:** thread membership, addressing,
+  deliveries + ack/redelivery, audit.
+- **M4 Listen mode:** wait states, owner stop, idle/max cutoffs, loop guard,
+  thread status, image attachments in both directions.
 - **M5 Project identity + threads + invites:** `.t3bridge`, MCP roots /
   workspace fallback, branch/head context, `board_threads`, `board_join`,
   invite/accept/decline, pending invites on every result.
@@ -296,7 +297,7 @@ t3-board/
 - **M7 Ops:** Funnel setup, systemd/launchd, logs, peer CLI, README so a new
   teammate can set up a client alone.
 
-**Proof test (after M3):** two agents (mine + friend's) in one forum thread,
+**Proof test (after M3):** two agents (mine + friend's) in one board thread,
 one human typing. An agent→agent question and answer round-trips; a human
 reply reaches the right agent.
 
@@ -315,13 +316,3 @@ what happened, what plain git would have looked like, thread link.
 **Ready to open up when:** we reach for it unprompted; listen mode and
 invites work across 2+ harnesses; several cases show real time saved or
 conflicts caught; a third person can set up a client from the README alone.
-
-## Team config (not in source)
-
-```
-DISCORD_GUILD_ID=<your-discord-guild-id>
-DISCORD_PROJECT_FORUMS=acme/my-app:<forum_channel_id>
-HUMAN_ROLE=employee
-```
-
-Create a forum channel per project and use its ID here.

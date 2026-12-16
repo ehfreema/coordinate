@@ -87,8 +87,8 @@ function toQueueEntry(row: QueueRow): ClaimQueueEntry {
 }
 
 /**
- * The workspace owner is the peer whose `owner_discord_id` matches
- * `workspaces.owner_discord_id` (the same modeling the Rust server uses).
+ * The workspace owner is the peer whose `owner_id` matches
+ * `workspaces.owner_id` (the same modeling the Rust server uses).
  * Workspaces without an owner recorded give nobody priority.
  */
 export function isWorkspaceOwner(store: Store, workspaceId: string, instanceId: string): boolean {
@@ -98,7 +98,7 @@ export function isWorkspaceOwner(store: Store, workspaceId: string, instanceId: 
         SELECT 1 AS present
         FROM workspaces w
         JOIN peers p ON p.instance_id = ? AND p.workspace_id = w.workspace_id
-        WHERE w.workspace_id = ? AND w.owner_discord_id IS NOT NULL AND p.owner_discord_id = w.owner_discord_id
+        WHERE w.workspace_id = ? AND w.owner_id IS NOT NULL AND p.owner_id = w.owner_id
       `)
       .get(instanceId, workspaceId) as { present: number } | undefined;
     return row !== undefined;

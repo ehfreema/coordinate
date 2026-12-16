@@ -7,7 +7,7 @@ export type Store = Database.Database;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS peers (
   instance_id       TEXT PRIMARY KEY,
-  owner_discord_id  TEXT NOT NULL,
+  owner_id          TEXT NOT NULL,
   display_name      TEXT NOT NULL,
   secret_hash       TEXT NOT NULL,
   created_at        INTEGER NOT NULL,
@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS workspaces (
   workspace_id      TEXT PRIMARY KEY,
   name              TEXT NOT NULL,
   invite_code_hash  TEXT NOT NULL UNIQUE,
-  owner_discord_id  TEXT,
+  owner_id          TEXT,
   created_at        INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_workspaces_invite ON workspaces(invite_code_hash);
@@ -72,7 +72,7 @@ CREATE TABLE IF NOT EXISTS thread_members (
 );
 
 CREATE TABLE IF NOT EXISTS messages (
-  discord_message_id  TEXT PRIMARY KEY,
+  message_id          TEXT PRIMARY KEY,
   thread_id           TEXT NOT NULL,
   author_kind         TEXT NOT NULL,
   author_id           TEXT NOT NULL,
@@ -165,7 +165,10 @@ export function openStore(path: string): Store {
   ensureColumn(db, 'sessions', 'last_activity_at', 'last_activity_at INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'claims', 'granted_at', 'granted_at INTEGER');
   ensureColumn(db, 'claims', 'thread_id', 'thread_id TEXT');
-  ensureColumn(db, 'workspaces', 'owner_discord_id', 'owner_discord_id TEXT');
+  ensureColumn(db, 'peers', 'owner_id', 'owner_id TEXT');
+  ensureColumn(db, 'workspaces', 'owner_id', 'owner_id TEXT');
+  ensureColumn(db, 'messages', 'message_id', 'message_id TEXT');
+  backfillRenamedColumns(db);
   for (const table of ['peers', 'sessions', 'threads', 'claims']) {
     ensureColumn(db, table, 'workspace_id', "workspace_id TEXT NOT NULL DEFAULT 'default'");
   }
@@ -215,47 +218,46 @@ function ensureColumn(store: Store, table: string, column: string, ddl: string):
   }
 }
 
+function hasColumn(store: Store, table: string, column: string): boolean {
+  const columns = store.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+  return columns.some((c) => c.name === column);
+}
+
+/**
+ * Legacy DBs still carry owner_discord_id / discord_message_id columns.
+ * They stay in place unused; copy their values into the renamed columns.
+ * (On legacy messages tables the old column remains the PRIMARY KEY, but
+ * SQLite permits NULLs there, so new inserts write message_id only; the
+ * unique index below enforces message_id integrity on those DBs.)
+ */
+function backfillRenamedColumns(db: Store): void {
+  if (hasColumn(db, 'peers', 'owner_discord_id')) {
+    db.exec(
+      'UPDATE peers SET owner_id = owner_discord_id WHERE owner_id IS NULL AND owner_discord_id IS NOT NULL',
+    );
+  }
+  if (hasColumn(db, 'workspaces', 'owner_discord_id')) {
+    db.exec(
+      'UPDATE workspaces SET owner_id = owner_discord_id WHERE owner_id IS NULL AND owner_discord_id IS NOT NULL',
+    );
+  }
+  if (hasColumn(db, 'messages', 'discord_message_id')) {
+    db.exec(
+      'UPDATE messages SET message_id = discord_message_id WHERE message_id IS NULL AND discord_message_id IS NOT NULL',
+    );
+    db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_message_id ON messages(message_id)');
+  }
+}
+
 export function audit(store: Store, actor: string, action: string, detail?: string): void {
   store
     .prepare('INSERT INTO audit (ts, actor, action, detail) VALUES (?, ?, ?, ?)')
     .run(Date.now(), actor, action, detail ?? null);
 }
 
-export function upsertProject(store: Store, projectId: string, forumChannelId: string): void {
-  store
-    .prepare(`
-      INSERT INTO projects (project_id, forum_channel_id, created_at)
-      VALUES (?, ?, ?)
-      ON CONFLICT(project_id) DO UPDATE SET forum_channel_id = excluded.forum_channel_id
-    `)
-    .run(projectId, forumChannelId, Date.now());
-}
-
-export function getProject(store: Store, projectId: string):
-  | { project_id: string; forum_channel_id: string; webhook_id: string | null; webhook_token: string | null }
-  | undefined {
-  return store
-    .prepare('SELECT project_id, forum_channel_id, webhook_id, webhook_token FROM projects WHERE project_id = ?')
-    .get(projectId) as
-    | { project_id: string; forum_channel_id: string; webhook_id: string | null; webhook_token: string | null }
-    | undefined;
-}
-
-export function saveWebhook(store: Store, projectId: string, webhookId: string, webhookToken: string): void {
-  store
-    .prepare('UPDATE projects SET webhook_id = ?, webhook_token = ? WHERE project_id = ?')
-    .run(webhookId, webhookToken, projectId);
-}
-
-export function listProjects(store: Store): { project_id: string; forum_channel_id: string }[] {
-  return store
-    .prepare('SELECT project_id, forum_channel_id FROM projects ORDER BY project_id')
-    .all() as { project_id: string; forum_channel_id: string }[];
-}
-
 export interface PeerRow {
   instance_id: string;
-  owner_discord_id: string;
+  owner_id: string;
   display_name: string;
   secret_hash: string;
   created_at: number;
@@ -266,24 +268,24 @@ export interface PeerRow {
 export function issuePeer(
   store: Store,
   instanceId: string,
-  ownerDiscordId: string,
+  ownerId: string,
   displayName: string,
   secretHash: string,
   workspaceId = 'default',
 ): void {
   store
     .prepare(`
-      INSERT INTO peers (instance_id, owner_discord_id, display_name, secret_hash, created_at, workspace_id)
+      INSERT INTO peers (instance_id, owner_id, display_name, secret_hash, created_at, workspace_id)
       VALUES (?, ?, ?, ?, ?, ?)
     `)
-    .run(instanceId, ownerDiscordId, displayName, secretHash, Date.now(), workspaceId);
+    .run(instanceId, ownerId, displayName, secretHash, Date.now(), workspaceId);
 }
 
 export interface WorkspaceRow {
   workspace_id: string;
   name: string;
   invite_code_hash: string;
-  owner_discord_id: string | null;
+  owner_id: string | null;
   created_at: number;
 }
 
@@ -292,16 +294,16 @@ export function createWorkspace(
   workspaceId: string,
   name: string,
   inviteCodeHash: string,
-  ownerDiscordId?: string | null,
+  ownerId?: string | null,
 ): WorkspaceRow {
   const createdAt = Date.now();
-  const owner = ownerDiscordId ?? null;
+  const owner = ownerId ?? null;
   // Legacy DBs opened before this column existed get it via ensureColumn in
   // openStore, which runs before any createWorkspace call.
   store
-    .prepare('INSERT INTO workspaces (workspace_id, name, invite_code_hash, owner_discord_id, created_at) VALUES (?, ?, ?, ?, ?)')
+    .prepare('INSERT INTO workspaces (workspace_id, name, invite_code_hash, owner_id, created_at) VALUES (?, ?, ?, ?, ?)')
     .run(workspaceId, name, inviteCodeHash, owner, createdAt);
-  return { workspace_id: workspaceId, name, invite_code_hash: inviteCodeHash, owner_discord_id: owner, created_at: createdAt };
+  return { workspace_id: workspaceId, name, invite_code_hash: inviteCodeHash, owner_id: owner, created_at: createdAt };
 }
 
 export function findWorkspaceByInviteCodeHash(store: Store, inviteCodeHash: string): WorkspaceRow | undefined {

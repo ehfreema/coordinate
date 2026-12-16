@@ -8,7 +8,7 @@
 #
 # Run it behind the Tailscale sidecar (see docker-compose.tailscale.yml):
 #
-#   cp .env.example .env        # fill DISCORD_TOKEN, TAILSCALE_AUTHKEY, ...
+#   cp .env.example .env        # fill TAILSCALE_AUTHKEY, ...
 #   docker compose -f docker-compose.tailscale.yml up -d --build
 #
 # The server binds 127.0.0.1 inside the sidecar network namespace; Tailscale
