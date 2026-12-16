@@ -1783,9 +1783,19 @@ export async function startMcpServer(options: StartMcpServerOptions): Promise<Mc
   });
 
   await new Promise<void>((resolve, reject) => {
-    const onError = (err: Error): void => {
+    const onError = (err: Error & { code?: string }): void => {
       httpServer.off('listening', onListening);
       clearInterval(keepaliveTimer);
+      if (err.code === 'EADDRINUSE') {
+        reject(
+          new Error(
+            `Port ${options.port} is already in use on 127.0.0.1. ` +
+              `Is the Coordinate client already running? Pick another port with --port <n> ` +
+              `(setup) or BOARD_CLIENT_PORT=<n> in client.env, then restart.`,
+          ),
+        );
+        return;
+      }
       reject(err);
     };
     const onListening = (): void => {

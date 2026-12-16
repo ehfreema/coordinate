@@ -76,7 +76,7 @@ const HELP_TEXT = [
   'Options:',
   `  --url <wss://...>   Server URL (e.g. wss://coordinate.example.com/link${DEFAULT_SERVER_URL ? `, default: ${DEFAULT_SERVER_URL}` : ''})`,
   '  --secret <secret>   Peer secret issued by the admin (prompted if omitted; never printed)',
-  '  --port <4321>       Local MCP/GUI port (default: 4321, 1-65535)',
+  '  --port <4321>       Optional: local MCP/GUI port if 4321 is busy (default: 4321)',
   '  --project <id>      Optional BOARD_PROJECT_ID override (auto-detected if omitted)',
   '  --no-service        Only write client.env; do not install/start the OS service',
   '  --no-open           Do not open the Web GUI in the default browser',
@@ -618,7 +618,10 @@ async function main(): Promise<void> {
       }
     }
 
-    // Local MCP/GUI port (flag, else prompt with the default).
+    // Local MCP/GUI port: never prompt for it. Normal users should never
+    // have to choose a port — default to 4321 silently; power users can
+    // still pass --port (or BOARD_CLIENT_PORT in the env file). If 4321 is
+    // busy, the daemon bind error will tell them to re-run with --port.
     if (options.port !== undefined) {
       const normalized = normalizePort(options.port);
       if (normalized === null) {
@@ -627,16 +630,8 @@ async function main(): Promise<void> {
         );
       }
       port = normalized;
-    } else if (rl) {
-      for (;;) {
-        const raw = await ask(`Local MCP/GUI port [${DEFAULT_PORT}]: `);
-        const normalized = normalizePort(raw.trim() || String(DEFAULT_PORT));
-        if (normalized !== null) {
-          port = normalized;
-          break;
-        }
-        console.error('Port must be an integer between 1 and 65535 — try again.');
-      }
+    } else {
+      port = DEFAULT_PORT;
     }
 
     if (options.project !== undefined && !projectId) {
