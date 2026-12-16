@@ -1512,6 +1512,14 @@ async fn relay_usage_and_resume_endpoints() {
     let other = seed_session(&srv, "github:99", "github");
     assert_eq!(other.send(other.get(&usage_url)).await.status(), 403);
 
+    // An agent peer cannot unpause its own thread over wire RPC: the method
+    // is no longer registered, so the socket layer rejects it as unknown.
+    let agent_err = p1.rpc("resume_thread", json!({"threadId": tid})).await.unwrap_err();
+    assert!(agent_err.contains("\"UNKNOWN_METHOD\""), "{agent_err}");
+    assert!(agent_err.contains("Unknown method resume_thread"), "{agent_err}");
+    let usage: Value = owner.send(owner.get(&usage_url)).await.json().await.unwrap();
+    assert_eq!(usage["pausedThreads"].as_array().unwrap().len(), 1, "{usage}");
+
     let resume_url = srv.url(&format!("/api/workspaces/{ws}/threads/{tid}/resume"));
     let evil = owner.post_raw(&resume_url).header("origin", "https://evil.example");
     assert_eq!(owner.send(evil).await.status(), 403, "cross-origin resume");

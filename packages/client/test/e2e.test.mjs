@@ -511,7 +511,10 @@ describe('e2e: MCP tools over real Link connections', () => {
     assert.equal(statusB.pendingInvites.length, 1);
     assert.equal(statusB.pendingInvites[0].inviteId, inviteId);
     assert.equal(statusB.pendingInvites[0].threadId, threadId);
-    assert.equal(statusB.pendingInvites[0].note, 'please join');
+    // Invite notes are peer text: board_status frames them like message bodies.
+    assert.ok(statusB.pendingInvites[0].note.startsWith('<teammate_message'));
+    assert.match(statusB.pendingInvites[0].note, /\nplease join\n<\/teammate_message>$/);
+    assert.equal(statusB.pendingInvites[0].note.match(/<\/teammate_message>/g).length, 1);
 
     const accepted = toolJson(await callTool(portB, 'board_accept', { inviteId }));
     assert.equal(accepted.ok, true);
@@ -952,19 +955,17 @@ describe('e2e: per-call project routing (mock link)', () => {
       assert.equal(call.method, 'delete');
       assert.ok(!('force' in call.params));
 
-      // /api/thread/resume: 400 without a threadId, then forwards resume_thread.
+      // /api/thread/resume is human-only and never forwarded over the agent link.
       before = link.calls.length;
       res = await postJson('/api/thread/resume', {});
-      assert.equal(res.status, 400);
-      assert.deepEqual(await res.json(), { error: 'threadId is required' });
+      assert.equal(res.status, 403);
+      assert.deepEqual(await res.json(), { error: 'Resuming a paused thread is human-only' });
       assert.equal(link.calls.length, before);
 
       res = await postJson('/api/thread/resume', { threadId: 't-paused' });
-      assert.equal(res.status, 200);
-      await res.json();
-      call = link.calls.at(-1);
-      assert.equal(call.method, 'resume_thread');
-      assert.deepEqual(call.params, { threadId: 't-paused' });
+      assert.equal(res.status, 403);
+      assert.deepEqual(await res.json(), { error: 'Resuming a paused thread is human-only' });
+      assert.equal(link.calls.length, before);
 
       // Agents cannot resume themselves: no MCP tool for it.
       const listed = await mcpRequest(port, 'tools/list', {});

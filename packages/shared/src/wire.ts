@@ -23,7 +23,6 @@ export const RPC_METHODS = [
   'decline',
   'claim',
   'release',
-  'resume_thread',
   'timeline',
 ] as const;
 export type RpcMethod = (typeof RPC_METHODS)[number];

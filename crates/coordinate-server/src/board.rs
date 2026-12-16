@@ -1829,8 +1829,10 @@ impl BoardService {
         Ok(was_paused)
     }
 
-    /// Resume RPC / relay-page resume: clears a runaway pause for a thread in
-    /// `workspace_id` and pushes a notice to the workspace.
+    /// Authenticated HTTP (Control Center / relay-page) resume: clears a
+    /// runaway pause for a thread in `workspace_id` and pushes a notice to
+    /// the workspace. There is deliberately no wire-RPC equivalent, so an
+    /// agent cannot unpause its own thread.
     pub fn resume_thread_for_workspace(&self, workspace_id: &str, thread_id: &str) -> Result<Value, String> {
         let db = self.store.lock();
         let run = || -> Res<Value> {
@@ -2217,7 +2219,6 @@ impl BoardService {
             "decline" => self.decline(db, conn, p),
             "claim" => self.claim(db, conn, p),
             "release" => self.release(db, conn, p),
-            "resume_thread" => self.resume_thread_rpc(db, conn, p),
             other => fail(format!("method {other} is not implemented yet")),
         }
     }
@@ -2818,47 +2819,6 @@ impl BoardService {
             sync_thread_status(db, thread_id, "closed")?;
         }
         Ok(json!({"ok": true}))
-    }
-
-    /// Human resume path (also exposed as the `board_resume_thread` MCP tool
-    /// and the Control Center / relay-page buttons): clears a runaway pause.
-    fn resume_thread_rpc(&self, db: &Connection, conn: &Arc<PeerConn>, p: &Map<String, Value>) -> Res<Value> {
-        upsert_session(db, conn, false)?;
-        let thread_id = str_param(p, "threadId").map(str::trim).unwrap_or("");
-        if thread_id.is_empty() {
-            return fail("threadId is required");
-        }
-        let ws = workspace_id_for(conn);
-        let thread = get_thread(db, thread_id, &ws)?
-            .ok_or_else(|| BoardError::new(format!("unknown thread {thread_id}")))?;
-        let resumed = self.resume_paused_thread_db(db, &thread)?;
-        audit(db, &conn.instance_id, "thread_paused:resumed", Some(thread_id));
-        if resumed {
-            let name = username_for(db, &conn.instance_id)?;
-            let _ = record_thread_event(
-                db,
-                thread_id,
-                "resume",
-                "agent",
-                &conn.instance_id,
-                &name,
-                Some(&conn.session_id),
-                None,
-                None,
-                json!({}),
-                now_ms(),
-            );
-        }
-        self.notify_workspace(
-            &ws,
-            json!({
-                "code": "THREAD_RESUMED",
-                "kind": "THREAD_RESUMED",
-                "threadId": thread_id,
-                "message": "Thread resumed by a human.",
-            }),
-        );
-        Ok(json!({"ok": true, "threadId": thread_id, "paused": false, "resumed": resumed}))
     }
 
     fn close_thread(&self, db: &Connection, conn: &Arc<PeerConn>, p: &Map<String, Value>) -> Res<Value> {
@@ -4078,16 +4038,26 @@ mod tests {
         assert_eq!(st["threads"][0]["paused"], true);
         assert!(st["threads"][0]["pausedAt"].is_number());
         assert_eq!(st["threads"][0]["agentMessagesLastHour"], 4);
-        // Resume (human path) clears the pause and reactivates sessions.
-        let r = h.ok(&a, "resume_thread", json!({"threadId": tid})).await;
+        // Agents cannot resume their own thread: the wire RPC is removed, so
+        // dispatch falls through to the not-implemented error (over a real
+        // socket the `is_rpc_method` gate rejects it earlier as
+        // UNKNOWN_METHOD) and the thread stays paused.
+        assert_eq!(
+            h.err(&a, "resume_thread", json!({"threadId": tid})).await,
+            "method resume_thread is not implemented yet"
+        );
+        assert_eq!(h.count("SELECT COUNT(*) FROM threads WHERE paused_at IS NOT NULL"), 1);
+        assert_eq!(h.count("SELECT COUNT(*) FROM sessions WHERE state = 'stopped' AND stop_reason = 'thread_paused'"), 2);
+        // Human resume (the board entry point behind the authenticated HTTP
+        // resume endpoint) clears the pause and reactivates sessions.
+        let r = h.svc.resume_thread_for_workspace("ws1", &tid).unwrap();
         assert_eq!(r["paused"], false);
         assert_eq!(r["resumed"], true);
         assert_eq!(h.count("SELECT COUNT(*) FROM threads WHERE paused_at IS NOT NULL"), 0);
         assert_eq!(h.count("SELECT COUNT(*) FROM sessions WHERE state = 'stopped'"), 0);
         // Idempotent: resuming again reports nothing resumed.
-        assert_eq!(h.ok(&a, "resume_thread", json!({"threadId": tid})).await["resumed"], false);
-        assert_eq!(h.err(&a, "resume_thread", json!({})).await, "threadId is required");
-        assert_eq!(h.err(&a, "resume_thread", json!({"threadId": "zzz"})).await, "unknown thread zzz");
+        assert_eq!(h.svc.resume_thread_for_workspace("ws1", &tid).unwrap()["resumed"], false);
+        assert_eq!(h.svc.resume_thread_for_workspace("ws1", "zzz").unwrap_err(), "unknown thread zzz");
         // Posting works again and pre-resume messages do not instantly re-pause.
         h.ok(&a, "post", json!({"threadId": tid, "type": "fyi", "body": "back"})).await;
         assert_eq!(h.count("SELECT COUNT(*) FROM threads WHERE paused_at IS NOT NULL"), 0);
@@ -4594,7 +4564,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn all_21_methods_are_dispatched() {
+    async fn all_20_methods_are_dispatched() {
         // Every method in RPC_METHODS must be handled (never "not implemented").
         let h = Harness::new();
         let a = h.peer("a", "ws1", "p", &[]);
@@ -4606,6 +4576,6 @@ mod tests {
                 assert!(!e.contains("not implemented"), "{method}: {e}");
             }
         }
-        assert_eq!(crate::wire::RPC_METHODS.len(), 21);
+        assert_eq!(crate::wire::RPC_METHODS.len(), 20);
     }
 }

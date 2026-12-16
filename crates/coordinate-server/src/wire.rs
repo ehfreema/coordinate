@@ -16,10 +16,10 @@ pub const MESSAGE_TYPES: [&str; 10] = [
     "human",
 ];
 
-pub const RPC_METHODS: [&str; 21] = [
+pub const RPC_METHODS: [&str; 20] = [
     "register", "post", "post_file", "reply", "wait", "inbox", "ack", "status", "threads",
     "messages", "join", "leave", "close", "delete", "invite", "accept", "decline", "claim",
-    "release", "resume_thread", "timeline",
+    "release", "timeline",
 ];
 
 pub const NEXT_MESSAGE: &str = "Act on this, post an update, board_ack it, then call board_wait again.";
@@ -223,7 +223,10 @@ mod tests {
             MESSAGE_TYPES,
             ["question", "plan", "handoff", "claim", "decision", "feedback", "update", "blocker", "fyi", "human"]
         );
-        assert_eq!(RPC_METHODS.len(), 21);
+        assert_eq!(RPC_METHODS.len(), 20);
+        // Agents must not unpause their own runaway thread: resume is only
+        // via a human post or the authenticated HTTP resume endpoint.
+        assert!(!is_rpc_method("resume_thread"));
         assert_eq!(codes::ROOM_BUDGET, "ROOM_BUDGET");
         assert_eq!(codes::THREAD_PAUSED, "THREAD_PAUSED");
         assert_eq!(NEXT_MESSAGE, "Act on this, post an update, board_ack it, then call board_wait again.");

@@ -205,11 +205,69 @@ function noteMutedDrop(options: StartMcpServerOptions, context?: ServerContext):
 }
 
 function jsonResult(value: unknown): CallToolResult {
-  return { content: [{ type: 'text', text: JSON.stringify(value ?? null, null, 2) }] };
+  // The server attaches pendingInvites to every object RPC result, so invite
+  // framing must also run here — not only in formatBoardContent — to cover
+  // tools like board_status/board_threads/board_accept that use jsonResult.
+  const framed = isRecord(value) ? frameTopLevelInviteNotes(value) : value;
+  return { content: [{ type: 'text', text: JSON.stringify(framed ?? null, null, 2) }] };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+const INVITE_NOTE_KEYS = ['pendingInvites', 'invites'] as const;
+
+/**
+ * Whether a note already is the output of formatUntrustedBlock. That helper
+ * is NOT idempotent: a second pass runs the first block through
+ * sanitizePeerText, which replaces its tags with `[blocked tag]`, and wraps
+ * it again. A legitimately framed note starts with the block prefix and
+ * carries exactly one opening and one closing tag (the sanitiser guarantees
+ * no forged tags survive inside), so require that whole shape — a peer note
+ * that merely starts with a forged prefix must still be framed.
+ */
+function isFramedInviteNote(note: string): boolean {
+  const shapes: ReadonlyArray<readonly [string, string]> = [
+    ['<teammate_message', '</teammate_message>'],
+    ['<owner_message', '</owner_message>'],
+  ];
+  return shapes.some(
+    ([open, close]) =>
+      note.startsWith(open) &&
+      note.endsWith(close) &&
+      note.split(open).length === 2 &&
+      note.split(close).length === 2,
+  );
+}
+
+/**
+ * Frame one invite's peer-written `note`, mirroring the hooks endpoint: the
+ * author is `fromName`, then `inviterName`, then `from.name`. Non-record
+ * invites and non-string/missing notes pass through unchanged, as do notes
+ * that are already framed.
+ */
+function frameInviteNote(invite: unknown): unknown {
+  if (!isRecord(invite) || typeof invite.note !== 'string' || isFramedInviteNote(invite.note)) {
+    return invite;
+  }
+  const from =
+    (typeof invite.fromName === 'string' && invite.fromName) ||
+    (typeof invite.inviterName === 'string' && invite.inviterName) ||
+    (isRecord(invite.from) && typeof invite.from.name === 'string' ? invite.from.name : undefined);
+  return { ...invite, note: formatUntrustedBlock(invite.note, { from }) };
+}
+
+/** Copy of a result with any top-level pendingInvites/invites notes framed. */
+function frameTopLevelInviteNotes(result: Record<string, unknown>): Record<string, unknown> {
+  let copy: Record<string, unknown> | undefined;
+  for (const key of INVITE_NOTE_KEYS) {
+    const invites = result[key];
+    if (!Array.isArray(invites)) continue;
+    copy ??= { ...result };
+    copy[key] = invites.map(frameInviteNote);
+  }
+  return copy ?? result;
 }
 
 /**
@@ -235,10 +293,11 @@ function sanitizeAttachments(attachments: unknown, imageBlocks: ImageContent[]):
 
 /**
  * Format a board RPC result as MCP content: lean JSON text (image payloads
- * stripped, peer bodies wrapped in untrusted blocks) followed by one image
- * block per image/* attachment. Handles the `wait` shape
- * (`result.message.attachments`) and the `inbox`/`messages` shape
- * (`result.messages[i].attachments`).
+ * stripped, peer bodies and invite notes wrapped in untrusted blocks)
+ * followed by one image block per image/* attachment. Handles the `wait`
+ * shape (`result.message.attachments`), the `inbox`/`messages` shape
+ * (`result.messages[i].attachments`), and top-level `pendingInvites` /
+ * `invites` arrays (invite `note` fields framed like message bodies).
  */
 export function formatBoardContent(result: unknown): CallToolResult {
   const imageBlocks: ImageContent[] = [];
@@ -262,7 +321,7 @@ export function formatBoardContent(result: unknown): CallToolResult {
           : message,
       );
     }
-    sanitized = copy;
+    sanitized = frameTopLevelInviteNotes(copy);
   }
 
   return {
@@ -1372,21 +1431,7 @@ async function handleApiRequest(
       sendJson(res, 200, {
         count: messages.length + invites.length,
         messages: messages.map((m) => (isRecord(m) ? frameMessageBody(m) : m)),
-        invites: invites.map((invite) =>
-          isRecord(invite) && typeof invite.note === 'string'
-            ? {
-                ...invite,
-                note: formatUntrustedBlock(invite.note, {
-                  from:
-                    (typeof invite.fromName === 'string' && invite.fromName) ||
-                    (typeof invite.inviterName === 'string' && invite.inviterName) ||
-                    (isRecord(invite.from) && typeof invite.from.name === 'string'
-                      ? invite.from.name
-                      : undefined),
-                }),
-              }
-            : invite,
-        ),
+        invites: invites.map(frameInviteNote),
         formatted: parts.join('\n\n'),
         ...(mutedDroppedHere > 0 ? { mutedDropped: mutedDroppedHere } : {}),
       });
@@ -1461,14 +1506,11 @@ async function handleApiRequest(
       break;
     }
     case '/api/thread/resume': {
-      const threadId = requireString('threadId');
-      if (!threadId) {
-        sendJson(res, 400, { error: 'threadId is required' });
-        return;
-      }
-      method = 'resume_thread';
-      params = { threadId };
-      break;
+      // Thread resume is human-only (Control Center / relay page, which call
+      // the relay's authenticated HTTP resume). The local daemon must not
+      // forward it over the agent link.
+      sendJson(res, 403, { error: 'Resuming a paused thread is human-only' });
+      return;
     }
     case '/api/thread/delete': {
       const threadId = requireString('threadId');

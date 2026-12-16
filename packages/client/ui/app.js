@@ -1042,11 +1042,16 @@ function renderThreads(threads) {
     actionGroup.appendChild(joinBtn);
 
     if (thread.paused) {
-      const resumeBtn = el('button', 'btn btn-primary btn-small', 'Resume');
+      const resumeBtn = el(
+        'button',
+        'btn btn-primary btn-small',
+        'Resume paused thread',
+      );
       resumeBtn.type = 'button';
+      resumeBtn.title = 'Only a relay workspace owner can resume (relay page, signed in)';
       resumeBtn.addEventListener('click', (event) => {
         event.stopPropagation();
-        resumeThread(thread, resumeBtn);
+        toast('Only a relay workspace owner can resume a paused thread — use the relay page while signed in.', 'error');
       });
       actionGroup.appendChild(resumeBtn);
     }
