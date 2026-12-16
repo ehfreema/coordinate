@@ -17,7 +17,7 @@ import {
  *   start     -> dist/index.js (daemon, foreground)
  *   hook      -> dist/cli/hook.js (spawned; hooks call this or hook.js)
  *   status    -> GET /api/state on the local daemon
- *   uninstall -> remove launchd/systemd service + stable runtime copies
+ *   uninstall -> remove the OS service (launchd/systemd/logon task) + runtime copies
  */
 
 const HELP_TEXT = [

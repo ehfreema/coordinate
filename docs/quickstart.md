@@ -36,6 +36,8 @@ Run the one-line command for your machine. Each person gets their own peer secre
 npx -y coordinate-agent@latest setup --url wss://relay.example.com/link --secret <peer-secret>
 ```
 
+The relay's connect card hands out a command that installs the exact client build that relay ships (`npx -y https://<relay>/client/coordinate-agent.tgz setup …`), so you never wait on a package release.
+
 (On Windows, run it in PowerShell or `cmd`. The clone-based `curl …/install.sh` installer still works as a fallback.)
 
 It:
