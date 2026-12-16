@@ -1025,7 +1025,9 @@ async function main(): Promise<void> {
   );
   console.log('');
 
-  if (!options.noOpen) {
+  // Open the Control Center only when this machine's client is the one
+  // answering; otherwise the window would show someone else's install.
+  if (!options.noOpen && (verified || (result.reachable && !wrongInstance))) {
     openBrowser(`http://127.0.0.1:${port}/`);
   }
 }
