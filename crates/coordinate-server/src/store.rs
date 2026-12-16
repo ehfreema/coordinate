@@ -1016,6 +1016,32 @@ impl Store {
         Ok(ids)
     }
 
+    /// Every known GitHub workspace (repo id + installation), for collaborator discovery:
+    /// a user can reach a private repo owned by someone else without that repo's
+    /// installation appearing in their own `/user/installations` listing.
+    pub fn list_known_github_workspaces(&self) -> rusqlite::Result<Vec<WorkspaceRow>> {
+        let db = self.lock();
+        let mut stmt = db.prepare(
+            "SELECT * FROM workspaces WHERE github_repo_id IS NOT NULL ORDER BY github_full_name COLLATE NOCASE, workspace_id",
+        )?;
+        let rows = stmt.query_map([], workspace_from_row)?.collect();
+        rows
+    }
+
+    /// Inserts or refreshes one membership without touching the user's other
+    /// memberships (used when collaborator discovery grants access to a repo
+    /// whose installation the user's own listing cannot surface).
+    pub fn upsert_member(&self, workspace_id: &str, user_id: &str, permission: &str) -> rusqlite::Result<()> {
+        self.lock().execute(
+            "INSERT INTO workspace_members (workspace_id, user_id, permission, checked_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(workspace_id, user_id) DO UPDATE SET
+               permission = excluded.permission, checked_at = excluded.checked_at, last_attempt = NULL",
+            params![workspace_id, user_id, permission, now_ms()],
+        )?;
+        Ok(())
+    }
+
     /// GitHub workspaces `user_id` belongs to, with permission and last confirmation, by repository name.
     pub fn list_github_workspaces_for_user(&self, user_id: &str) -> rusqlite::Result<Vec<(WorkspaceRow, String, i64)>> {
         let db = self.lock();

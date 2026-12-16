@@ -436,12 +436,63 @@ pub async fn sync_user(state: &AppState, user_id: &str, user_token: &str) -> Res
         }
     }
 
+    discover_collaborator_grants(state, user_id, &mut grants, &seen, &mut complete).await;
+
     let outcome = state.store.sync_github_memberships(user_id, &grants, complete).map_err(|e| format!("store: {e}"))?;
     state.board.kick_peers(&outcome.revoked_instances, codes::ACCESS_REVOKED, "Repository access removed");
     for workspace_id in &outcome.removed_workspaces {
         state.store.audit(user_id, "github:member-removed", Some(workspace_id));
     }
     Ok(SyncReport { repos: grants.len(), removed: outcome.removed_workspaces.len(), complete })
+}
+
+/// Re-verifies known GitHub workspaces the installer's own listing cannot surface.
+///
+/// `/user/installations` only returns installations on accounts the user owns or
+/// administers, so a private repo owned by someone else — where the user is merely
+/// a collaborator — is invisible there even when the App is installed on it. For
+/// every known workspace not already granted, ask GitHub (through that repo's
+/// installation token) whether this user is a collaborator; a Member verdict
+/// becomes a grant. Unknown/Gone verdicts never add or revoke anything here, and
+/// any discovery failure makes the listing incomplete so nothing is removed.
+async fn discover_collaborator_grants(
+    state: &AppState,
+    user_id: &str,
+    grants: &mut Vec<RepoGrant>,
+    seen: &HashSet<i64>,
+    complete: &mut bool,
+) {
+    let Ok(known) = state.store.list_known_github_workspaces() else {
+        *complete = false;
+        return;
+    };
+    if user_id.strip_prefix("github:").and_then(|n| n.parse::<u64>().ok()).is_none() {
+        return;
+    }
+    let _permit = match tokio::time::timeout(state.github.check_wait, state.github.checks.acquire()).await {
+        Ok(Ok(permit)) => permit,
+        _ => {
+            *complete = false;
+            return;
+        }
+    };
+    for workspace in known {
+        let Some(repo_id) = workspace.github_repo_id else { continue };
+        if seen.contains(&repo_id) || grants.len() >= MAX_REPOS_PER_SYNC {
+            continue;
+        }
+        match verify_member(state, &workspace, user_id).await {
+            Verdict::Member(permission) => {
+                let Some(full_name) = workspace.github_full_name.clone() else { continue };
+                let Some(installation_id) = workspace.github_installation_id else { continue };
+                grants.push(RepoGrant { repo_id, installation_id, full_name, permission });
+            }
+            Verdict::Denied => {}
+            Verdict::WorkspaceGone | Verdict::Unknown => {
+                *complete = false;
+            }
+        }
+    }
 }
 
 // ------------------------------------------------------- installation token
@@ -742,6 +793,24 @@ pub async fn check_access(state: &AppState, workspace: &WorkspaceRow, user_id: &
 /// seeing the repository after a bounded time, and nobody's repositories vanish just because there
 /// are more than [`ME_RECHECK_LIMIT`] of them.
 pub async fn visible_workspaces(state: &AppState, user_id: &str) -> Vec<(WorkspaceRow, String)> {
+    // A collaborator on someone else's private repo never enters this user's
+    // installation listing, so no membership row exists yet to list. Probe
+    // known GitHub workspaces the user is not a member of once per call
+    // (bounded by the verification semaphore); a Member verdict creates the
+    // membership, so the repo appears without needing a fresh login sync.
+    match state.store.list_known_github_workspaces() {
+        Ok(known) => {
+            for workspace in known {
+                if state.store.get_member(&workspace.workspace_id, user_id).ok().flatten().is_some() {
+                    continue;
+                }
+                if let Verdict::Member(permission) = verify_member(state, &workspace, user_id).await {
+                    let _ = state.store.upsert_member(&workspace.workspace_id, user_id, &permission);
+                }
+            }
+        }
+        Err(e) => tracing::warn!("collaborator discovery list: {e}"),
+    }
     let rows = state.store.list_github_workspaces_for_user(user_id).unwrap_or_default();
     let now = now_ms();
     let mut stale: Vec<usize> = (0..rows.len()).filter(|&i| now - rows[i].2 >= FRESH_MS).collect();

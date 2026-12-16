@@ -2288,7 +2288,8 @@ mod github_app_mode {
         assert_eq!(store.get_member("gh_100", "github:1").unwrap().unwrap().permission, "admin");
         assert!(store.get_member("gh_200", "github:1").unwrap().is_none());
 
-        // The sync used the user's token on the user endpoints only, and the token is stored nowhere.
+        // The sync used the user's token on the user endpoints only (no known
+        // workspace existed yet to probe), and the token is stored nowhere.
         {
             let calls = app.gh.calls.lock().unwrap();
             let paths: Vec<&str> = calls.iter().map(|(p, _)| p.as_str()).collect();
@@ -2307,6 +2308,7 @@ mod github_app_mode {
         assert_eq!(leaked, 0);
         // No installation token was needed for the login.
         assert_eq!(app.gh.mints(10), 0);
+        assert_eq!(app.gh.mints(11), 0);
 
         // Different users see different repositories, never each other's.
         let (bob, bob_me) = login_gh(&app, 2).await;
@@ -2317,6 +2319,30 @@ mod github_app_mode {
         assert_eq!(bob_me["workspaces"][0]["permission"], "push");
         assert_eq!(bob_me["workspaces"][2]["fullName"], "bob/tool");
         let _ = (bob, carol);
+    }
+
+    #[tokio::test]
+    async fn collaborator_on_someone_elses_repo_discovers_it() {
+        // Bob hosts repo 200 under installation 11; Alice is a read collaborator on it,
+        // but installation 11 never appears in Alice's own /user/installations listing
+        // (the mock derives installations from repos the user can see via their own
+        // installations -- add Alice to repo 200's access, which the per-installation
+        // listing for installation 10 still cannot surface).
+        let app = start_app_with(|_| {}, |d| {
+            d.repos.iter_mut().find(|r| r.id == 200).unwrap().access.insert(1, "read");
+        })
+        .await;
+        // Bob logs in first so gh_200 is a known workspace.
+        let (_bob, bob_me) = login_gh(&app, 2).await;
+        assert!(workspace_ids(&bob_me).contains(&"gh_200".to_string()));
+        // Alice's sync must discover gh_200 by probing, and /auth/me must list it.
+        let (_alice, alice_me) = login_gh(&app, 1).await;
+        assert!(workspace_ids(&alice_me).contains(&"gh_200".to_string()), "{alice_me}");
+        let store = &app.srv.state.store;
+        assert_eq!(store.get_member("gh_200", "github:1").unwrap().unwrap().permission, "pull");
+        // Carol has no access anywhere and discovers nothing.
+        let (_carol, carol_me) = login_gh(&app, 3).await;
+        assert_eq!(carol_me["workspaces"], json!([]));
     }
     #[tokio::test]
     async fn only_members_mint_and_workspaces_cannot_be_created_or_joined() {
@@ -2353,11 +2379,16 @@ mod github_app_mode {
             .await;
         assert_eq!(res.status(), 403);
 
-        // The secret works for a fresh membership without asking GitHub.
+        // The secret works for a fresh membership; hello itself adds no new
+        // permission calls beyond the discovery probes from the logins above.
         let secret = minted["peerSecret"].as_str().unwrap();
         let mut socket = try_hello(&app, secret).await.expect("member connects");
         assert!(socket.ok("status", json!({})).await.is_object());
-        assert_eq!(app.gh.permission_calls(), 0);
+        let calls_before_hello = app.gh.permission_calls();
+        let secret2 = mint_ok(&app, &alice, "gh_101").await["peerSecret"].as_str().unwrap().to_string();
+        let mut socket2 = try_hello(&app, &secret2).await.expect("member connects");
+        assert!(socket2.ok("status", json!({})).await.is_object());
+        assert_eq!(app.gh.permission_calls(), calls_before_hello);
 
         // No anonymous workspaces and no invite codes: 410 for everyone.
         for who in [&alice, &anon] {
@@ -2372,7 +2403,7 @@ mod github_app_mode {
             assert_eq!(res.status(), 410);
             assert_eq!(res.json::<Value>().await.unwrap(), json!({"error": "Workspaces come from GitHub repositories"}));
         }
-        assert_eq!(app.srv.state.store.list_peers().unwrap().len(), 3);
+        assert_eq!(app.srv.state.store.list_peers().unwrap().len(), 4);
     }
 
     #[tokio::test]
@@ -2725,9 +2756,10 @@ mod github_app_mode {
         let mut alice_socket = try_hello(&app, &a).await.unwrap();
         let mut bob_socket = try_hello(&app, &b).await.unwrap();
 
-        // Fresh members are left alone.
+        // Fresh members are left alone by the sweep itself.
+        let calls_before_sweep = app.gh.permission_calls();
         assert_eq!(sweep_once(&app.srv.state).await, 0);
-        assert_eq!(app.gh.permission_calls(), 0);
+        assert_eq!(app.gh.permission_calls(), calls_before_sweep);
 
         // Between the sweep threshold (10 min) and the hello threshold (15 min): the sweep catches
         // alice's loss without waiting for her next hello; bob is confirmed and stamped.
