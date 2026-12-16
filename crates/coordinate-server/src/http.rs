@@ -26,6 +26,8 @@ use crate::{oauth, ws};
 
 const RELAY_HTML: &str = include_str!("../assets/relay.html");
 const INSTALL_SH: &str = include_str!("../assets/install.sh");
+/// Path the connect card hands to `npx -y`: the client build this relay ships.
+const CLIENT_TARBALL_ROUTE: &str = "/client/coordinate-agent.tgz";
 const MAX_NAME_LENGTH: usize = 64;
 const MAX_INVITE_CODE_LENGTH: usize = 128;
 const MAX_BODY_BYTES: usize = 16 * 1024;
@@ -114,6 +116,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             .route("/", get(index))
             .route("/index.html", get(index))
             .route("/install.sh", get(install_script))
+            .route(CLIENT_TARBALL_ROUTE, get(client_tarball))
             .route("/api/workspaces", post(create_workspace))
             .route("/api/workspaces/join", post(join_workspace))
             .route("/api/workspaces/{workspace_id}/peers", get(list_own_peers).post(mint_peer))
@@ -310,6 +313,16 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
     }))
 }
 
+/// Packaged client this relay serves, if any. Deploying `coordinate-agent.tgz`
+/// next to the database makes the connect card hand out exactly the build the
+/// relay was tested with, with no npm publish (and no 2FA prompt) in between.
+fn client_tarball_path() -> std::path::PathBuf {
+    match std::env::var("CLIENT_TARBALL_PATH") {
+        Ok(value) if !value.trim().is_empty() => std::path::PathBuf::from(value),
+        _ => std::path::PathBuf::from("/data/client/coordinate-agent.tgz"),
+    }
+}
+
 async fn index() -> Response {
     let headers: [(HeaderName, HeaderValue); 5] = [
         (header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8")),
@@ -318,7 +331,28 @@ async fn index() -> Response {
         (header::REFERRER_POLICY, HeaderValue::from_static("no-referrer")),
         (header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP)),
     ];
-    (StatusCode::OK, headers, RELAY_HTML).into_response()
+    let tarball = if client_tarball_path().is_file() { CLIENT_TARBALL_ROUTE } else { "" };
+    let html = RELAY_HTML.replace("__CLIENT_TARBALL__", tarball);
+    (StatusCode::OK, headers, html).into_response()
+}
+
+async fn client_tarball() -> Response {
+    let path = client_tarball_path();
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => {
+            let headers: [(HeaderName, HeaderValue); 4] = [
+                (header::CONTENT_TYPE, HeaderValue::from_static("application/gzip")),
+                (
+                    header::CONTENT_DISPOSITION,
+                    HeaderValue::from_static("attachment; filename=\"coordinate-agent.tgz\""),
+                ),
+                (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+                (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+            ];
+            (StatusCode::OK, headers, bytes).into_response()
+        }
+        Err(_) => json_error(StatusCode::NOT_FOUND, "this relay serves no packaged client"),
+    }
 }
 
 async fn install_script() -> Response {

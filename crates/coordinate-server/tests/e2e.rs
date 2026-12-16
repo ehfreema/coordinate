@@ -273,6 +273,41 @@ async fn install_script_is_served_by_public_relay() {
 }
 
 #[tokio::test]
+async fn relay_serves_its_own_client_tarball_and_points_the_card_at_it() {
+    let dir = std::env::temp_dir().join(format!("coordinate-tarball-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("coordinate-agent.tgz");
+    std::fs::write(&file, b"fake-tarball-bytes").unwrap();
+    // SAFETY: tests in this binary read the variable only through these
+    // requests; the value is a unique path owned by this test.
+    unsafe { std::env::set_var("CLIENT_TARBALL_PATH", &file) };
+
+    let srv = start().await;
+    let html = http().get(srv.url("/")).send().await.unwrap().text().await.unwrap();
+    assert!(
+        html.contains(r#"window.__COORDINATE_CLIENT_TARBALL__ = "/client/coordinate-agent.tgz";"#),
+        "card should point at the relay-hosted tarball"
+    );
+    assert!(!html.contains("__CLIENT_TARBALL__"), "placeholder must be substituted");
+
+    let res = http().get(srv.url("/client/coordinate-agent.tgz")).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.headers()["content-type"], "application/gzip");
+    assert_eq!(res.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(res.bytes().await.unwrap().as_ref(), b"fake-tarball-bytes");
+
+    unsafe { std::env::remove_var("CLIENT_TARBALL_PATH") };
+    let empty = http().get(srv.url("/client/coordinate-agent.tgz")).send().await.unwrap();
+    assert_eq!(empty.status(), 404);
+    let html = http().get(srv.url("/")).send().await.unwrap().text().await.unwrap();
+    assert!(
+        html.contains(r#"window.__COORDINATE_CLIENT_TARBALL__ = "";"#),
+        "no tarball means the card falls back to npm"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn relay_page_has_install_command_and_invite_links_without_html_sinks() {
     let srv = start().await;
     let html = http().get(srv.url("/")).send().await.unwrap().text().await.unwrap();

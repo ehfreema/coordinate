@@ -295,6 +295,9 @@ footer a:hover { text-decoration: underline; }
 </footer>
 
 <script>
+// Filled in by the relay: the path of a client tarball it hosts, or "" when
+// it serves none (then the connect card falls back to the npm package).
+window.__COORDINATE_CLIENT_TARBALL__ = "__CLIENT_TARBALL__";
 (function () {
   'use strict';
 
@@ -378,7 +381,11 @@ footer a:hover { text-decoration: underline; }
   function credsNodes(d) {
     var url = d.serverUrl || (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/link';
     var origin = relayOrigin(url);
-    var install = 'npx -y coordinate-agent@latest setup --url ' + shq(url) + ' --secret ' + shq(d.peerSecret);
+    // Prefer the build this relay actually runs: it serves the matching client
+    // tarball, so a new version needs no npm publish (and no 2FA step) first.
+    var tarball = window.__COORDINATE_CLIENT_TARBALL__ || '';
+    var spec = tarball ? origin + tarball : 'coordinate-agent@latest';
+    var install = 'npx -y ' + shq(spec) + ' setup --url ' + shq(url) + ' --secret ' + shq(d.peerSecret);
     var fallback = 'curl -fsSL ' + shq(origin + '/install.sh') + ' | sh -s -- --url ' + shq(url) + ' --secret ' + shq(d.peerSecret);
     var nodes = [];
     if (d.name) nodes.push(el('div', { class: 'row' }, [el('strong', { text: d.name }), d.workspaceId ? el('span', { class: 'muted', text: d.workspaceId }) : null]));
