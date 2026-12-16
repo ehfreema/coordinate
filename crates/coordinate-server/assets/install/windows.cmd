@@ -65,7 +65,9 @@ echo.
 "%NODEEXE%" "%ROOT%\package\dist\cli\main.js" connect --relay "%RELAY%"
 if errorlevel 1 (
   echo.
-  echo   Setup did not finish. You can retry by running this file again.
+  echo   Setup did not finish. The reason is printed above.
+  echo   If another Coordinate client is already running, quit it from its
+  echo   Control Center and run this file again.
   echo.
   pause
   exit /b 1

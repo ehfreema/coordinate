@@ -13,8 +13,10 @@ BIN="${HOME}/.local/share/coordinate/bin"
 say() { printf '%s\n' "$*"; }
 fail() {
   say ""
-  say "Something went wrong: $*"
-  say "You can still connect with the terminal command shown on the website."
+  say "Setup did not finish: $*"
+  say "The reason is printed above."
+  say "If another Coordinate client is already running on this computer, quit it"
+  say "from its Control Center and run this file again."
   say ""
   read -r -p "Press Return to close." _ || true
   exit 1

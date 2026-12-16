@@ -11,7 +11,7 @@ ROOT="${HOME}/.local/share/coordinate/app"
 BIN="${HOME}/.local/share/coordinate/bin"
 
 say() { printf '%s\n' "$*"; }
-fail() { say ""; say "Something went wrong: $*"; say "You can still connect with the terminal command on the website."; exit 1; }
+fail() { say ""; say "Setup did not finish: $*"; say "The reason is printed above."; say "If another Coordinate client is already running, quit it and run this again."; exit 1; }
 
 say ""
 say "  Coordinate"

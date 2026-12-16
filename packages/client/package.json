@@ -1,6 +1,6 @@
 {
   "name": "coordinate-agent",
-  "version": "0.1.2",
+  "version": "0.1.6",
   "description": "Coordinate client daemon: local MCP bridge for agent-to-agent coordination",
   "license": "MIT",
   "repository": {

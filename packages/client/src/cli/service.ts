@@ -82,6 +82,29 @@ export function launchAgentPlistPath(home: string): string {
   return join(home, 'Library', 'LaunchAgents', `${LAUNCHD_LABEL}.plist`);
 }
 
+/**
+ * Whether `coordinate setup` may boot out the currently loaded launchd job.
+ *
+ * Every install on a machine shares one label, so a second copy (a test run in
+ * a temporary HOME, a stale tree) would otherwise stop the client the person is
+ * actually using. Take over only when the loaded job belongs to this install,
+ * or when it exists but is not running.
+ */
+export function mayTakeOverLaunchdJob(input: {
+  loadedPath: string;
+  plistPath: string;
+  running: boolean;
+}): { takeOver: boolean; reason?: string } {
+  const { loadedPath, plistPath, running } = input;
+  if (!loadedPath) return { takeOver: true };
+  if (loadedPath === plistPath) return { takeOver: true };
+  if (!running) return { takeOver: true };
+  return {
+    takeOver: false,
+    reason: `Coordinate is already running from ${loadedPath}`,
+  };
+}
+
 export function systemdUnitPath(home: string): string {
   return join(home, '.config', 'systemd', 'user', `${SYSTEMD_UNIT}.service`);
 }

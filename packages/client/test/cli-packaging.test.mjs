@@ -19,6 +19,7 @@ import {
   buildSystemdUnit,
   ensureStableRuntime,
   launchAgentPlistPath,
+  mayTakeOverLaunchdJob,
   runtimeBaseDir,
   systemdUnitPath,
   uninstallService,
@@ -94,6 +95,43 @@ describe('systemd unit generation', () => {
       envFile: ENV_FILE,
     });
     assert.match(unit, /^ExecStart="\/opt\/my node\/node" "\/home\/a b\/runtime\/dist\/index\.js"$/m);
+  });
+});
+
+describe('launchd takeover', () => {
+  test('updates the job it owns', () => {
+    const path = launchAgentPlistPath('/home/u');
+    assert.deepEqual(mayTakeOverLaunchdJob({ loadedPath: path, plistPath: path, running: true }), {
+      takeOver: true,
+    });
+  });
+
+  test('never stops a different install that is running', () => {
+    const verdict = mayTakeOverLaunchdJob({
+      loadedPath: '/tmp/other-install/Library/LaunchAgents/com.t3.bridge-client.plist',
+      plistPath: launchAgentPlistPath('/home/u'),
+      running: true,
+    });
+    assert.equal(verdict.takeOver, false);
+    assert.match(verdict.reason, /already running from \/tmp\/other-install/);
+  });
+
+  test('takes over a loaded job that is not running', () => {
+    assert.deepEqual(
+      mayTakeOverLaunchdJob({
+        loadedPath: '/tmp/stale/com.t3.bridge-client.plist',
+        plistPath: launchAgentPlistPath('/home/u'),
+        running: false,
+      }),
+      { takeOver: true },
+    );
+  });
+
+  test('takes over when nothing is loaded', () => {
+    assert.deepEqual(
+      mayTakeOverLaunchdJob({ loadedPath: '', plistPath: launchAgentPlistPath('/home/u'), running: false }),
+      { takeOver: true },
+    );
   });
 });
 

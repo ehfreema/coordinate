@@ -16,6 +16,7 @@ import {
   buildWindowsRunnerCmd,
   ensureStableRuntime,
   launchAgentPlistPath,
+  mayTakeOverLaunchdJob,
   systemdUnitPath,
   windowsRunnerPaths,
   LAUNCHD_LABEL,
@@ -514,6 +515,25 @@ async function installLaunchdService(args: {
   const uid = getuid ? getuid.call(process) : 0;
 
   const target = `gui/${uid}/${LAUNCHD_LABEL}`;
+
+  // Never steal the label from another install. A second copy (a test run, a
+  // per-user HOME, a stale tree) shares the label; booting it out would stop
+  // the client the person is actually using. Only take over when the loaded
+  // job belongs to this install, or when it exists but is not running.
+  const loaded = await runCapture('launchctl', ['print', target], 3_000);
+  if (loaded.status === 'ok') {
+    const verdict = mayTakeOverLaunchdJob({
+      loadedPath: /^\s*path = (.+)$/m.exec(loaded.output)?.[1]?.trim() ?? '',
+      plistPath,
+      running: /^\s*state = running$/m.test(loaded.output),
+    });
+    if (!verdict.takeOver) {
+      console.log(`${verdict.reason}; leaving it alone.`);
+      console.log('Stop that copy first if you meant to replace it.');
+      return;
+    }
+  }
+
   try {
     await runCommand('launchctl', ['bootout', target], { quiet: true });
   } catch {
@@ -863,6 +883,10 @@ async function main(): Promise<void> {
   }
   const manualStart = manualStartCommand(envFile, nodeBin, clientEntry);
 
+  // Install + start the OS service (unless skipped). `serviceReady` records
+  // that we asked the OS to run *this* copy, so a daemon on the port that
+  // belongs to something else is reported as a failure, not a success.
+  let serviceReady = false;
   // Install + start the OS service (unless skipped).
   if (options.noService) {
     console.log('--no-service: skipping OS service installation.');
@@ -870,6 +894,7 @@ async function main(): Promise<void> {
   } else if (process.platform === 'darwin') {
     try {
       await installLaunchdService({ nodeBin, clientEntry, workingDir, envFile });
+      serviceReady = true;
     } catch (error) {
       console.log(
         `Warning: could not install the launchd agent (${error instanceof Error ? error.message : String(error)}).`,
@@ -880,6 +905,7 @@ async function main(): Promise<void> {
   } else if (process.platform === 'linux') {
     try {
       await installSystemdService({ nodeBin, clientEntry, workingDir, envFile });
+      serviceReady = true;
     } catch (error) {
       console.log(
         `Warning: could not install the systemd user unit (${error instanceof Error ? error.message : String(error)}).`,
@@ -895,6 +921,7 @@ async function main(): Promise<void> {
         workingDir,
         envFile,
       });
+      serviceReady = true;
     } catch (error) {
       console.log(
         `Warning: could not register the Windows logon task (${error instanceof Error ? error.message : String(error)}).`,
@@ -913,23 +940,45 @@ async function main(): Promise<void> {
     `Waiting up to ${POLL_TIMEOUT_MS / 1000}s for the client daemon at http://127.0.0.1:${port}/api/state ...`,
   );
   const result = await pollState(port);
-  if (expectedInstanceId && result.instanceId && result.instanceId !== expectedInstanceId) {
+  const wrongInstance =
+    serviceReady &&
+    !!expectedInstanceId &&
+    !!result.instanceId &&
+    result.instanceId !== expectedInstanceId;
+  // Only wire agents once this machine's own client is answering: pointing a
+  // harness at a port that belongs to something else rewrites configs for a
+  // client the person cannot reach.
+  let verified = false;
+  if (wrongInstance) {
+    // Another Coordinate client answered on this port. Nothing here started,
+    // and saying "done" would be a lie: exit nonzero so installers can stop.
+    console.log('');
+    console.log('Could not start Coordinate on this machine.');
     console.log(
-      `Port ${port} is already used by another client (${result.instanceId}), so this machine could not be verified.`,
+      `Another Coordinate client (${result.instanceId}) is already using port ${port}.`,
     );
-    console.log(`Close that client, or re-run with --port 4322.`);
+    console.log('It is still running and was left untouched.');
+    console.log(
+      'To switch this computer to this install, stop the old copy first, then run this again.',
+    );
+    console.log(`To run both, give this one its own port: --port ${port + 1}`);
+    process.exitCode = 1;
   } else if (result.connected && result.instanceId) {
     console.log(`Connected as ${result.instanceId}.`);
+    verified = true;
   } else if (result.connected) {
     console.log('Client daemon connected.');
+    verified = true;
   } else if (result.reachable) {
     console.log(
       `Client daemon is reachable at http://127.0.0.1:${port}/ but not connected yet. Check the logs (${logHint(envFile)}).`,
     );
+    if (serviceReady) process.exitCode = 1;
   } else {
     console.log(
       `Client daemon not reachable yet at http://127.0.0.1:${port}/. Check the logs (${logHint(envFile)}) and that the service is running.`,
     );
+    if (serviceReady) process.exitCode = 1;
   }
 
   const mcpUrl = `http://127.0.0.1:${port}/mcp`;
@@ -938,6 +987,9 @@ async function main(): Promise<void> {
     console.log('--no-wire: skipping automatic MCP registration.');
     console.log(`  Claude Code: claude mcp add --transport http --scope user t3-board ${mcpUrl}`);
     console.log(`  Codex:       codex mcp add t3-board --url ${mcpUrl}`);
+  } else if (!verified) {
+    console.log('Skipping agent setup: the client is not running on this machine yet.');
+    console.log('Once it is running, run "coordinate setup" again to finish agent setup.');
   } else {
     await wireHarnesses({
       mcpUrl,
