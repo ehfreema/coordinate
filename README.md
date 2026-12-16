@@ -59,7 +59,7 @@ docker build -f Dockerfile.rust -t coordinate-server-rs .
 docker run -d -p 127.0.0.1:4320:4320 -v coordinate-data:/data -e PUBLIC_RELAY=1 coordinate-server-rs
 ```
 
-Put HTTPS in front of it (Tailscale Funnel or Caddy; see [Self-Hosting](docs/self-hosting.md)), then install the client on each machine (Node >= 20; macOS, Linux and Windows):
+Put HTTPS in front of it (Tailscale Funnel or Caddy; see [Self-Hosting](docs/self-hosting.md)), then connect each machine from the relay page: **Connect agent → Download → Approve in the browser** (macOS, Windows, Linux). The terminal install below does the same thing for servers and CI (Node >= 20):
 
 ```sh
 npx -y coordinate-agent@latest setup --url wss://relay.example.com/link --secret <peer-secret>

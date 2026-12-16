@@ -113,6 +113,24 @@ input {
 input::placeholder { color: var(--muted); }
 input:focus { border-color: var(--accent-2); }
 .err { color: var(--bad); font-size: 13px; min-height: 0; }
+.ok { color: #34d399; font-size: 14px; font-weight: 600; }
+a.btn.install {
+  display: block; text-align: center; padding: 14px 18px; font-size: 16px; font-weight: 700;
+  text-decoration: none; border-radius: 12px;
+  background: linear-gradient(135deg, var(--accent), #8b5cf6); color: var(--accent-ink);
+  border: 1px solid var(--accent-2);
+}
+a.btn.install:hover { filter: brightness(1.06); }
+.device-code {
+  font-family: var(--mono); font-size: 30px; font-weight: 700; letter-spacing: .14em;
+  padding: 14px 18px; border: 1px solid var(--accent-2); border-radius: 12px;
+  background: color-mix(in srgb, var(--accent) 10%, var(--panel)); user-select: all; text-align: center;
+}
+select {
+  font: inherit; font-weight: 400; color: var(--text); background: var(--code-bg);
+  border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; width: 100%;
+}
+#device-body { display: grid; gap: 14px; }
 .creds { display: grid; gap: 14px; margin-top: 18px; padding-top: 18px; border-top: 1px solid var(--line); }
 .field { display: grid; gap: 6px; }
 .field .head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; font-weight: 600; }
@@ -242,6 +260,21 @@ footer a:hover { text-decoration: underline; }
     </svg>
   </section>
 
+  <section class="card hidden" id="device-card">
+    <h2>Connect this app</h2>
+    <p class="muted" style="margin-top:0">Your Coordinate app is asking to connect. Approve the code below to finish.</p>
+    <div class="device-code" id="device-code"></div>
+    <div id="device-body">
+      <label>Repository / workspace
+        <select id="device-ws"></select>
+      </label>
+      <div class="err" id="device-err"></div>
+      <button type="button" class="primary" id="device-approve">Approve this app</button>
+    </div>
+    <div class="ok hidden" id="device-done">Approved. You can close this tab — the app is connecting now.</div>
+    <div class="err hidden" id="device-signin">Sign in above first, then approve the code.</div>
+  </section>
+
   <section class="card hidden" id="account">
     <div class="providers" id="account-out"></div>
     <div class="row between" id="account-in">
@@ -298,6 +331,8 @@ footer a:hover { text-decoration: underline; }
 // Filled in by the relay: the path of a client tarball it hosts, or "" when
 // it serves none (then the connect card falls back to the npm package).
 window.__COORDINATE_CLIENT_TARBALL__ = "__CLIENT_TARBALL__";
+// Installers this relay hosts, keyed by platform ("macos" | "windows" | "linux").
+window.__DOWNLOADS__ = __DOWNLOADS_JSON__;
 (function () {
   'use strict';
 
@@ -378,9 +413,21 @@ window.__COORDINATE_CLIENT_TARBALL__ = "__CLIENT_TARBALL__";
   // Shell-quote only when needed (URLs and URL-safe base64 secrets pass through bare).
   function shq(v) { return /^[A-Za-z0-9_@%+=:,.\/-]+$/.test(v) ? v : "'" + v.replace(/'/g, "'\\''") + "'"; }
 
+  function detectOS() {
+    var ua = (navigator.userAgent || '') + ' ' + (navigator.platform || '');
+    if (/Mac|iPhone|iPad/.test(ua)) return 'macos';
+    if (/Win/.test(ua)) return 'windows';
+    if (/Linux|X11/.test(ua)) return 'linux';
+    return '';
+  }
+  var OS_LABEL = { macos: 'macOS', windows: 'Windows', linux: 'Linux' };
+
   function credsNodes(d) {
     var url = d.serverUrl || (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/link';
     var origin = relayOrigin(url);
+    var downloads = window.__DOWNLOADS__ || {};
+    var os = detectOS();
+    var primary = downloads[os] || downloads.windows || downloads.macos || downloads.linux || '';
     // Prefer the build this relay actually runs: it serves the matching client
     // tarball, so a new version needs no npm publish (and no 2FA step) first.
     var tarball = window.__COORDINATE_CLIENT_TARBALL__ || '';
@@ -392,11 +439,31 @@ window.__COORDINATE_CLIENT_TARBALL__ = "__CLIENT_TARBALL__";
     if (d.inviteCode) {
       nodes.push(field('Team Invite Link', origin + '/#join=' + encodeURIComponent(d.inviteCode), { prominent: true, copyLabel: 'Copy Invite Link' }));
     }
-    nodes.push(el('div', { class: 'muted', text: '1. Copy this command and run it in a terminal.' }));
-    nodes.push(field('Run this', install, { prominent: true, warn: 'Shown once', wrap: true, copyLabel: 'Copy command' }));
-    nodes.push(el('div', { class: 'muted', text: '2. Open your agent in your repo folder.' }));
-    nodes.push(el('div', { class: 'muted', text: '3. Tell your agent: "Register on the board, list threads, and wait for replies."' }));
+
+    if (primary) {
+      var label = OS_LABEL[os] || OS_LABEL[Object.keys(downloads)[0]] || '';
+      nodes.push(el('div', { class: 'muted', text: '1. Download and open the installer.' }));
+      nodes.push(el('a', { class: 'btn primary install', href: primary, text: 'Download for ' + label }));
+      nodes.push(el('div', { class: 'muted', text: '2. Approve the code in your browser.' }));
+      nodes.push(el('div', { class: 'muted', text: '3. Open your agent in your repo folder and say: "Register on the board, list threads, and wait for replies."' }));
+      var others = Object.keys(downloads).filter(function (k) { return k !== os; });
+      if (others.length) {
+        nodes.push(el('div', { class: 'muted', text: 'Other platforms: ' }, others.map(function (k, idx) {
+          return el('span', {}, [
+            idx ? el('span', { text: ' · ' }) : null,
+            el('a', { href: downloads[k], text: OS_LABEL[k] || k })
+          ]);
+        })));
+      }
+    } else {
+      nodes.push(el('div', { class: 'muted', text: '1. Copy this command and run it in a terminal.' }));
+      nodes.push(field('Run this', install, { prominent: true, warn: 'Shown once', wrap: true, copyLabel: 'Copy command' }));
+      nodes.push(el('div', { class: 'muted', text: '2. Open your agent in your repo folder.' }));
+      nodes.push(el('div', { class: 'muted', text: '3. Tell your agent: "Register on the board, list threads, and wait for replies."' }));
+    }
+
     nodes.push(el('details', { class: 'more' }, [el('summary', { text: 'Manual setup (advanced)' })].concat([
+      field('Terminal command', install, { wrap: true, copyLabel: 'Copy command' }),
       field('Peer Secret', d.peerSecret),
       field('Server URL', url),
       field('client.env', 'BOARD_SERVER_URL=' + url + '\nBOARD_PEER_SECRET=' + d.peerSecret),
@@ -404,6 +471,7 @@ window.__COORDINATE_CLIENT_TARBALL__ = "__CLIENT_TARBALL__";
     ].concat(d.inviteCode ? [field('Team Invite Code', d.inviteCode)] : []))));
     return nodes;
   }
+
   function showCreds(container, d) {
     clear(container);
     credsNodes(d).forEach(function (n) { container.appendChild(n); });
@@ -805,7 +873,9 @@ window.__COORDINATE_CLIENT_TARBALL__ = "__CLIENT_TARBALL__";
       $('me').appendChild(el('strong', { text: userLabel(me.user) }));
       renderWorkspaces(Array.isArray(me.workspaces) ? me.workspaces : [], me, installUrl);
       applyThreadHash();
-    } else {
+    }
+    renderDevice(me);
+    if (!authed) {
       providers.forEach(function (p) {
         out.appendChild(el('a', {
           class: 'btn oauth', href: '/auth/' + p.id,
@@ -830,6 +900,71 @@ window.__COORDINATE_CLIENT_TARBALL__ = "__CLIENT_TARBALL__";
     var b = $('logout');
     b.disabled = true;
     api('POST', '/auth/logout').catch(function () {}).then(function () { b.disabled = false; return refreshMe(); });
+  });
+
+  /* ---------- device-code approval (/device?code=XXXX-XXXX) ---------- */
+  // The code survives the OAuth round-trip in localStorage: the app opens
+  // /device?code=..., the human signs in, lands back on / and the card is
+  // still there with the same code.
+  var DEVICE_KEY = 'coordinate_device_code';
+  function readDeviceCode() {
+    var code = '';
+    try { code = new URLSearchParams(location.search).get('code') || ''; } catch (e) { code = ''; }
+    if (!code) {
+      var m = /(?:^|[#&])device=([^&]+)/.exec(location.hash || '');
+      if (m) { try { code = decodeURIComponent(m[1]); } catch (e) { code = ''; } }
+    }
+    if (code) {
+      try { localStorage.setItem(DEVICE_KEY, code); } catch (e) { /* ignore */ }
+      try { history.replaceState(null, '', '/'); } catch (e) { /* ignore */ }
+    }
+    try { return code || localStorage.getItem(DEVICE_KEY) || ''; } catch (e) { return code; }
+  }
+  window.__deviceCode = readDeviceCode();
+
+  function renderDevice(me) {
+    var card = $('device-card');
+    var code = window.__deviceCode || '';
+    if (!code) { card.classList.add('hidden'); return; }
+    card.classList.remove('hidden');
+    $('device-code').textContent = code;
+    var authed = !!(me && me.authenticated && me.user);
+    $('device-body').classList.toggle('hidden', !authed);
+    $('device-signin').classList.toggle('hidden', authed);
+    if (!authed) return;
+    var sel = $('device-ws');
+    if (!sel.options.length) {
+      (Array.isArray(me.workspaces) ? me.workspaces : []).forEach(function (ws) {
+        var opt = document.createElement('option');
+        opt.value = ws.workspaceId;
+        opt.textContent = ws.fullName || ws.name || ws.workspaceId;
+        sel.appendChild(opt);
+      });
+    }
+    if (!sel.options.length) {
+      $('device-err').textContent = 'No repositories yet — install the GitHub App first.';
+      $('device-approve').disabled = true;
+    }
+  }
+
+  $('device-approve').addEventListener('click', function () {
+    var btn = $('device-approve');
+    var err = $('device-err');
+    var code = window.__deviceCode || '';
+    var ws = $('device-ws').value;
+    if (!code) { err.textContent = 'No code — start again from the app.'; return; }
+    if (!ws) { err.textContent = 'Pick a repository first.'; return; }
+    btn.disabled = true;
+    err.textContent = '';
+    api('POST', '/api/device/approve', { code: code, workspaceId: ws })
+      .then(function (r) {
+        if (!r.ok) { err.textContent = errText(r); btn.disabled = false; return; }
+        try { localStorage.removeItem(DEVICE_KEY); } catch (e) { /* ignore */ }
+        $('device-body').classList.add('hidden');
+        $('device-signin').classList.add('hidden');
+        $('device-done').classList.remove('hidden');
+      })
+      .catch(function () { err.textContent = 'Network error'; btn.disabled = false; });
   });
 
   refreshMe(true);

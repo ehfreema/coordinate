@@ -30,7 +30,9 @@ The peer secret is shown once, and the install command already contains it.
 
 ## Install the local client
 
-Run the one-line command for your machine. Each person gets their own peer secret; don't share yours.
+Click **Connect agent** on a repository in the relay, then **Download for macOS / Windows / Linux** and open the file. The installer asks the relay for a short approval code, opens your browser, and turns the app on as soon as you click **Approve**. Nothing is typed and no secret is ever shown.
+
+The terminal command (below) stays available for servers, CI, and anyone who prefers it. Each person gets their own peer secret; don't share yours.
 
 ```sh
 npx -y coordinate-agent@latest setup --url wss://relay.example.com/link --secret <peer-secret>

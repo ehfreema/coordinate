@@ -14,6 +14,7 @@ import {
  * `coordinate` bin dispatcher. Subcommands delegate to the existing entry
  * points so behavior stays identical to the repo layout:
  *   setup     -> dist/cli/setup.js (wizard; argv is adjusted before import)
+ *   connect   -> same wizard with --device-code (browser approval, no secret)
  *   start     -> dist/index.js (daemon, foreground)
  *   hook      -> dist/cli/hook.js (spawned; hooks call this or hook.js)
  *   status    -> GET /api/state on the local daemon
@@ -24,6 +25,7 @@ const HELP_TEXT = [
   'Coordinate client (coordinate-agent)',
   '',
   'Usage:',
+  '  coordinate connect --relay <https://...>   Approve in the browser (no secret, recommended)',
   '  coordinate setup --url <wss://...> --secret <secret> [options]',
   '  coordinate start            Run the client daemon in the foreground',
   '  coordinate status           Show daemon state (--port <n>)',
@@ -128,9 +130,15 @@ async function main(): Promise<number> {
   }
 
   switch (command) {
-    case 'setup': {
+    case 'setup':
+    case 'connect': {
       // setup.ts parses process.argv.slice(2); drop the subcommand first.
+      // `connect` is the same wizard, defaulted to browser approval: the
+      // relay mints the secret, so nothing is pasted or typed.
       process.argv.splice(2, 1);
+      if (command === 'connect' && !rest.some((a) => a.startsWith('--relay') || a.startsWith('--url') || a.startsWith('--device-code'))) {
+        process.argv.push('--device-code');
+      }
       await import('./setup.js');
       return Number(process.exitCode ?? 0);
     }

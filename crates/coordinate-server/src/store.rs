@@ -179,6 +179,23 @@ CREATE TABLE IF NOT EXISTS oauth_states (
 );
 CREATE INDEX IF NOT EXISTS idx_oauth_states_expires ON oauth_states(expires_at);
 
+-- Device-code sign-in: the app shows a short code, the human approves it in
+-- the browser, and the app collects its own peer secret once. `peer_secret`
+-- is cleared the moment it has been handed over.
+CREATE TABLE IF NOT EXISTS device_codes (
+  device_id     TEXT PRIMARY KEY,
+  code          TEXT NOT NULL UNIQUE,
+  status        TEXT NOT NULL,
+  user_id       TEXT,
+  workspace_id  TEXT,
+  instance_id   TEXT,
+  peer_secret   TEXT,
+  created_at    INTEGER NOT NULL,
+  expires_at    INTEGER NOT NULL,
+  claimed_at    INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_device_codes_expires ON device_codes(expires_at);
+
 CREATE TABLE IF NOT EXISTS oauth_sessions (
   session_token_hash  TEXT PRIMARY KEY,
   user_id             TEXT NOT NULL,
@@ -290,6 +307,69 @@ pub struct OAuthStateRow {
     /// PKCE verifier for the token exchange; never leaves the server.
     pub code_verifier: Option<String>,
     pub expires_at: i64,
+}
+
+/// A device sign-in waiting for (or holding) human approval.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DeviceCodeRow {
+    pub device_id: String,
+    pub code: String,
+    /// `pending`, `approved`, or `claimed`.
+    pub status: String,
+    pub user_id: Option<String>,
+    pub workspace_id: Option<String>,
+    pub instance_id: Option<String>,
+    /// Only present between approval and the single claim.
+    pub peer_secret: Option<String>,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub claimed_at: Option<i64>,
+}
+
+/// Input for [`Store::create_device_code`].
+#[derive(Debug, Clone, Copy)]
+pub struct NewDeviceCode<'a> {
+    pub device_id: &'a str,
+    pub code: &'a str,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+/// Input for [`Store::approve_device_code`].
+#[derive(Debug, Clone, Copy)]
+pub struct ApproveDeviceCode<'a> {
+    pub code: &'a str,
+    pub user_id: &'a str,
+    pub workspace_id: &'a str,
+    pub instance_id: &'a str,
+    pub peer_secret: &'a str,
+    pub now: i64,
+}
+
+fn read_device_code(db: &Connection, column: &str, value: &str) -> rusqlite::Result<Option<DeviceCodeRow>> {
+    db.query_row(
+        &format!(
+            "SELECT device_id, code, status, user_id, workspace_id, instance_id, peer_secret,
+                    created_at, expires_at, claimed_at
+               FROM device_codes WHERE {column} = ?1"
+        ),
+        [value],
+        |r| {
+            Ok(DeviceCodeRow {
+                device_id: r.get(0)?,
+                code: r.get(1)?,
+                status: r.get(2)?,
+                user_id: r.get(3)?,
+                workspace_id: r.get(4)?,
+                instance_id: r.get(5)?,
+                peer_secret: r.get(6)?,
+                created_at: r.get(7)?,
+                expires_at: r.get(8)?,
+                claimed_at: r.get(9)?,
+            })
+        },
+    )
+    .optional()
 }
 
 /// Input for [`Store::create_oauth_state`].
@@ -1149,6 +1229,74 @@ impl Store {
 
     pub fn purge_expired_oauth_states(&self, now: i64) -> rusqlite::Result<usize> {
         self.lock().execute("DELETE FROM oauth_states WHERE expires_at <= ?1", [now])
+    }
+
+    // ------------------------------------------------------- device codes
+
+    /// Records a freshly started device sign-in. `code` is the short human
+    /// code; it is stored as given (it grants nothing without a browser
+    /// session that agrees to it) and is unique.
+    pub fn create_device_code(&self, new: &NewDeviceCode<'_>) -> rusqlite::Result<()> {
+        self.lock().execute(
+            "INSERT INTO device_codes (device_id, code, status, created_at, expires_at)
+             VALUES (?1, ?2, 'pending', ?3, ?4)",
+            params![new.device_id, new.code, new.created_at, new.expires_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_device_code(&self, device_id: &str) -> rusqlite::Result<Option<DeviceCodeRow>> {
+        let db = self.lock();
+        read_device_code(&db, "device_id", device_id)
+    }
+
+    pub fn get_device_code_by_code(&self, code: &str) -> rusqlite::Result<Option<DeviceCodeRow>> {
+        let db = self.lock();
+        read_device_code(&db, "code", code)
+    }
+
+    /// Binds an approved peer to a still-pending, unexpired code.
+    ///
+    /// Returns `Ok(false)` when the code is unknown, expired, or already
+    /// approved — an approval must never overwrite an earlier one.
+    pub fn approve_device_code(&self, args: ApproveDeviceCode<'_>) -> rusqlite::Result<bool> {
+        let db = self.lock();
+        let changed = db.execute(
+            "UPDATE device_codes
+                SET status = 'approved', user_id = ?2, workspace_id = ?3,
+                    instance_id = ?4, peer_secret = ?5
+              WHERE code = ?1 AND status = 'pending' AND expires_at > ?6",
+            params![
+                args.code,
+                args.user_id,
+                args.workspace_id,
+                args.instance_id,
+                args.peer_secret,
+                args.now
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Hands the peer secret over exactly once: the row flips to `claimed` and
+    /// the secret is erased in the same statement.
+    pub fn claim_device_code(&self, device_id: &str, now: i64) -> rusqlite::Result<Option<DeviceCodeRow>> {
+        let db = self.lock();
+        let row = read_device_code(&db, "device_id", device_id)?;
+        let Some(row) = row else { return Ok(None) };
+        if row.status != "approved" || row.expires_at <= now {
+            return Ok(Some(row));
+        }
+        db.execute(
+            "UPDATE device_codes SET status = 'claimed', peer_secret = NULL, claimed_at = ?2
+              WHERE device_id = ?1 AND status = 'approved'",
+            params![device_id, now],
+        )?;
+        Ok(Some(row))
+    }
+
+    pub fn purge_expired_device_codes(&self, now: i64) -> rusqlite::Result<usize> {
+        self.lock().execute("DELETE FROM device_codes WHERE expires_at <= ?1", [now])
     }
 
     pub fn create_oauth_session(&self, new: &NewOAuthSession<'_>) -> rusqlite::Result<()> {

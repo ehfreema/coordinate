@@ -52,6 +52,10 @@ const POLL_REQUEST_TIMEOUT_MS = 1_500;
 interface SetupOptions {
   url?: string;
   secret?: string;
+  /** Relay origin (https://… or wss://…/link) for `--device-code`. */
+  relay?: string;
+  /** Approve in the browser instead of pasting a secret. */
+  deviceCode?: boolean;
   port?: string;
   project?: string;
   noService: boolean;
@@ -83,6 +87,8 @@ const HELP_TEXT = [
   'Options:',
   `  --url <wss://...>   Server URL (e.g. wss://coordinate.example.com/link${DEFAULT_SERVER_URL ? `, default: ${DEFAULT_SERVER_URL}` : ''})`,
   '  --secret <secret>   Peer secret issued by the admin (prompted if omitted; never printed)',
+  '  --relay <url>       Relay origin; signs in with a browser approval instead of a secret',
+  '                      (e.g. https://coordinate.example.com). Alias: --device-code',
   '  --port <4321>       Optional: local MCP/GUI port if 4321 is busy (default: 4321)',
   '  --project <id>      Optional BOARD_PROJECT_ID override (auto-detected if omitted)',
   '  --no-service        Only write client.env; do not install/start the OS service',
@@ -126,6 +132,13 @@ function parseArgs(argv: string[]): SetupOptions {
         break;
       case '--secret':
         options.secret = takeValue('--secret');
+        break;
+      case '--relay':
+        options.relay = takeValue('--relay');
+        options.deviceCode = true;
+        break;
+      case '--device-code':
+        options.deviceCode = true;
         break;
       case '--port':
         options.port = takeValue('--port');
@@ -366,6 +379,93 @@ async function pollState(port: number): Promise<PollResult> {
   return { reachable, connected: false };
 }
 
+/** `https://host`, `https://host/link`, `wss://host/link` → `https://host`. */
+function normalizeRelayOrigin(raw: string | undefined): string | null {
+  const value = (raw ?? '').trim();
+  if (!value) return null;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    try {
+      url = new URL(`https://${value}`);
+    } catch {
+      return null;
+    }
+  }
+  const scheme = url.protocol === 'wss:' || url.protocol === 'https:' ? 'https' : 'http';
+  if (url.protocol !== 'wss:' && url.protocol !== 'ws:' && url.protocol !== 'https:' && url.protocol !== 'http:') {
+    return null;
+  }
+  const path = url.pathname.replace(/\/link$/, '').replace(/\/$/, '');
+  return `${scheme}://${url.host}${path}`;
+}
+
+interface DeviceApproval {
+  serverUrl: string;
+  peerSecret: string;
+  instanceId: string;
+  workspaceId: string;
+}
+
+/**
+ * Device-code sign-in: the relay hands out a short code, the browser shows it
+ * for one click of "Approve", and this machine collects its own secret once.
+ * The secret never appears on screen and never enters shell history.
+ */
+async function deviceLogin(origin: string, options: { noOpen: boolean }): Promise<DeviceApproval> {
+  const started = await fetch(`${origin}/api/device/start`, { method: 'POST' });
+  if (!started.ok) {
+    throw new Error(`Could not start sign-in (${started.status}). Is ${origin} a Coordinate relay?`);
+  }
+  const start = (await started.json()) as {
+    deviceId?: string;
+    code?: string;
+    verificationUrl?: string;
+    expiresIn?: number;
+  };
+  if (!start.deviceId || !start.verificationUrl) {
+    throw new Error('The relay did not return a sign-in code. Update it and try again.');
+  }
+  if (!options.noOpen) openBrowser(start.verificationUrl);
+  console.log(`Approve code ${start.code ?? ''} in your browser: ${start.verificationUrl}`);
+  console.log('Waiting for approval…');
+
+  const deadline = Date.now() + ((start.expiresIn ?? 900) * 1000);
+  let lastStatus = 'pending';
+  while (Date.now() < deadline) {
+    await sleep(2_000);
+    let polled: Response;
+    try {
+      polled = await fetch(`${origin}/api/device/poll?deviceId=${encodeURIComponent(start.deviceId)}`);
+    } catch {
+      continue; // transient network blip: keep waiting
+    }
+    if (!polled.ok) continue;
+    const state = (await polled.json()) as {
+      status?: string;
+      peerSecret?: string;
+      instanceId?: string;
+      workspaceId?: string;
+    };
+    lastStatus = state.status ?? lastStatus;
+    if (state.status === 'approved' && state.peerSecret && state.instanceId && state.workspaceId) {
+      return {
+        serverUrl: `${origin.replace(/^http/, 'ws')}/link`,
+        peerSecret: state.peerSecret,
+        instanceId: state.instanceId,
+        workspaceId: state.workspaceId,
+      };
+    }
+    if (state.status === 'expired' || state.status === 'claimed') break;
+  }
+  throw new Error(
+    lastStatus === 'expired'
+      ? 'The approval code expired. Run setup again.'
+      : 'Timed out waiting for approval. Run setup again.',
+  );
+}
+
 function logHint(envFile: string): string {
   if (process.platform === 'darwin') {
     return join(homedir(), 'Library', 'Logs', 't3-board', 'bridge-client.stderr.log');
@@ -558,6 +658,9 @@ async function main(): Promise<void> {
 
   let serverUrl = '';
   let secret = '';
+  // Set by browser approval: lets the post-install poll tell "this machine
+  // connected" apart from "some other client already owns the port".
+  let expectedInstanceId: string | undefined;
   let port = DEFAULT_PORT;
   let projectId: string | undefined = options.project?.trim() || undefined;
 
@@ -649,49 +752,71 @@ async function main(): Promise<void> {
       return line;
     };
 
-    // Server URL (flag, else prompt; show the env default only when set).
-    if (options.url !== undefined) {
-      const normalized = normalizeServerUrl(options.url);
-      if (!normalized) {
+    // Browser approval (`--relay` / `--device-code`): the relay mints this
+    // machine's own secret once the human clicks Approve, so no secret is
+    // copied, typed, or pasted anywhere.
+    if (options.deviceCode) {
+      const relayOrigin = normalizeRelayOrigin(options.relay ?? options.url ?? DEFAULT_SERVER_URL);
+      if (!relayOrigin) {
         throw new Error(
-          `Invalid --url ${JSON.stringify(options.url)}: expected a URL starting with ws:// or wss://.`,
+          'Invalid --relay: expected https://coordinate.example.com or wss://coordinate.example.com/link.',
         );
       }
-      serverUrl = normalized;
-    } else {
-      for (;;) {
-        const prompt = DEFAULT_SERVER_URL
-          ? `Server URL [${DEFAULT_SERVER_URL}]: `
-          : 'Server URL (e.g. wss://coordinate.example.com/link): ';
-        const raw = await ask(prompt);
-        const candidate = raw.trim() || DEFAULT_SERVER_URL;
-        const normalized = candidate ? normalizeServerUrl(candidate) : null;
-        if (normalized) {
-          serverUrl = normalized;
-          break;
+      console.log(`Opening ${relayOrigin}/device to approve this machine…`);
+      const approved = await deviceLogin(relayOrigin, { noOpen: options.noOpen });
+      serverUrl = approved.serverUrl;
+      secret = approved.peerSecret;
+      expectedInstanceId = approved.instanceId;
+      console.log(`Approved as ${approved.instanceId} (workspace ${approved.workspaceId}).`);
+    }
+
+    if (!serverUrl) {
+      // Server URL (flag, else prompt; show the env default only when set).
+      if (options.url !== undefined) {
+        const normalized = normalizeServerUrl(options.url);
+        if (!normalized) {
+          throw new Error(
+            `Invalid --url ${JSON.stringify(options.url)}: expected a URL starting with ws:// or wss://.`,
+          );
         }
-        console.error('Server URL must start with ws:// or wss:// — try again.');
+        serverUrl = normalized;
+      } else {
+        for (;;) {
+          const prompt = DEFAULT_SERVER_URL
+            ? `Server URL [${DEFAULT_SERVER_URL}]: `
+            : 'Server URL (e.g. wss://coordinate.example.com/link): ';
+          const raw = await ask(prompt);
+          const candidate = raw.trim() || DEFAULT_SERVER_URL;
+          const normalized = candidate ? normalizeServerUrl(candidate) : null;
+          if (normalized) {
+            serverUrl = normalized;
+            break;
+          }
+          console.error('Server URL must start with ws:// or wss:// — try again.');
+        }
       }
     }
 
-    // Peer secret (flag, else prompt). Never printed anywhere.
-    if (options.secret !== undefined) {
-      const trimmedSecret = options.secret.trim();
-      if (!trimmedSecret) {
-        throw new Error('Invalid --secret: expected a non-empty peer secret.');
-      }
-      secret = trimmedSecret;
-    } else {
-      for (;;) {
-        const raw = await ask(
-          'Peer secret from your admin (required; stored only in client.env, never printed): ',
-        );
-        const trimmedSecret = raw.trim();
-        if (trimmedSecret) {
-          secret = trimmedSecret;
-          break;
+    if (!secret) {
+      // Peer secret (flag, else prompt). Never printed anywhere.
+      if (options.secret !== undefined) {
+        const trimmedSecret = options.secret.trim();
+        if (!trimmedSecret) {
+          throw new Error('Invalid --secret: expected a non-empty peer secret.');
         }
-        console.error('Peer secret must not be empty — try again.');
+        secret = trimmedSecret;
+      } else {
+        for (;;) {
+          const raw = await ask(
+            'Peer secret from your admin (required; stored only in client.env, never printed): ',
+          );
+          const trimmedSecret = raw.trim();
+          if (trimmedSecret) {
+            secret = trimmedSecret;
+            break;
+          }
+          console.error('Peer secret must not be empty — try again.');
+        }
       }
     }
 
@@ -788,7 +913,12 @@ async function main(): Promise<void> {
     `Waiting up to ${POLL_TIMEOUT_MS / 1000}s for the client daemon at http://127.0.0.1:${port}/api/state ...`,
   );
   const result = await pollState(port);
-  if (result.connected && result.instanceId) {
+  if (expectedInstanceId && result.instanceId && result.instanceId !== expectedInstanceId) {
+    console.log(
+      `Port ${port} is already used by another client (${result.instanceId}), so this machine could not be verified.`,
+    );
+    console.log(`Close that client, or re-run with --port 4322.`);
+  } else if (result.connected && result.instanceId) {
     console.log(`Connected as ${result.instanceId}.`);
   } else if (result.connected) {
     console.log('Client daemon connected.');

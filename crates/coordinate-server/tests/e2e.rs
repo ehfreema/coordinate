@@ -289,6 +289,8 @@ async fn relay_serves_its_own_client_tarball_and_points_the_card_at_it() {
         "card should point at the relay-hosted tarball"
     );
     assert!(!html.contains("__CLIENT_TARBALL__"), "placeholder must be substituted");
+    assert!(!html.contains("__DOWNLOADS_JSON__"), "downloads placeholder must be substituted");
+    assert!(html.contains(r#""windows":"/download/windows""#), "windows installer not advertised");
 
     let res = http().get(srv.url("/client/coordinate-agent.tgz")).send().await.unwrap();
     assert_eq!(res.status(), 200);
@@ -296,14 +298,34 @@ async fn relay_serves_its_own_client_tarball_and_points_the_card_at_it() {
     assert_eq!(res.headers()["x-content-type-options"], "nosniff");
     assert_eq!(res.bytes().await.unwrap().as_ref(), b"fake-tarball-bytes");
 
+    // Installers: templated with this relay's origin and its own client.
+    let win = http().get(srv.url("/download/windows")).send().await.unwrap();
+    assert_eq!(win.status(), 200);
+    assert_eq!(win.headers()["content-type"], "application/octet-stream");
+    let body = win.text().await.unwrap();
+    assert!(!body.contains("__RELAY__"), "relay placeholder must be substituted");
+    assert!(body.contains("/client/coordinate-agent.tgz"), "installer fetches the relay's own client");
+    assert!(body.contains("connect --relay"), "installer runs browser approval");
+    assert!(body.contains("node.exe"), "installer can fetch portable Node");
+
+    let linux = http().get(srv.url("/download/linux")).send().await.unwrap();
+    assert_eq!(linux.status(), 200);
+    let body = linux.text().await.unwrap();
+    assert!(body.starts_with("#!/bin/sh"));
+    assert!(body.contains("/client/coordinate-agent.tgz"));
+
     unsafe { std::env::remove_var("CLIENT_TARBALL_PATH") };
     let empty = http().get(srv.url("/client/coordinate-agent.tgz")).send().await.unwrap();
     assert_eq!(empty.status(), 404);
+    assert_eq!(http().get(srv.url("/download/windows")).send().await.unwrap().status(), 404);
+    assert_eq!(http().get(srv.url("/download/linux")).send().await.unwrap().status(), 404);
+    assert_eq!(http().get(srv.url("/download/macos")).send().await.unwrap().status(), 404);
     let html = http().get(srv.url("/")).send().await.unwrap().text().await.unwrap();
     assert!(
         html.contains(r#"window.__COORDINATE_CLIENT_TARBALL__ = "";"#),
         "no tarball means the card falls back to npm"
     );
+    assert!(html.contains("window.__DOWNLOADS__ = {};"), "no tarball means no download buttons");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1393,6 +1415,169 @@ fn seed_session(srv: &TestServer, identity: &str, provider: &str) -> Browser {
         .unwrap();
     b.set_cookie("coordinate_session", &token);
     b
+}
+
+#[tokio::test]
+async fn device_code_issues_a_secret_once_after_browser_approval() {
+    let (srv, _, _) = start_oauth(&["github", "google"], |_| {}).await;
+    let owner = seed_session(&srv, "github:777", "github");
+    let ws = owner
+        .send(owner.post(&srv.url("/api/workspaces")).json(&json!({"name": "Device ws", "displayName": "owner agent"})))
+        .await;
+    assert_eq!(ws.status(), 201);
+    let ws: Value = ws.json().await.unwrap();
+    let workspace_id = ws["workspaceId"].as_str().unwrap().to_string();
+
+    let started: Value = http()
+        .post(srv.url("/api/device/start"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let device_id = started["deviceId"].as_str().unwrap().to_string();
+    let code = started["code"].as_str().unwrap().to_string();
+    assert_eq!(code.len(), 9, "code is XXXX-XXXX: {code}");
+    assert!(started["verificationUrl"].as_str().unwrap().ends_with(&format!("/device?code={code}")));
+
+    // Pending until a human approves.
+    let pending: Value = http()
+        .get(srv.url(&format!("/api/device/poll?deviceId={device_id}")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pending["status"], "pending");
+
+    // Approval requires a signed-in session.
+    let anon = http()
+        .post(srv.url("/api/device/approve"))
+        .json(&json!({"code": code, "workspaceId": workspace_id}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anon.status(), 401);
+
+    // Lower case and missing dash still match.
+    let lowercase = code.to_lowercase().replace('-', "");
+    let approved = owner
+        .send(
+            owner
+                .post(&srv.url("/api/device/approve"))
+                .json(&json!({"code": lowercase, "workspaceId": workspace_id})),
+        )
+        .await;
+    assert_eq!(approved.status(), 200);
+    let approved: Value = approved.json().await.unwrap();
+    let instance_id = approved["instanceId"].as_str().unwrap().to_string();
+    assert!(approved["workspaceId"].as_str().unwrap() == workspace_id);
+
+    // The secret comes back exactly once, with no-store.
+    let first = http()
+        .get(srv.url(&format!("/api/device/poll?deviceId={device_id}")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.headers()["cache-control"], "no-store");
+    let first: Value = first.json().await.unwrap();
+    assert_eq!(first["status"], "approved");
+    assert_eq!(first["instanceId"].as_str().unwrap(), instance_id);
+    let secret = first["peerSecret"].as_str().unwrap().to_string();
+    assert!(secret.len() >= 32);
+
+    let second: Value = http()
+        .get(srv.url(&format!("/api/device/poll?deviceId={device_id}")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(second["status"], "claimed");
+    assert!(second.get("peerSecret").is_none(), "secret must be handed over once only");
+}
+
+#[tokio::test]
+async fn device_code_rejects_unknown_expired_and_reused_codes() {
+    let (srv, _, _) = start_oauth(&["github", "google"], |_| {}).await;
+    let owner = seed_session(&srv, "github:778", "github");
+    let ws = owner
+        .send(owner.post(&srv.url("/api/workspaces")).json(&json!({"name": "Device ws 2", "displayName": "owner agent"})))
+        .await;
+    assert_eq!(ws.status(), 201);
+    let ws: Value = ws.json().await.unwrap();
+    let workspace_id = ws["workspaceId"].as_str().unwrap().to_string();
+
+    let unknown = owner
+        .send(
+            owner
+                .post(&srv.url("/api/device/approve"))
+                .json(&json!({"code": "ZZZZ-ZZZZ", "workspaceId": workspace_id})),
+        )
+        .await;
+    assert_eq!(unknown.status(), 404);
+
+    let started: Value = http()
+        .post(srv.url("/api/device/start"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let code = started["code"].as_str().unwrap().to_string();
+
+    let ok = owner
+        .send(
+            owner
+                .post(&srv.url("/api/device/approve"))
+                .json(&json!({"code": code, "workspaceId": workspace_id})),
+        )
+        .await;
+    assert_eq!(ok.status(), 200);
+
+    // A second approval of the same code cannot mint another peer.
+    let again = owner
+        .send(
+            owner
+                .post(&srv.url("/api/device/approve"))
+                .json(&json!({"code": code, "workspaceId": workspace_id})),
+        )
+        .await;
+    assert_eq!(again.status(), 409);
+
+    // Approving into a workspace the user does not own is refused.
+    let other = seed_session(&srv, "github:999", "github");
+    let started2: Value = http()
+        .post(srv.url("/api/device/start"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let forbidden = other
+        .send(
+            other
+                .post(&srv.url("/api/device/approve"))
+                .json(&json!({"code": started2["code"], "workspaceId": workspace_id})),
+        )
+        .await;
+    assert_eq!(forbidden.status(), 403);
+}
+
+#[tokio::test]
+async fn device_page_is_served_and_embedded_code_survives_the_round_trip() {
+    let srv = start().await;
+    let page = http().get(srv.url("/device?code=ABCD-EFGH")).send().await.unwrap();
+    assert_eq!(page.status(), 200);
+    let html = page.text().await.unwrap();
+    assert!(html.contains("id=\"device-card\""), "approval card missing");
+    assert!(html.contains("coordinate_device_code"), "code must survive sign-in");
+    assert!(!html.contains("__DOWNLOADS_JSON__"), "downloads placeholder must be substituted");
 }
 
 #[tokio::test]

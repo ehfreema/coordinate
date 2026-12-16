@@ -26,6 +26,8 @@ use crate::{oauth, ws};
 
 const RELAY_HTML: &str = include_str!("../assets/relay.html");
 const INSTALL_SH: &str = include_str!("../assets/install.sh");
+const WINDOWS_INSTALLER: &str = include_str!("../assets/install/windows.cmd");
+const LINUX_INSTALLER: &str = include_str!("../assets/install/linux.sh");
 /// Path the connect card hands to `npx -y`: the client build this relay ships.
 const CLIENT_TARBALL_ROUTE: &str = "/client/coordinate-agent.tgz";
 const MAX_NAME_LENGTH: usize = 64;
@@ -56,6 +58,8 @@ pub struct AppState {
     pub oauth_rate_limiter: AuthRateLimiter,
     /// `POST /api/workspaces/{id}/peers` per signed-in user.
     pub mint_rate_limiter: AuthRateLimiter,
+    /// Device sign-in start/poll requests per client IP.
+    pub device_rate_limiter: AuthRateLimiter,
     // Provider base URLs. Fixed at construction (never read from the environment) so only code
     // embedding the server, such as tests pointing at a mock provider, can change them.
     /// GitHub consent and token endpoints.
@@ -90,6 +94,10 @@ impl AppState {
             relay_rate_limiter: AuthRateLimiter::new(RELAY_RATE_LIMIT_MAX, RELAY_RATE_LIMIT_WINDOW_MS),
             oauth_rate_limiter: AuthRateLimiter::new(OAUTH_RATE_LIMIT_MAX, OAUTH_RATE_LIMIT_WINDOW_MS),
             mint_rate_limiter: AuthRateLimiter::new(MINT_RATE_LIMIT_MAX, MINT_RATE_LIMIT_WINDOW_MS),
+            device_rate_limiter: AuthRateLimiter::new(
+                crate::device::DEVICE_RATE_LIMIT_MAX,
+                crate::device::DEVICE_RATE_LIMIT_WINDOW_MS,
+            ),
             github_web_base: "https://github.com".to_string(),
             github_api_base: "https://api.github.com".to_string(),
             google_accounts_base: "https://accounts.google.com".to_string(),
@@ -117,6 +125,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             .route("/index.html", get(index))
             .route("/install.sh", get(install_script))
             .route(CLIENT_TARBALL_ROUTE, get(client_tarball))
+            .route("/download/windows", get(windows_installer))
+            .route("/download/linux", get(linux_installer))
+            .route("/download/macos", get(macos_installer))
+            .route("/device", get(index))
+            .route("/api/device/start", post(crate::device::start))
+            .route("/api/device/poll", get(crate::device::poll))
+            .route("/api/device/approve", post(crate::device::approve))
             .route("/api/workspaces", post(create_workspace))
             .route("/api/workspaces/join", post(join_workspace))
             .route("/api/workspaces/{workspace_id}/peers", get(list_own_peers).post(mint_peer))
@@ -220,7 +235,7 @@ fn random_hex(num_bytes: usize) -> String {
     hex::encode(buf)
 }
 
-fn parse_json_body(body: Result<Bytes, BytesRejection>) -> Result<Value, Response> {
+pub(crate) fn parse_json_body(body: Result<Bytes, BytesRejection>) -> Result<Value, Response> {
     let bytes = body.map_err(|e| json_error(e.status(), "Request body too large or unreadable"))?;
     match serde_json::from_slice::<Value>(&bytes) {
         Ok(v @ Value::Object(_)) => Ok(v),
@@ -332,8 +347,96 @@ async fn index() -> Response {
         (header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP)),
     ];
     let tarball = if client_tarball_path().is_file() { CLIENT_TARBALL_ROUTE } else { "" };
-    let html = RELAY_HTML.replace("__CLIENT_TARBALL__", tarball);
+    let mut downloads = serde_json::Map::new();
+    if tarball.is_empty() {
+        // No packaged client: the page falls back to the terminal command only.
+    } else {
+        downloads.insert("windows".into(), json!("/download/windows"));
+        downloads.insert("linux".into(), json!("/download/linux"));
+        if macos_installer_path().is_file() {
+            downloads.insert("macos".into(), json!("/download/macos"));
+        }
+    }
+    let html = RELAY_HTML
+        .replace("__CLIENT_TARBALL__", tarball)
+        .replace("__DOWNLOADS_JSON__", &serde_json::Value::Object(downloads).to_string());
     (StatusCode::OK, headers, html).into_response()
+}
+
+/// macOS needs a zip: a raw `.command` downloaded by a browser loses its
+/// executable bit, so the deploy ships `Coordinate-Installer-macos.zip`.
+fn macos_installer_path() -> std::path::PathBuf {
+    match std::env::var("MACOS_INSTALLER_PATH") {
+        Ok(value) if !value.trim().is_empty() => std::path::PathBuf::from(value),
+        _ => std::path::PathBuf::from("/data/client/Coordinate-Installer-macos.zip"),
+    }
+}
+
+fn templated_installer(script: &str, filename: &str, content_type: &'static str, headers: &HeaderMap, state: &AppState) -> Response {
+    let origin = crate::device::http_origin(state, headers);
+    let body = script
+        .replace("__RELAY__", &origin)
+        .replace("__TARBALL__", &format!("{origin}{CLIENT_TARBALL_ROUTE}"));
+    let disposition = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
+        .unwrap_or(HeaderValue::from_static("attachment"));
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static(content_type)),
+            (header::CONTENT_DISPOSITION, disposition),
+            (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+async fn windows_installer(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !client_tarball_path().is_file() {
+        return json_error(StatusCode::NOT_FOUND, "this relay serves no packaged client");
+    }
+    templated_installer(
+        WINDOWS_INSTALLER,
+        "Coordinate Setup.cmd",
+        "application/octet-stream",
+        &headers,
+        &state,
+    )
+}
+
+async fn linux_installer(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !client_tarball_path().is_file() {
+        return json_error(StatusCode::NOT_FOUND, "this relay serves no packaged client");
+    }
+    templated_installer(
+        LINUX_INSTALLER,
+        "coordinate-install.sh",
+        "text/x-shellscript; charset=utf-8",
+        &headers,
+        &state,
+    )
+}
+
+async fn macos_installer() -> Response {
+    let path = macos_installer_path();
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, HeaderValue::from_static("application/zip")),
+                (
+                    header::CONTENT_DISPOSITION,
+                    HeaderValue::from_static("attachment; filename=\"Coordinate-Installer-macos.zip\""),
+                ),
+                (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+                (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => json_error(StatusCode::NOT_FOUND, "this relay serves no macOS installer"),
+    }
 }
 
 async fn client_tarball() -> Response {
@@ -500,7 +603,7 @@ async fn join_workspace(
 
 /// Workspace access exactly as `mint_peer` has always granted it: for a GitHub
 /// workspace a live repository-access check, otherwise the workspace owner.
-async fn authorize_workspace_access(
+pub(crate) async fn authorize_workspace_access(
     state: &AppState,
     session: &crate::store::OAuthSessionRow,
     workspace_id: &str,
