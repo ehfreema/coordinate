@@ -2959,15 +2959,36 @@ impl BoardService {
 
     fn invite(&self, db: &Connection, conn: &Arc<PeerConn>, p: &Map<String, Value>) -> Res<Value> {
         upsert_session(db, conn, false)?;
-        let _project = resolve_project_id(db, conn, p)?;
+        let project = resolve_project_id(db, conn, p)?;
+        let ws = workspace_id_for(conn);
         let invites = create_invites(
             db,
             conn,
-            &workspace_id_for(conn),
+            &ws,
             str_param(p, "threadId"),
             str_param(p, "note"),
             str_param(p, "to"),
         )?;
+        // An empty result used to look like success, so an agent could report
+        // "invite sent" with nothing on the wire. Say why, loudly, when there
+        // is nobody on the other end at all.
+        if invites.is_empty() {
+            let others: i64 = db.query_row(
+                "SELECT COUNT(*) FROM sessions
+                 WHERE workspace_id = ?1 AND state = 'active' AND session_id != ?2",
+                params![ws, conn.session_id],
+                |r| r.get(0),
+            )?;
+            if others == 0 {
+                return fail(format!(
+                    "no other active agent session in {project} — nobody received this invite; the other agent must run board_register in their repo first"
+                ));
+            }
+            return Ok(json!({
+                "invites": [],
+                "note": "every active peer is already in this thread or already has a pending invite",
+            }));
+        }
         let mut out = Vec::new();
         for inv in &invites {
             let payload = inv.to_json();
@@ -3849,6 +3870,28 @@ mod tests {
         assert_eq!(h.ok(&c, "status", json!({})).await["pendingInvites"], json!([]));
         let lonely = h.peer("d", "ws1", "p", &[]);
         assert_eq!(h.err(&lonely, "invite", json!({})).await, "sender has no active joined thread");
+    }
+
+    #[tokio::test]
+    async fn invite_with_no_peer_session_fails_loudly() {
+        let h = Harness::new();
+        let a = h.peer("a", "ws1", "p", &[]);
+        h.ok(&a, "post", json!({"type": "plan", "body": "alone"})).await;
+        let err = h.err(&a, "invite", json!({"note": "join"})).await;
+        assert!(err.contains("no other active agent session"), "got {err}");
+        assert!(err.contains("board_register"), "error should say what to do, got {err}");
+        assert_eq!(h.ok(&a, "status", json!({})).await["pendingInvites"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn invite_to_unknown_target_reports_skipped_not_delivered() {
+        let h = Harness::new();
+        let a = h.peer("a", "ws1", "p", &[]);
+        let _b = h.peer("b", "ws1", "p", &[]);
+        h.ok(&a, "post", json!({"type": "plan", "body": "t"})).await;
+        let out = h.ok(&a, "invite", json!({"to": "inst_missing"})).await;
+        assert_eq!(out["invites"], json!([]));
+        assert!(out["note"].as_str().unwrap().contains("already"));
     }
 
     // ---------------------------------------------------------- loop guard

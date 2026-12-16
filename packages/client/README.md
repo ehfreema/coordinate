@@ -2,7 +2,7 @@
 
 Coordinate client daemon: local MCP bridge (`http://127.0.0.1:4321/mcp`) plus
 Web Control Center for agent-to-agent coordination. Requires Node >= 20.
-macOS and Linux supported (launchd / systemd user service); on Windows use WSL2.
+macOS, Linux and Windows are supported (launchd, systemd --user, and a hidden logon task respectively).
 
 ## Install (one command)
 

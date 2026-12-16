@@ -1178,13 +1178,14 @@ export class BoardService {
   invite(conn: PeerConnection, params: Record<string, unknown>): unknown {
     this.ensureSession(conn);
     const projectId = this.resolveProjectId(conn, params);
+    const workspaceId = this.workspaceIdFor(conn);
     const invites = createInvites(
       this.store,
       {
         sessionId: conn.sessionId,
         instanceId: conn.instanceId,
         projectId,
-        workspaceId: this.workspaceIdFor(conn),
+        workspaceId,
       },
       {
         threadId: typeof params.threadId === 'string' ? params.threadId : undefined,
@@ -1192,6 +1193,25 @@ export class BoardService {
         to: typeof params.to === 'string' ? params.to : undefined,
       },
     );
+    // An empty result used to look like success, so an agent could report
+    // "invite sent" with nothing on the wire (parity with the Rust relay).
+    if (invites.length === 0) {
+      const others = this.store
+        .prepare(
+          `SELECT COUNT(*) AS n FROM sessions
+           WHERE workspace_id = ? AND state = 'active' AND session_id != ?`,
+        )
+        .get(workspaceId, conn.sessionId) as { n: number } | undefined;
+      if (!others || Number(others.n) === 0) {
+        throw new Error(
+          `no other active agent session in ${projectId} — nobody received this invite; the other agent must run board_register in their repo first`,
+        );
+      }
+      return {
+        invites: [],
+        note: 'every active peer is already in this thread or already has a pending invite',
+      };
+    }
     for (const inv of invites) {
       const peer = this.activeConnections.get(inv.toSessionId);
       if (peer) {

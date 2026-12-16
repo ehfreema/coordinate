@@ -12,11 +12,15 @@ import { isTrustAnswer } from './harness/codex-trust.js';
 import {
   buildLaunchdPlist,
   buildSystemdUnit,
+  buildWindowsLauncherVbs,
+  buildWindowsRunnerCmd,
   ensureStableRuntime,
   launchAgentPlistPath,
   systemdUnitPath,
+  windowsRunnerPaths,
   LAUNCHD_LABEL,
   SYSTEMD_UNIT,
+  WINDOWS_TASK_NAME,
 } from './service.js';
 
 /**
@@ -29,16 +33,19 @@ import {
  * every other user line (BOARD_WAKE_CMD, BOARD_NOTIFY, …) untouched.
  *
  * It prompts for any missing required value, writes the env file (mode
- * 600), installs a launchd (macOS) or systemd --user (Linux) service that
- * runs the client daemon, polls the daemon's /api/state endpoint until it
- * reports connected, and prints how to connect an agent harness.
+ * 600), installs a launchd (macOS), systemd --user (Linux), or logon
+ * scheduled task (Windows) service that runs the client daemon, polls the
+ * daemon's /api/state endpoint until it reports connected, and prints how
+ * to connect an agent harness.
  *
  * The peer secret is never printed: it is only written to client.env.
  */
 
 const DEFAULT_SERVER_URL = process.env.BOARD_SERVER_URL?.trim() || '';
 const DEFAULT_PORT = 4321;
-const POLL_TIMEOUT_MS = 10_000;
+// A scheduled-task start on Windows goes wscript -> cmd -> node, which is
+// slower than launchd/systemd, so give the first boot more room there.
+const POLL_TIMEOUT_MS = process.platform === 'win32' ? 25_000 : 10_000;
 const POLL_INTERVAL_MS = 500;
 const POLL_REQUEST_TIMEOUT_MS = 1_500;
 
@@ -59,9 +66,9 @@ const HELP_TEXT = [
   'Coordinate client setup',
   '',
   'Installs the local client daemon: writes ~/.config/t3-board/client.env',
-  '(mode 600), installs a launchd (macOS) / systemd user (Linux) service,',
-  'waits for the daemon to connect, and registers the MCP server in any',
-  'detected Claude Code / Codex install.',
+  '(mode 600), installs a launchd (macOS) / systemd user (Linux) / logon',
+  'task (Windows) service, waits for the daemon to connect, and registers',
+  'the MCP server in any detected Claude Code / Codex install.',
   '',
   'Usage:',
   '  coordinate setup [options]',
@@ -248,6 +255,16 @@ function openBrowser(url: string): void {
     command = 'open';
   } else if (process.platform === 'linux') {
     command = 'xdg-open';
+  } else if (process.platform === 'win32') {
+    command = 'cmd';
+    try {
+      const child = spawn('cmd', ['/c', 'start', '', url], { detached: true, stdio: 'ignore' });
+      child.on('error', () => {});
+      child.unref();
+    } catch {
+      // Best-effort; the URL was already printed.
+    }
+    return;
   } else {
     return;
   }
@@ -356,10 +373,16 @@ function logHint(envFile: string): string {
   if (process.platform === 'linux') {
     return 'journalctl --user -u t3-bridge-client -f';
   }
+  if (process.platform === 'win32') {
+    return windowsRunnerPaths(homedir()).log;
+  }
   return `the terminal where you started it (BOARD_ENV_FILE=${envFile})`;
 }
 
 function manualStartCommand(envFile: string, nodeBin: string, clientEntry: string): string {
+  if (process.platform === 'win32') {
+    return `cmd /c "set \"BOARD_ENV_FILE=${envFile}\" && \"${nodeBin}\" \"${clientEntry}\""`;
+  }
   return `BOARD_ENV_FILE=${envFile} ${nodeBin} ${clientEntry}`;
 }
 
@@ -447,6 +470,60 @@ async function installSystemdService(args: {
   await runCommand('systemctl', ['--user', 'daemon-reload']);
   await runCommand('systemctl', ['--user', 'enable', '--now', SYSTEMD_UNIT]);
   console.log(`Started ${SYSTEMD_UNIT} via systemd (--user enable --now).`);
+}
+
+/**
+ * Windows: a logon scheduled task runs a hidden VBScript shim that starts a
+ * `.cmd` with BOARD_ENV_FILE set. No admin rights (LIMITED), no console
+ * window, and it survives reboots — the closest equivalent to launchd and
+ * systemd --user without a separate service wrapper binary.
+ */
+async function installWindowsService(args: {
+  nodeBin: string;
+  clientEntry: string;
+  workingDir: string;
+  envFile: string;
+}): Promise<void> {
+  const home = homedir();
+  const runner = windowsRunnerPaths(home, process.env.LOCALAPPDATA);
+  mkdirSync(runner.dir, { recursive: true });
+
+  writeFileSync(
+    runner.cmd,
+    buildWindowsRunnerCmd({
+      nodeBin: args.nodeBin,
+      clientEntry: args.clientEntry,
+      envFile: args.envFile,
+      logFile: runner.log,
+      workingDir: args.workingDir,
+    }),
+    { encoding: 'utf8' },
+  );
+  writeFileSync(runner.vbs, buildWindowsLauncherVbs(runner.cmd), { encoding: 'utf8' });
+  console.log(`Wrote Windows runner: ${runner.cmd}`);
+
+  const wscript = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'wscript.exe');
+  const taskCommand = `"${wscript}" "${runner.vbs}"`;
+
+  await runCapture('schtasks', ['/End', '/TN', WINDOWS_TASK_NAME], 10_000);
+  const create = await runCapture(
+    'schtasks',
+    ['/Create', '/TN', WINDOWS_TASK_NAME, '/TR', taskCommand, '/SC', 'ONLOGON', '/RL', 'LIMITED', '/F'],
+    WIRE_TIMEOUT_MS,
+  );
+  if (create.status !== 'ok') {
+    throw new Error(`schtasks /Create failed: ${create.output.trim() || create.status}`);
+  }
+  console.log(`Registered logon task "${WINDOWS_TASK_NAME}" (Task Scheduler).`);
+
+  const started = await runCapture('schtasks', ['/Run', '/TN', WINDOWS_TASK_NAME], 10_000);
+  if (started.status === 'ok') {
+    console.log(`Started "${WINDOWS_TASK_NAME}" (it also starts automatically at every logon).`);
+  } else {
+    console.log(
+      `Registered "${WINDOWS_TASK_NAME}" but could not start it now: ${started.output.trim() || started.status}`,
+    );
+  }
 }
 
 async function main(): Promise<void> {
@@ -685,8 +762,23 @@ async function main(): Promise<void> {
       console.log(`Start the client manually with: ${manualStart}`);
       console.log(`Logs: ${logHint(envFile)}`);
     }
+  } else if (process.platform === 'win32') {
+    try {
+      await installWindowsService({
+        nodeBin,
+        clientEntry,
+        workingDir,
+        envFile,
+      });
+    } catch (error) {
+      console.log(
+        `Warning: could not register the Windows logon task (${error instanceof Error ? error.message : String(error)}).`,
+      );
+      console.log(`Start the client manually with:\n  ${manualStart}`);
+      console.log(`Logs: ${logHint(envFile)}`);
+    }
   } else {
-    console.log(`No OS service installer for platform ${process.platform} (on Windows use WSL2).`);
+    console.log(`No OS service installer for platform ${process.platform}.`);
     console.log('Start the client manually with:');
     console.log(`  ${manualStart}`);
   }

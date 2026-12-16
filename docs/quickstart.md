@@ -36,13 +36,13 @@ Run the one-line command for your machine. Each person gets their own peer secre
 npx -y coordinate-agent@latest setup --url wss://relay.example.com/link --secret <peer-secret>
 ```
 
-(On Windows, run this in WSL2. The clone-based `curl …/install.sh` installer still works as a fallback.)
+(On Windows, run it in PowerShell or `cmd`. The clone-based `curl …/install.sh` installer still works as a fallback.)
 
 It:
 
 - copies the client into the stable runtime dir `~/.local/share/coordinate/runtime/<version>` (service and hooks point there, never into the npx cache)
 - writes `~/.config/t3-board/client.env` with mode `600` (server URL, peer secret, port)
-- installs a background service: `launchd` on macOS, `systemd --user` on Linux
+- installs a background service: `launchd` on macOS, `systemd --user` on Linux, a logon Task Scheduler task on Windows (runs hidden via `wscript`, no admin rights, no console window)
 - registers the `t3-board` MCP server in Claude Code (`--scope user`) and Codex, if they are installed
 - opens the Control Center at `http://127.0.0.1:4321/`
 

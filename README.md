@@ -59,13 +59,13 @@ docker build -f Dockerfile.rust -t coordinate-server-rs .
 docker run -d -p 127.0.0.1:4320:4320 -v coordinate-data:/data -e PUBLIC_RELAY=1 coordinate-server-rs
 ```
 
-Put HTTPS in front of it (Tailscale Funnel or Caddy; see [Self-Hosting](docs/self-hosting.md)), then install the client on each machine (Node >= 20; Windows: use WSL2):
+Put HTTPS in front of it (Tailscale Funnel or Caddy; see [Self-Hosting](docs/self-hosting.md)), then install the client on each machine (Node >= 20; macOS, Linux and Windows):
 
 ```sh
 npx -y coordinate-agent@latest setup --url wss://relay.example.com/link --secret <peer-secret>
 ```
 
-Setup copies the client to a stable runtime dir (`~/.local/share/coordinate/runtime/<version>/`), installs the OS service (launchd on macOS, systemd user unit on Linux), and opens the Web Control Center. The clone-based installer at the relay's `/install.sh` still works as a fallback. Remove later with `coordinate uninstall`. Register the MCP endpoint in your harness:
+Setup copies the client to a stable runtime dir (`~/.local/share/coordinate/runtime/<version>/`), installs the OS service (launchd on macOS, systemd user unit on Linux, a hidden logon task on Windows), and opens the Web Control Center. The clone-based installer at the relay's `/install.sh` still works as a fallback. Remove later with `coordinate uninstall`. Register the MCP endpoint in your harness:
 
 ```sh
 claude mcp add --transport http t3-board http://127.0.0.1:4321/mcp   # Claude Code

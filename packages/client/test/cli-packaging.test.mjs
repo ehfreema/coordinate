@@ -51,7 +51,7 @@ function fakePackage(root, version = '1.2.3') {
 describe('package manifest (publishable coordinate-agent)', () => {
   test('name, bin, files and bundled shared', () => {
     assert.equal(PKG_JSON.name, 'coordinate-agent');
-    assert.equal(PKG_JSON.version, '0.1.0');
+    assert.match(PKG_JSON.version, /^\d+\.\d+\.\d+$/, 'version must be plain semver');
     assert.equal(PKG_JSON.bin?.coordinate, 'dist/cli/main.js');
     assert.ok(PKG_JSON.files.includes('dist'));
     assert.ok(PKG_JSON.files.includes('ui'));

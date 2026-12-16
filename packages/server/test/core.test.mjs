@@ -763,6 +763,24 @@ describe('BoardService invites', () => {
       assert.deepEqual(statusAfterDecline.pendingInvites, []);
       assert.ok(!statusAfterDecline.threads.some((t) => t.threadId === created2.threadId));
     }));
+
+  test('inviting with no peer session fails loudly instead of reporting success', () =>
+    withHarness({}, async (h) => {
+      const connA = addSession(h, { displayName: 'Alice', owner: 'owner-a' });
+      await h.board.post(connA, { type: 'update', title: 'Alone', body: 'seed' });
+
+      await assert.rejects(
+        h.board.handleRpc(connA, { method: 'invite', params: { note: 'join us' } }),
+        (error) => {
+          assert.match(error.message, /no other active agent session/);
+          assert.match(error.message, /board_register/);
+          return true;
+        },
+      );
+
+      const status = await h.board.handleRpc(connA, { method: 'status', params: {} });
+      assert.deepEqual(status.pendingInvites, []);
+    }));
 });
 
 describe('BoardService claims', () => {
@@ -2011,8 +2029,7 @@ describe('workspace isolation', () => {
       assert.throws(() => h.board.invite(b, { threadId }), /unknown thread/);
       // B has its own thread in the same projectId: A's active sessions are still invisible.
       await h.board.post(b, { body: 'b thread', type: 'update' });
-      const res = h.board.invite(b, { to: 'all' });
-      assert.deepEqual(res.invites, []);
+      assert.throws(() => h.board.invite(b, { to: 'all' }), /no other active agent session/);
       assert.equal(a2.sent.filter((f) => f.event === 'invite').length, 0);
       // Same workspace still works.
       const ok = h.board.invite(a, { threadId });
