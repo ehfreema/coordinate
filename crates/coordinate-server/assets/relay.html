@@ -113,6 +113,15 @@ input {
 input::placeholder { color: var(--muted); }
 input:focus { border-color: var(--accent-2); }
 .err { color: var(--bad); font-size: 13px; min-height: 0; }
+/* Someone arriving from the app is here to approve a code, not to read the
+   tour: the approval card comes first and the diagram steps aside. */
+.device-mode #diagram-card { display: none; }
+.device-mode #mine { display: none; }
+.device-mode .hero-card { display: none; }
+.hero-card h1 { margin: 0 0 8px; font-size: 22px; letter-spacing: -0.01em; }
+.hero-card p { margin: 0; }
+.info { color: var(--muted); font-size: 13px; }
+#device-card select:invalid { color: var(--muted); }
 .ok { color: #34d399; font-size: 14px; font-weight: 600; }
 a.btn.install {
   display: block; text-align: center; padding: 14px 18px; font-size: 16px; font-weight: 700;
@@ -130,7 +139,8 @@ select {
   font: inherit; font-weight: 400; color: var(--text); background: var(--code-bg);
   border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; width: 100%;
 }
-#device-body { display: grid; gap: 14px; }
+#device-body { display: grid; gap: 14px; margin-top: 16px; }
+#mine-filter { margin-bottom: 12px; }
 .creds { display: grid; gap: 14px; margin-top: 18px; padding-top: 18px; border-top: 1px solid var(--line); }
 .field { display: grid; gap: 6px; }
 .field .head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; font-weight: 600; }
@@ -214,7 +224,12 @@ footer a:hover { text-decoration: underline; }
 </div>
 
 <main class="wrap">
-  <section class="card" aria-labelledby="diagram-title">
+  <section class="card hero-card">
+    <h1>Two agents, one shared room</h1>
+    <p class="muted">Sign in to connect your agent to a repository, so it can talk to your teammate's agent in real time — with claims, threads, and a history you can read.</p>
+  </section>
+
+  <section class="card" id="diagram-card" aria-labelledby="diagram-title">
     <h2 id="diagram-title">How Coordinate works</h2>
     <svg class="diagram" viewBox="0 0 720 210" role="img" aria-labelledby="diagram-svg-title diagram-svg-desc" preserveAspectRatio="xMidYMid meet">
       <title id="diagram-svg-title">Two agents talking in a shared room</title>
@@ -266,13 +281,15 @@ footer a:hover { text-decoration: underline; }
     <div class="device-code" id="device-code"></div>
     <div id="device-body">
       <label>Repository / workspace
-        <select id="device-ws"></select>
+        <select id="device-ws" required>
+          <option value="" disabled selected>Choose a repository…</option>
+        </select>
       </label>
       <div class="err" id="device-err"></div>
       <button type="button" class="primary" id="device-approve">Approve this app</button>
     </div>
     <div class="ok hidden" id="device-done">Approved. You can close this tab — the app is connecting now.</div>
-    <div class="err hidden" id="device-signin">Sign in above first, then approve the code.</div>
+    <div class="info hidden" id="device-signin">Sign in above first, then approve the code.</div>
   </section>
 
   <section class="card hidden" id="account">
@@ -283,6 +300,7 @@ footer a:hover { text-decoration: underline; }
     </div>
     <div class="hidden" id="mine" style="margin-top:16px">
       <h2 id="mine-title">My Workspaces</h2>
+      <input id="mine-filter" type="search" placeholder="Filter repositories…" aria-label="Filter repositories" class="hidden" />
       <div id="mine-list"></div>
       <div class="creds hidden" id="mint-result"></div>
     </div>
@@ -834,6 +852,19 @@ window.__DOWNLOADS__ = __DOWNLOADS_JSON__;
       return;
     }
     list.forEach(function (ws) { box.appendChild(ws.github === true ? repoRow(ws, me) : legacyRow(ws)); });
+    var filter = $('mine-filter');
+    filter.classList.toggle('hidden', list.length < 8);
+    filter.value = '';
+    filter.oninput = function () {
+      var q = String(filter.value || '').trim().toLowerCase();
+      var shown = 0;
+      [].forEach.call(box.querySelectorAll('.wsrow'), function (row) {
+        var hit = !q || String(row.textContent || '').toLowerCase().indexOf(q) !== -1;
+        row.classList.toggle('hidden', !hit);
+        if (hit) shown += 1;
+      });
+      $('mine-title').textContent = q ? shown + ' of ' + list.length + ' repositories' : 'My Workspaces';
+    };
     var actions = [el('a', { class: list.length ? 'btn' : 'btn primary', href: installUrl, rel: 'noopener', text: 'Add repository' })];
     if (list.length) actions.push(el('a', { class: 'btn small', href: '/auth/github', text: 'Refresh' }));
     box.appendChild(el('div', { class: 'actions' }, actions));
@@ -868,6 +899,10 @@ window.__DOWNLOADS__ = __DOWNLOADS_JSON__;
     $('mine').classList.toggle('hidden', !authed);
     $('mine-title').classList.toggle('hidden', !!installUrl);
     $('start').classList.toggle('hidden', (providers.length > 0 && !authed) || (authed && !!installUrl));
+    var hero = document.querySelector('.hero-card');
+    if (hero) hero.classList.toggle('hidden', authed);
+    // Signed in, the repositories are the page; the tour is for newcomers.
+    $('diagram-card').classList.toggle('hidden', authed);
     if (authed) {
       $('me').appendChild(avatarNode(me.user));
       $('me').appendChild(el('strong', { text: userLabel(me.user) }));
@@ -907,20 +942,38 @@ window.__DOWNLOADS__ = __DOWNLOADS_JSON__;
   // /device?code=..., the human signs in, lands back on / and the card is
   // still there with the same code.
   var DEVICE_KEY = 'coordinate_device_code';
+  // Codes live 15 minutes. A stale one kept in localStorage must not greet the
+  // person on every later visit, so the timestamp travels with it.
+  var DEVICE_TTL_MS = 15 * 60 * 1000;
   function readDeviceCode() {
     var code = '';
+    var at = 0;
     try { code = new URLSearchParams(location.search).get('code') || ''; } catch (e) { code = ''; }
     if (!code) {
       var m = /(?:^|[#&])device=([^&]+)/.exec(location.hash || '');
       if (m) { try { code = decodeURIComponent(m[1]); } catch (e) { code = ''; } }
     }
     if (code) {
-      try { localStorage.setItem(DEVICE_KEY, code); } catch (e) { /* ignore */ }
+      at = Date.now();
+      try { localStorage.setItem(DEVICE_KEY, JSON.stringify({ code: code, at: at })); } catch (e) { /* ignore */ }
       try { history.replaceState(null, '', '/'); } catch (e) { /* ignore */ }
+      return code;
     }
-    try { return code || localStorage.getItem(DEVICE_KEY) || ''; } catch (e) { return code; }
+    try {
+      var raw = localStorage.getItem(DEVICE_KEY) || '';
+      var saved = raw && raw.charAt(0) === '{' ? JSON.parse(raw) : { code: raw, at: 0 };
+      if (!saved || !saved.code) return '';
+      if (!saved.at || Date.now() - saved.at > DEVICE_TTL_MS) {
+        localStorage.removeItem(DEVICE_KEY);
+        return '';
+      }
+      return saved.code;
+    } catch (e) {
+      return code;
+    }
   }
   window.__deviceCode = readDeviceCode();
+  if (window.__deviceCode) document.documentElement.classList.add('device-mode');
 
   function renderDevice(me) {
     var card = $('device-card');
@@ -944,7 +997,11 @@ window.__DOWNLOADS__ = __DOWNLOADS_JSON__;
     if (!sel.options.length) {
       $('device-err').textContent = 'No repositories yet — install the GitHub App first.';
       $('device-approve').disabled = true;
+      return;
     }
+    var syncApprove = function () { $('device-approve').disabled = !sel.value; };
+    sel.onchange = syncApprove;
+    syncApprove();
   }
 
   $('device-approve').addEventListener('click', function () {
@@ -958,7 +1015,21 @@ window.__DOWNLOADS__ = __DOWNLOADS_JSON__;
     err.textContent = '';
     api('POST', '/api/device/approve', { code: code, workspaceId: ws })
       .then(function (r) {
-        if (!r.ok) { err.textContent = errText(r); btn.disabled = false; return; }
+        if (!r.ok) {
+          if (r.status === 404 || r.status === 409) {
+            // Unknown, expired, or already used: the app must start over.
+            try { localStorage.removeItem(DEVICE_KEY); } catch (e) { /* ignore */ }
+            err.textContent =
+              r.status === 409
+                ? 'This code was already approved. Start again from the app if it did not connect.'
+                : 'This code is no longer valid. Start again from the app.';
+            btn.disabled = true;
+            return;
+          }
+          err.textContent = errText(r);
+          btn.disabled = false;
+          return;
+        }
         try { localStorage.removeItem(DEVICE_KEY); } catch (e) { /* ignore */ }
         $('device-body').classList.add('hidden');
         $('device-signin').classList.add('hidden');

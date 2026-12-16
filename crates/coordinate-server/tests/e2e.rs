@@ -1577,6 +1577,7 @@ async fn device_page_is_served_and_embedded_code_survives_the_round_trip() {
     let html = page.text().await.unwrap();
     assert!(html.contains("id=\"device-card\""), "approval card missing");
     assert!(html.contains("coordinate_device_code"), "code must survive sign-in");
+    assert!(html.contains(".device-mode #diagram-card { display: none; }"), "approval page must lead with the code");
     assert!(!html.contains("__DOWNLOADS_JSON__"), "downloads placeholder must be substituted");
 }
 
