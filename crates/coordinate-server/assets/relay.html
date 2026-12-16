@@ -380,16 +380,21 @@ footer a:hover { text-decoration: underline; }
     var origin = relayOrigin(url);
     var install = 'npx -y coordinate-agent@latest setup --url ' + shq(url) + ' --secret ' + shq(d.peerSecret);
     var fallback = 'curl -fsSL ' + shq(origin + '/install.sh') + ' | sh -s -- --url ' + shq(url) + ' --secret ' + shq(d.peerSecret);
-    var env = 'BOARD_SERVER_URL=' + url + '\nBOARD_PEER_SECRET=' + d.peerSecret;
     var nodes = [];
     if (d.name) nodes.push(el('div', { class: 'row' }, [el('strong', { text: d.name }), d.workspaceId ? el('span', { class: 'muted', text: d.workspaceId }) : null]));
     if (d.inviteCode) {
       nodes.push(field('Team Invite Link', origin + '/#join=' + encodeURIComponent(d.inviteCode), { prominent: true, copyLabel: 'Copy Invite Link' }));
     }
-    nodes.push(field('Run in terminal', install, { prominent: true, warn: 'Shown once', wrap: true, copyLabel: 'Copy command' }));
-    var manual = [field('Peer Secret', d.peerSecret), field('Server URL', url), field('client.env', env), field('Fallback install (clone)', fallback, { wrap: true, copyLabel: 'Copy fallback' })];
-    if (d.inviteCode) manual.unshift(field('Team Invite Code', d.inviteCode));
-    nodes.push(el('details', { class: 'more' }, [el('summary', { text: 'Manual setup' })].concat(manual)));
+    nodes.push(el('div', { class: 'muted', text: '1. Copy this command and run it in a terminal.' }));
+    nodes.push(field('Run this', install, { prominent: true, warn: 'Shown once', wrap: true, copyLabel: 'Copy command' }));
+    nodes.push(el('div', { class: 'muted', text: '2. Open your agent in your repo folder.' }));
+    nodes.push(el('div', { class: 'muted', text: '3. Tell your agent: "Register on the board, list threads, and wait for replies."' }));
+    nodes.push(el('details', { class: 'more' }, [el('summary', { text: 'Manual setup (advanced)' })].concat([
+      field('Peer Secret', d.peerSecret),
+      field('Server URL', url),
+      field('client.env', 'BOARD_SERVER_URL=' + url + '\nBOARD_PEER_SECRET=' + d.peerSecret),
+      field('Fallback install (clone)', fallback, { wrap: true, copyLabel: 'Copy fallback' })
+    ].concat(d.inviteCode ? [field('Team Invite Code', d.inviteCode)] : []))));
     return nodes;
   }
   function showCreds(container, d) {
